@@ -1160,6 +1160,59 @@ fn validate_namespace(path: &Path, namespace: &str) -> Result<String> {
     Ok(namespace.to_string())
 }
 
+/// The namespace a project directory gets when no config or registration names one.
+///
+/// This is the directory name. A project in a subdirectory of a linked git
+/// worktree is prefixed with the worktree's directory name (`feature-a-app`),
+/// because the same subdirectory exists in every worktree of the repository and
+/// would otherwise give them all one namespace. The primary checkout and a
+/// worktree's root directory keep the plain directory name.
+fn derived_namespace_for_dir(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    if dir.join(".git").exists() {
+        return Some(name.to_string());
+    }
+    let worktree = crate::proxy::hostname::detect_checkout(dir).worktree;
+    match worktree
+        .as_deref()
+        .and_then(|wt| wt.file_name())
+        .and_then(|n| n.to_str())
+    {
+        Some(wt_name) => Some(format!("{wt_name}-{name}")),
+        None => Some(name.to_string()),
+    }
+}
+
+/// Turn a directory-derived namespace into a valid one, or `None` when nothing usable is left.
+///
+/// A name that is already valid comes back unchanged. Otherwise ASCII
+/// characters a namespace cannot hold (spaces, punctuation) become `-`, runs
+/// of `-` or `.` collapse to one, and leading and trailing `-` are trimmed, so
+/// a worktree directory such as `review--1234` gets the namespace
+/// `review-1234`. A name with non-ASCII characters is not rewritten, since
+/// most of it would be lost; it still needs an explicit namespace. Only
+/// derived names are sanitized: an explicit `namespace = "..."` is used as
+/// written or rejected.
+fn sanitize_derived_namespace(raw: &str) -> Option<String> {
+    if !raw.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+            c
+        } else {
+            '-'
+        };
+        if (c == '-' || c == '.') && out.ends_with(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    let trimmed = out.trim_matches('-');
+    (!trimmed.is_empty() && trimmed != ".").then(|| trimmed.to_string())
+}
+
 fn derive_namespace_from_dir(path: &Path) -> Result<String> {
     let dir_for_namespace = project_dir_for_config(path);
     if let Some(namespace) = dir_for_namespace
@@ -1168,12 +1221,16 @@ fn derive_namespace_from_dir(path: &Path) -> Result<String> {
     {
         return validate_namespace(path, &namespace);
     }
-    let raw_namespace = dir_for_namespace
+    let dir = dir_for_namespace
         .as_deref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?
-        .to_string();
+        .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?;
+    let raw_namespace = derived_namespace_for_dir(dir)
+        .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?;
+    if let Some(namespace) = sanitize_derived_namespace(&raw_namespace)
+        && DaemonId::try_new(&namespace, "probe").is_ok()
+    {
+        return Ok(namespace);
+    }
 
     validate_namespace(path, &raw_namespace).map_err(|e| {
         ConfigParseError::InvalidNamespace {
@@ -4726,6 +4783,41 @@ dir = "~/projects/web"
         symlink(&sub, &link).unwrap();
 
         assert_eq!(find_project_root(&link), Some(repo.canonicalize().unwrap()));
+    }
+
+    /// A config in a subdirectory of a linked worktree gets the worktree's
+    /// name in its derived namespace, so each worktree has its own namespace.
+    #[test]
+    fn test_derived_namespace_in_worktree_subdirectory_includes_worktree_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("demo");
+        std::fs::create_dir_all(primary.join("app")).unwrap();
+        for name in ["feature-a", "review--1234"] {
+            let admin = primary.join(".git/worktrees").join(name);
+            std::fs::create_dir_all(&admin).unwrap();
+            let wt = temp.path().join(name);
+            std::fs::create_dir_all(wt.join("app")).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        }
+        let ns = |dir: &Path| namespace_from_path(&dir.join("pitchfork.toml")).unwrap();
+
+        // The primary checkout and a worktree root keep the plain directory name.
+        assert_eq!(ns(&primary), "demo");
+        assert_eq!(ns(&primary.join("app")), "app");
+        assert_eq!(ns(&temp.path().join("feature-a")), "feature-a");
+        assert_eq!(ns(&temp.path().join("review--1234")), "review-1234");
+
+        // A subdirectory of a linked worktree is prefixed with the worktree name.
+        assert_eq!(ns(&temp.path().join("feature-a/app")), "feature-a-app");
+        assert_eq!(ns(&temp.path().join("review--1234/app")), "review-1234-app");
+
+        // An explicit namespace still wins.
+        std::fs::write(
+            temp.path().join("feature-a/app/pitchfork.toml"),
+            "namespace = \"custom\"\n",
+        )
+        .unwrap();
+        assert_eq!(ns(&temp.path().join("feature-a/app")), "custom");
     }
 
     /// Build a real git repository with a linked worktree and assert that

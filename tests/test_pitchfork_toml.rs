@@ -2471,19 +2471,39 @@ fn test_namespace_from_relative_path_in_subdirectory() {
     assert_eq!(pt.path, Some(toml_path));
 }
 
-/// Test namespace_from_path rejects directory containing double dashes without override
+/// Test namespace_from_path sanitizes an ASCII directory name that is not a valid namespace
 #[test]
-fn test_namespace_from_path_rejects_double_dashes_without_override() {
+fn test_namespace_from_path_sanitizes_invalid_ascii_directory_name() {
     let temp_dir = TempDir::new().unwrap();
-    let project_dir = temp_dir.path().join("my--project");
+    for (dir, expected) in [
+        ("my--project", "my-project"),
+        ("review--1234", "review-1234"),
+        ("my project", "my-project"),
+        ("-feat..x-", "feat.x"),
+        ("a+b@c", "a-b-c"),
+    ] {
+        let project_dir = temp_dir.path().join(dir);
+        fs::create_dir_all(&project_dir).unwrap();
+        let toml_path = project_dir.join("pitchfork.toml");
+        fs::write(&toml_path, "[daemons.api]\nrun = \"echo\"\n").unwrap();
+
+        let ns = pitchfork_toml::namespace_from_path(&toml_path).unwrap();
+        assert_eq!(ns, expected, "directory '{dir}'");
+        // The config loads instead of being refused.
+        pitchfork_toml::PitchforkToml::read(&toml_path).unwrap();
+    }
+}
+
+/// An explicit namespace is never sanitized
+#[test]
+fn test_namespace_from_path_rejects_invalid_explicit_namespace() {
+    let temp_dir = TempDir::new().unwrap();
+    let project_dir = temp_dir.path().join("proj");
     fs::create_dir_all(&project_dir).unwrap();
     let toml_path = project_dir.join("pitchfork.toml");
-    fs::write(&toml_path, "[daemons]\n").unwrap();
+    fs::write(&toml_path, "namespace = \"my--proj\"\n[daemons]\n").unwrap();
 
-    let err = pitchfork_toml::namespace_from_path(&toml_path).unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("namespace"));
-    assert!(msg.contains("namespace ="));
+    assert!(pitchfork_toml::namespace_from_path(&toml_path).is_err());
 }
 
 /// Test namespace_from_path rejects non-ASCII/spaces without override
