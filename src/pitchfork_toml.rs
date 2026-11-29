@@ -1185,7 +1185,8 @@ fn derived_namespace_for_dir(dir: &Path) -> Option<String> {
 /// The root of the linked git worktree containing `dir`, if any.
 ///
 /// The nearest `.git` above `dir` decides: a linked worktree has a `.git` file
-/// whose `gitdir:` points at `<common dir>/worktrees/<name>`. Unlike the
+/// whose `gitdir:` points at `<common dir>/worktrees/<name>`, an
+/// administrative directory holding a `commondir` file. Unlike the
 /// proxy's checkout detection, this accepts any common directory, so worktrees
 /// of a bare repository or a `--separate-git-dir` clone count too. A `.git`
 /// directory (a primary checkout) or a pointer elsewhere (a submodule, or the
@@ -1203,11 +1204,15 @@ fn linked_worktree_root(dir: &Path) -> Option<PathBuf> {
                 .lines()
                 .find_map(|line| line.trim().strip_prefix("gitdir:"))?
                 .trim();
-            let gitdir = Path::new(target.trim_end_matches(['/', '\\']));
+            let gitdir = current.join(target.trim_end_matches(['/', '\\']));
+            // Git writes `commondir` only into a linked worktree's
+            // administrative directory; a `--separate-git-dir` repository has
+            // none, even when it happens to sit under a `worktrees` folder.
             let is_linked = gitdir
                 .parent()
                 .and_then(Path::file_name)
-                .is_some_and(|n| n == "worktrees");
+                .is_some_and(|n| n == "worktrees")
+                && gitdir.join("commondir").is_file();
             return is_linked.then(|| current.to_path_buf());
         }
     }
@@ -4826,6 +4831,7 @@ dir = "~/projects/web"
         for name in ["feature-a", "review--1234"] {
             let admin = primary.join(".git/worktrees").join(name);
             std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
             let wt = temp.path().join(name);
             std::fs::create_dir_all(wt.join("app")).unwrap();
             std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
@@ -4847,6 +4853,7 @@ dir = "~/projects/web"
         for name in ["bare-a", "bare-b"] {
             let admin = bare.join("worktrees").join(name);
             std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
             let wt = temp.path().join(name);
             std::fs::create_dir_all(wt.join("app")).unwrap();
             std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
@@ -4864,6 +4871,19 @@ dir = "~/projects/web"
         )
         .unwrap();
         assert_eq!(ns(&sub.join("app")), "app");
+
+        // A `--separate-git-dir` primary checkout whose git directory sits
+        // under a folder named `worktrees` has no `commondir`, so it is not linked.
+        let separate = temp.path().join("separate");
+        let meta = temp.path().join("metadata/worktrees/main");
+        std::fs::create_dir_all(separate.join("app")).unwrap();
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(
+            separate.join(".git"),
+            format!("gitdir: {}\n", meta.display()),
+        )
+        .unwrap();
+        assert_eq!(ns(&separate.join("app")), "app");
 
         // An explicit namespace still wins.
         std::fs::write(
