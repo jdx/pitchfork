@@ -1172,15 +1172,46 @@ fn derived_namespace_for_dir(dir: &Path) -> Option<String> {
     if dir.join(".git").exists() {
         return Some(name.to_string());
     }
-    let worktree = crate::proxy::hostname::detect_checkout(dir).worktree;
-    match worktree
+    match linked_worktree_root(dir)
         .as_deref()
-        .and_then(|wt| wt.file_name())
+        .and_then(Path::file_name)
         .and_then(|n| n.to_str())
     {
         Some(wt_name) => Some(format!("{wt_name}-{name}")),
         None => Some(name.to_string()),
     }
+}
+
+/// The root of the linked git worktree containing `dir`, if any.
+///
+/// The nearest `.git` above `dir` decides: a linked worktree has a `.git` file
+/// whose `gitdir:` points at `<common dir>/worktrees/<name>`. Unlike the
+/// proxy's checkout detection, this accepts any common directory, so worktrees
+/// of a bare repository or a `--separate-git-dir` clone count too. A `.git`
+/// directory (a primary checkout) or a pointer elsewhere (a submodule, or the
+/// primary checkout of a `--separate-git-dir` clone) is not a linked worktree.
+fn linked_worktree_root(dir: &Path) -> Option<PathBuf> {
+    let start = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    for current in start.ancestors() {
+        let git = current.join(".git");
+        if git.is_dir() {
+            return None;
+        }
+        if git.is_file() {
+            let content = std::fs::read_to_string(&git).ok()?;
+            let target = content
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+                .trim();
+            let gitdir = Path::new(target.trim_end_matches(['/', '\\']));
+            let is_linked = gitdir
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "worktrees");
+            return is_linked.then(|| current.to_path_buf());
+        }
+    }
+    None
 }
 
 /// Turn a directory-derived namespace into a valid one, or `None` when nothing usable is left.
@@ -4810,6 +4841,29 @@ dir = "~/projects/web"
         // A subdirectory of a linked worktree is prefixed with the worktree name.
         assert_eq!(ns(&temp.path().join("feature-a/app")), "feature-a-app");
         assert_eq!(ns(&temp.path().join("review--1234/app")), "review-1234-app");
+
+        // Worktrees of a bare repository are linked worktrees too.
+        let bare = temp.path().join("demo.git");
+        for name in ["bare-a", "bare-b"] {
+            let admin = bare.join("worktrees").join(name);
+            std::fs::create_dir_all(&admin).unwrap();
+            let wt = temp.path().join(name);
+            std::fs::create_dir_all(wt.join("app")).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        }
+        assert_eq!(ns(&temp.path().join("bare-a/app")), "bare-a-app");
+        assert_eq!(ns(&temp.path().join("bare-b/app")), "bare-b-app");
+
+        // A submodule's `.git` file points into `.git/modules`, not a worktree.
+        let sub = primary.join("vendor/lib");
+        std::fs::create_dir_all(sub.join("app")).unwrap();
+        std::fs::create_dir_all(primary.join(".git/modules/lib")).unwrap();
+        std::fs::write(
+            sub.join(".git"),
+            format!("gitdir: {}\n", primary.join(".git/modules/lib").display()),
+        )
+        .unwrap();
+        assert_eq!(ns(&sub.join("app")), "app");
 
         // An explicit namespace still wins.
         std::fs::write(

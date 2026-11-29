@@ -167,7 +167,7 @@ Daemon IDs have the following restrictions:
 
 The `--` sequence is reserved for internal path encoding (converting `namespace/daemon` to `namespace--daemon` for filesystem storage).
 
-Because of this, project directory names containing `--` (or other invalid namespace characters) require an explicit top-level `namespace` override.
+A namespace derived from a directory name is sanitized to follow these rules, so a directory named `my--app` or `my app` gets the namespace `my-app`. Directory names with non-ASCII characters are not rewritten and require an explicit top-level `namespace` override. An explicit `namespace` must already follow these rules.
 
 ## Path encoding
 
