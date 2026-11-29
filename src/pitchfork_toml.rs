@@ -1192,7 +1192,7 @@ fn derived_namespace_for_dir(dir: &Path) -> Option<String> {
 /// directory (a primary checkout) or a pointer elsewhere (a submodule, or the
 /// primary checkout of a `--separate-git-dir` clone) is not a linked worktree.
 fn linked_worktree_root(dir: &Path) -> Option<PathBuf> {
-    let start = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let start = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     for current in start.ancestors() {
         let git = current.join(".git");
         if git.is_dir() {
@@ -1204,7 +1204,11 @@ fn linked_worktree_root(dir: &Path) -> Option<PathBuf> {
                 .lines()
                 .find_map(|line| line.trim().strip_prefix("gitdir:"))?
                 .trim();
-            let gitdir = current.join(target.trim_end_matches(['/', '\\']));
+            // The pointer may be relative (`git worktree add --relative-paths`).
+            // Canonicalizing resolves its `..` components, which a Windows
+            // verbatim path would not; a directory that does not exist is no
+            // worktree.
+            let gitdir = dunce::canonicalize(current.join(target)).ok()?;
             // Git writes `commondir` only into a linked worktree's
             // administrative directory; a `--separate-git-dir` repository has
             // none, even when it happens to sit under a `worktrees` folder.
@@ -4847,6 +4851,15 @@ dir = "~/projects/web"
         // A subdirectory of a linked worktree is prefixed with the worktree name.
         assert_eq!(ns(&temp.path().join("feature-a/app")), "feature-a-app");
         assert_eq!(ns(&temp.path().join("review--1234/app")), "review-1234-app");
+
+        // A relative `gitdir:` pointer (`git worktree add --relative-paths`).
+        let admin = primary.join(".git/worktrees/rel");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let rel = temp.path().join("rel");
+        std::fs::create_dir_all(rel.join("app")).unwrap();
+        std::fs::write(rel.join(".git"), "gitdir: ../demo/.git/worktrees/rel\n").unwrap();
+        assert_eq!(ns(&rel.join("app")), "rel-app");
 
         // Worktrees of a bare repository are linked worktrees too.
         let bare = temp.path().join("demo.git");
