@@ -4,8 +4,8 @@ use globset::{GlobBuilder, GlobMatcher};
 use itertools::Itertools;
 use miette::IntoDiagnostic;
 use notify::event::ModifyKind;
-use notify::{Config, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
+use notify::{EventKind, EventKindMask, PollWatcher, RecommendedWatcher, RecursiveMode};
+use notify_debouncer_full::{Config, DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -74,24 +74,24 @@ impl WatchFiles {
             }
         };
 
+        // Only create/modify/remove events are used; `CORE` also keeps access
+        // events (e.g. inotify `IN_OPEN`) out of the queue.
+        let notify_config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
+        let config = Config::default().with_timeout(duration);
         let backend = match mode {
             WatchMode::Native => WatchFilesBackend::Native(
                 new_debouncer_opt(
-                    duration,
-                    None,
+                    config.with_notify_config(notify_config),
                     make_callback(tx.clone(), h.clone()),
                     NoCache::new(),
-                    Config::default(),
                 )
                 .into_diagnostic()?,
             ),
             WatchMode::Poll => WatchFilesBackend::Poll(
                 new_debouncer_opt(
-                    duration,
-                    None,
+                    config.with_notify_config(notify_config.with_poll_interval(poll_interval)),
                     make_callback(tx.clone(), h.clone()),
                     NoCache::new(),
-                    Config::default().with_poll_interval(poll_interval),
                 )
                 .into_diagnostic()?,
             ),
