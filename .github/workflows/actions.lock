@@ -47,7 +47,7 @@ workflows:
         - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
         - 'jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564'
         - 'taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c'
-        - 'taiki-e/setup-cross-toolchain-action@12b7ad4acfa95a1476779d6c06699b96ec1691f8'
+        - 'taiki-e/setup-cross-toolchain-action@be174937b799f896bac421e9f8250f4fff986a3c'
         - 'taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6'
 dependencies:
     'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8':
@@ -160,9 +160,9 @@ dependencies:
         commit: 'sha1-fe3acb53a98b62c772db35de75ce0e4595e7ca8c'
         owner_id: 43724913
         repo_id: 442947557
-    'taiki-e/setup-cross-toolchain-action@12b7ad4acfa95a1476779d6c06699b96ec1691f8':
-        ref: 'v1.42.0'
-        commit: 'sha1-12b7ad4acfa95a1476779d6c06699b96ec1691f8'
+    'taiki-e/setup-cross-toolchain-action@be174937b799f896bac421e9f8250f4fff986a3c':
+        ref: 'v1.43.0'
+        commit: 'sha1-be174937b799f896bac421e9f8250f4fff986a3c'
         owner_id: 43724913
         repo_id: 461571383
     'taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6':
