@@ -8,6 +8,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.37.0](https://github.com/jdx/pitchfork/compare/v2.36.0...v2.37.0) - 2026-11-30
+
+### Added
+
+- *(config)* add per-daemon proxy_auto_start to override proxy.auto_start ([#1163](https://github.com/jdx/pitchfork/pull/1163))
+- *(config)* define reusable daemon templates with numbered or named instances ([#1155](https://github.com/jdx/pitchfork/pull/1155))
+- *(config)* add port bump step for daemons limited to spaced ports ([#1154](https://github.com/jdx/pitchfork/pull/1154))
+
+### Fixed
+
+- *(deps)* update rust crates ([#1171](https://github.com/jdx/pitchfork/pull/1171))
+- *(deps)* drop reqwest's removed rustls-native-certs feature ([#1177](https://github.com/jdx/pitchfork/pull/1177))
+- *(deps)* update notify to v9 and notify-debouncer-full to v0.8 ([#1174](https://github.com/jdx/pitchfork/pull/1174))
+- *(config)* give each git worktree its own namespace for subdirectory configs ([#1168](https://github.com/jdx/pitchfork/pull/1168))
+- *(deps)* update rust crates ([#1150](https://github.com/jdx/pitchfork/pull/1150))
+
+### Other
+
+- *(deps)* lock file maintenance ([#1182](https://github.com/jdx/pitchfork/pull/1182))
+- *(deps)* lock file maintenance ([#1180](https://github.com/jdx/pitchfork/pull/1180))
+- *(deps)* lock file maintenance ([#1179](https://github.com/jdx/pitchfork/pull/1179))
+- *(deps)* lock file maintenance ([#1178](https://github.com/jdx/pitchfork/pull/1178))
+- *(deps)* lock file maintenance ([#1173](https://github.com/jdx/pitchfork/pull/1173))
+- *(deps)* update rust crate xx to v2.6.4 ([#1158](https://github.com/jdx/pitchfork/pull/1158))
+- *(deps)* lock file maintenance ([#1160](https://github.com/jdx/pitchfork/pull/1160))
+- *(deps)* lock file maintenance ([#1157](https://github.com/jdx/pitchfork/pull/1157))
+- *(deps)* lock file maintenance ([#1151](https://github.com/jdx/pitchfork/pull/1151))
+
 ## [2.36.0](https://github.com/jdx/pitchfork/compare/v2.35.0...v2.36.0) - 2026-11-21
 
 ### Added
