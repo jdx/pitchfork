@@ -1160,6 +1160,99 @@ fn validate_namespace(path: &Path, namespace: &str) -> Result<String> {
     Ok(namespace.to_string())
 }
 
+/// The namespace a project directory gets when no config or registration names one.
+///
+/// This is the directory name. A project in a subdirectory of a linked git
+/// worktree is prefixed with the worktree's directory name (`feature-a-app`),
+/// because the same subdirectory exists in every worktree of the repository and
+/// would otherwise give them all one namespace. The primary checkout and a
+/// worktree's root directory keep the plain directory name.
+fn derived_namespace_for_dir(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    if dir.join(".git").exists() {
+        return Some(name.to_string());
+    }
+    match linked_worktree_root(dir)
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+    {
+        Some(wt_name) => Some(format!("{wt_name}-{name}")),
+        None => Some(name.to_string()),
+    }
+}
+
+/// The root of the linked git worktree containing `dir`, if any.
+///
+/// The nearest `.git` above `dir` decides: a linked worktree has a `.git` file
+/// whose `gitdir:` points at `<common dir>/worktrees/<name>`, an
+/// administrative directory holding a `commondir` file. Unlike the
+/// proxy's checkout detection, this accepts any common directory, so worktrees
+/// of a bare repository or a `--separate-git-dir` clone count too. A `.git`
+/// directory (a primary checkout) or a pointer elsewhere (a submodule, or the
+/// primary checkout of a `--separate-git-dir` clone) is not a linked worktree.
+fn linked_worktree_root(dir: &Path) -> Option<PathBuf> {
+    let start = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for current in start.ancestors() {
+        let git = current.join(".git");
+        if git.is_dir() {
+            return None;
+        }
+        if git.is_file() {
+            let content = std::fs::read_to_string(&git).ok()?;
+            let target = content
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+                .trim();
+            // The pointer may be relative (`git worktree add --relative-paths`).
+            // Canonicalizing resolves its `..` components, which a Windows
+            // verbatim path would not; a directory that does not exist is no
+            // worktree.
+            let gitdir = dunce::canonicalize(current.join(target)).ok()?;
+            // Git writes `commondir` only into a linked worktree's
+            // administrative directory; a `--separate-git-dir` repository has
+            // none, even when it happens to sit under a `worktrees` folder.
+            let is_linked = gitdir
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "worktrees")
+                && gitdir.join("commondir").is_file();
+            return is_linked.then(|| current.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Turn a directory-derived namespace into a valid one, or `None` when nothing usable is left.
+///
+/// A name that is already valid comes back unchanged. Otherwise ASCII
+/// characters a namespace cannot hold (spaces, punctuation) become `-`, runs
+/// of `-` or `.` collapse to one, and leading and trailing `-` are trimmed, so
+/// a worktree directory such as `review--1234` gets the namespace
+/// `review-1234`. A name with non-ASCII characters is not rewritten, since
+/// most of it would be lost; it still needs an explicit namespace. Only
+/// derived names are sanitized: an explicit `namespace = "..."` is used as
+/// written or rejected.
+fn sanitize_derived_namespace(raw: &str) -> Option<String> {
+    if !raw.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+            c
+        } else {
+            '-'
+        };
+        if (c == '-' || c == '.') && out.ends_with(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    let trimmed = out.trim_matches('-');
+    (!trimmed.is_empty() && trimmed != ".").then(|| trimmed.to_string())
+}
+
 fn derive_namespace_from_dir(path: &Path) -> Result<String> {
     let dir_for_namespace = project_dir_for_config(path);
     if let Some(namespace) = dir_for_namespace
@@ -1168,12 +1261,16 @@ fn derive_namespace_from_dir(path: &Path) -> Result<String> {
     {
         return validate_namespace(path, &namespace);
     }
-    let raw_namespace = dir_for_namespace
+    let dir = dir_for_namespace
         .as_deref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?
-        .to_string();
+        .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?;
+    let raw_namespace = derived_namespace_for_dir(dir)
+        .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?;
+    if let Some(namespace) = sanitize_derived_namespace(&raw_namespace)
+        && DaemonId::try_new(&namespace, "probe").is_ok()
+    {
+        return Ok(namespace);
+    }
 
     validate_namespace(path, &raw_namespace).map_err(|e| {
         ConfigParseError::InvalidNamespace {
@@ -4726,6 +4823,88 @@ dir = "~/projects/web"
         symlink(&sub, &link).unwrap();
 
         assert_eq!(find_project_root(&link), Some(repo.canonicalize().unwrap()));
+    }
+
+    /// A config in a subdirectory of a linked worktree gets the worktree's
+    /// name in its derived namespace, so each worktree has its own namespace.
+    #[test]
+    fn test_derived_namespace_in_worktree_subdirectory_includes_worktree_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("demo");
+        std::fs::create_dir_all(primary.join("app")).unwrap();
+        for name in ["feature-a", "review--1234"] {
+            let admin = primary.join(".git/worktrees").join(name);
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+            let wt = temp.path().join(name);
+            std::fs::create_dir_all(wt.join("app")).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        }
+        let ns = |dir: &Path| namespace_from_path(&dir.join("pitchfork.toml")).unwrap();
+
+        // The primary checkout and a worktree root keep the plain directory name.
+        assert_eq!(ns(&primary), "demo");
+        assert_eq!(ns(&primary.join("app")), "app");
+        assert_eq!(ns(&temp.path().join("feature-a")), "feature-a");
+        assert_eq!(ns(&temp.path().join("review--1234")), "review-1234");
+
+        // A subdirectory of a linked worktree is prefixed with the worktree name.
+        assert_eq!(ns(&temp.path().join("feature-a/app")), "feature-a-app");
+        assert_eq!(ns(&temp.path().join("review--1234/app")), "review-1234-app");
+
+        // A relative `gitdir:` pointer (`git worktree add --relative-paths`).
+        let admin = primary.join(".git/worktrees/rel");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let rel = temp.path().join("rel");
+        std::fs::create_dir_all(rel.join("app")).unwrap();
+        std::fs::write(rel.join(".git"), "gitdir: ../demo/.git/worktrees/rel\n").unwrap();
+        assert_eq!(ns(&rel.join("app")), "rel-app");
+
+        // Worktrees of a bare repository are linked worktrees too.
+        let bare = temp.path().join("demo.git");
+        for name in ["bare-a", "bare-b"] {
+            let admin = bare.join("worktrees").join(name);
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+            let wt = temp.path().join(name);
+            std::fs::create_dir_all(wt.join("app")).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        }
+        assert_eq!(ns(&temp.path().join("bare-a/app")), "bare-a-app");
+        assert_eq!(ns(&temp.path().join("bare-b/app")), "bare-b-app");
+
+        // A submodule's `.git` file points into `.git/modules`, not a worktree.
+        let sub = primary.join("vendor/lib");
+        std::fs::create_dir_all(sub.join("app")).unwrap();
+        std::fs::create_dir_all(primary.join(".git/modules/lib")).unwrap();
+        std::fs::write(
+            sub.join(".git"),
+            format!("gitdir: {}\n", primary.join(".git/modules/lib").display()),
+        )
+        .unwrap();
+        assert_eq!(ns(&sub.join("app")), "app");
+
+        // A `--separate-git-dir` primary checkout whose git directory sits
+        // under a folder named `worktrees` has no `commondir`, so it is not linked.
+        let separate = temp.path().join("separate");
+        let meta = temp.path().join("metadata/worktrees/main");
+        std::fs::create_dir_all(separate.join("app")).unwrap();
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(
+            separate.join(".git"),
+            format!("gitdir: {}\n", meta.display()),
+        )
+        .unwrap();
+        assert_eq!(ns(&separate.join("app")), "app");
+
+        // An explicit namespace still wins.
+        std::fs::write(
+            temp.path().join("feature-a/app/pitchfork.toml"),
+            "namespace = \"custom\"\n",
+        )
+        .unwrap();
+        assert_eq!(ns(&temp.path().join("feature-a/app")), "custom");
     }
 
     /// Build a real git repository with a linked worktree and assert that

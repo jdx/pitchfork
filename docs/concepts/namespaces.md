@@ -33,7 +33,9 @@ Namespace derivation rules:
 - `~/.config/pitchfork/config.toml` and `/etc/pitchfork/config.toml` use namespace `global`
 - Project configs use top-level `namespace = "..."` when provided
 - Otherwise project configs use the project directory name (`.config/` files use its parent)
-- If the derived directory namespace is invalid (e.g. contains `--`, spaces, or non-ASCII), loading fails with a clear error and you should set `namespace`
+- A project in a subdirectory of a linked Git worktree prefixes that name with the worktree's directory name (see [Git Worktrees](#git-worktrees))
+- A derived name that is not a valid namespace is sanitized: spaces and other ASCII punctuation become `-`, and runs of `-` collapse, so `review--1234` becomes `review-1234`
+- If a directory name contains non-ASCII characters, loading fails with a clear error and you should set `namespace`
 
 Example override:
 
@@ -86,6 +88,14 @@ Qualified IDs are parsed directly even without a local `pitchfork.toml`. A name 
 Pitchfork supports Git worktrees out of the box — no extra configuration required.
 
 Namespaces are derived from the directory a project config lives in, and every worktree is a separate directory. Worktrees with distinct directory names therefore get distinct namespaces. Worktrees with the same final directory name need explicit namespace overrides to avoid collisions.
+
+When the config lives in a subdirectory of the repository, that subdirectory has the same name in every worktree. In a linked worktree, pitchfork prefixes its derived namespace with the worktree's directory name, so each worktree still gets its own namespace without any extra file:
+
+| Config | Namespace |
+|--------|-----------|
+| `~/demo/app/pitchfork.toml` (main checkout) | `app` |
+| `~/feature-a/app/pitchfork.toml` (linked worktree) | `feature-a-app` |
+| `~/feature-b/app/pitchfork.toml` (linked worktree) | `feature-b-app` |
 
 ```bash
 cd ~/myapp-feature            # a linked worktree
@@ -157,7 +167,7 @@ Daemon IDs have the following restrictions:
 
 The `--` sequence is reserved for internal path encoding (converting `namespace/daemon` to `namespace--daemon` for filesystem storage).
 
-Because of this, project directory names containing `--` (or other invalid namespace characters) require an explicit top-level `namespace` override.
+A namespace derived from a directory name is sanitized to follow these rules, so a directory named `my--app` or `my app` gets the namespace `my-app`. Directory names with non-ASCII characters are not rewritten and require an explicit top-level `namespace` override. An explicit `namespace` must already follow these rules.
 
 ## Path encoding
 
