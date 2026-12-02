@@ -76,7 +76,7 @@
       "default": {}
     },
     "worktree_label": {
-      "description": "Hostname label for this checkout when it is a linked git worktree.\n\nOverrides the worktree directory's name in proxy hostnames.",
+      "description": "Hostname label for this checkout when it is a linked git worktree.\n\nOverrides the worktree directory's name in proxy hostnames. A Tera\ntemplate rendered with `worktree.name`, `worktree.parent`, and\n`worktree.path`, e.g. `{{ worktree.parent }}`.",
       "type": [
         "string",
         "null"

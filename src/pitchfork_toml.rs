@@ -559,7 +559,9 @@ pub struct PitchforkToml {
     pub namespace: Option<String>,
     /// Hostname label for this checkout when it is a linked git worktree.
     ///
-    /// Overrides the worktree directory's name in proxy hostnames.
+    /// Overrides the worktree directory's name in proxy hostnames. A Tera
+    /// template rendered with `worktree.name`, `worktree.parent`, and
+    /// `worktree.path`, e.g. `{{ worktree.parent }}`.
     #[schemars(default, with = "Option<String>")]
     pub worktree_label: Option<String>,
     /// Settings configuration (merged from all config files).

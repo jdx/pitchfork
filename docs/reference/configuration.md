@@ -120,8 +120,17 @@ worktree_label = "fix-login"
 With the proxy enabled, the daemon `api` uses
 `api.fix-login.<project>.<tld>`. Set this in `pitchfork.local.toml` or an external
 config registered for the checkout so other worktrees do not inherit the same
-label. It has no effect in the primary checkout. See
-[hostnames](/guides/port-management#hostnames).
+label. It has no effect in the primary checkout.
+
+The value is a Tera template rendered for each worktree with `worktree.name`,
+`worktree.parent`, and `worktree.path`, so a committed rule can give every
+worktree its own label:
+
+```toml
+worktree_label = "{{ worktree.parent }}"
+```
+
+See [hostnames](/guides/port-management#hostnames).
 
 ## Shared environment
 

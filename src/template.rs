@@ -702,6 +702,36 @@ pub(crate) fn mise_enabled(config: &PitchforkTomlDaemon) -> bool {
     })
 }
 
+/// Render a `worktree_label` for the linked worktree at `worktree`.
+///
+/// The template sees only the worktree's location, so the same committed
+/// config gives each checkout its own label, and the result does not depend on
+/// which process resolves it (the supervisor, `pitchfork proxy status` run from
+/// another checkout, or a CLI started from that worktree):
+///
+/// - `worktree.name`: the worktree directory's name
+/// - `worktree.parent`: the name of the directory containing it
+/// - `worktree.path`: its absolute path
+pub fn render_worktree_label(
+    template: &str,
+    worktree: &std::path::Path,
+) -> tera::TeraResult<String> {
+    let name = |p: &std::path::Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut wt = HashMap::new();
+    wt.insert("name", name(worktree));
+    wt.insert("parent", worktree.parent().map(name).unwrap_or_default());
+    wt.insert("path", worktree.to_string_lossy().into_owned());
+    let mut ctx = tera::Context::new();
+    ctx.insert("worktree", &wt);
+    let mut tera = new_tera();
+    tera.add_raw_template("worktree_label", template)?;
+    tera.render("worktree_label", &ctx)
+}
+
 fn contains_template_syntax(template: &str) -> bool {
     template.contains("{{") || template.contains("{%") || template.contains("{#")
 }
