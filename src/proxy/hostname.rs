@@ -305,10 +305,20 @@ fn pick_project_label(
 /// The worktree label for a linked worktree directory.
 ///
 /// Defaults to the directory name, overridden by the `worktree_label` key in
-/// that worktree's own configuration files.
+/// that worktree's own configuration files. The key is a Tera template
+/// rendered against the worktree's location, so one committed rule such as
+/// `{{ worktree.parent }}` gives every worktree its own label. A template
+/// that fails to render leaves the worktree without a label (and unrouted)
+/// rather than quietly falling back to a hostname the user did not ask for.
 pub fn worktree_label(worktree: &Path) -> Option<String> {
     if let Some(label) = PitchforkToml::project_worktree_label(worktree) {
-        return sanitize_label(&label);
+        return match crate::template::render_worktree_label(&label, worktree) {
+            Ok(rendered) => sanitize_label(&rendered),
+            Err(e) => {
+                log::warn!("{}: cannot render worktree_label: {e}", worktree.display());
+                None
+            }
+        };
     }
     sanitize_label(&worktree.file_name()?.to_string_lossy())
 }
@@ -1563,6 +1573,39 @@ mod tests {
 
         std::fs::write(wt.join("pitchfork.toml"), "worktree_label = \"Fix 1\"\n").unwrap();
         assert_eq!(worktree_label(&wt).as_deref(), Some("fix-1"));
+    }
+
+    /// A committed template gives worktrees with the same directory name (the
+    /// Codex layout `<id>/<repo>`) distinct labels.
+    #[test]
+    fn test_worktree_label_template() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = "worktree_label = \"{{ worktree.parent }}\"\n";
+        let mut labels = Vec::new();
+        for id in ["abc1", "Def2"] {
+            let wt = temp.path().join(id).join("my-app");
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(wt.join("pitchfork.toml"), config).unwrap();
+            labels.push(worktree_label(&wt));
+        }
+        assert_eq!(labels, [Some("abc1".into()), Some("def2".into())]);
+
+        let wt = temp.path().join("abc1").join("my-app");
+        std::fs::write(
+            wt.join("pitchfork.local.toml"),
+            "worktree_label = \"w-{{ worktree.name }}-{{ worktree.path | split(pat='/') | length }}\"\n",
+        )
+        .unwrap();
+        let depth = wt.to_string_lossy().split('/').count();
+        assert_eq!(worktree_label(&wt), Some(format!("w-my-app-{depth}")));
+
+        // A template that does not render leaves the worktree unrouted.
+        std::fs::write(
+            wt.join("pitchfork.local.toml"),
+            "worktree_label = \"{{ nope }}\"\n",
+        )
+        .unwrap();
+        assert_eq!(worktree_label(&wt), None);
     }
 
     /// A daemon opts out with `proxy = false` and gets no hostname; one without

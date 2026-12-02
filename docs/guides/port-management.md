@@ -516,8 +516,32 @@ worktree_label = "fix-login"
 ```
 
 You can also set it in an external config registered for that checkout with
-`pitchfork config add`. Keep the label in a checkout-specific file: committing
-the same label for multiple worktrees creates a conflict.
+`pitchfork config add`. Keep a fixed label in a checkout-specific file:
+committing the same label for multiple worktrees creates a conflict.
+
+To define the rule once for every worktree, commit a template instead. The
+`worktree_label` value is rendered as a Tera template for each linked worktree
+with these variables:
+
+| Variable | Value |
+|----------|-------|
+| `worktree.name` | The worktree directory's name |
+| `worktree.parent` | The name of the directory containing the worktree |
+| `worktree.path` | The worktree's absolute path |
+
+For example, tools such as Codex create worktrees at paths like
+`~/.codex/worktrees/abc1/my-app` and `~/.codex/worktrees/def2/my-app`, where
+only the parent directory differs. With this in the committed `pitchfork.toml`:
+
+```toml
+worktree_label = "{{ worktree.parent }}"
+```
+
+the daemon `api` gets `api.abc1.my-app.<tld>` in one worktree and
+`api.def2.my-app.<tld>` in the other. The template is rendered from the
+worktree's path alone, so every checkout and the supervisor agree on the
+label. If the template fails to render, that worktree gets no hostname and a
+warning is logged.
 
 ### Project Discovery
 
