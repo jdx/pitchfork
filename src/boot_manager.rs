@@ -171,16 +171,18 @@ mod imp {
     }
 
     /// Replace the contents of the existing registration at `path` all at
-    /// once, keeping its permissions: a write that fails part way must not
-    /// leave a plist launchd and the next repair cannot read. A symlinked
-    /// registration stays a symlink.
+    /// once, keeping its group, mode, ACL and extended attributes: a write that
+    /// fails part way must not leave a plist launchd and the next repair cannot
+    /// read. If any of those cannot be kept, the registration is left as it
+    /// was. A symlinked registration stays a symlink.
     #[cfg(target_os = "macos")]
     fn replace_registration(path: &std::path::Path, contents: &[u8]) -> Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         let target = path.canonicalize().into_diagnostic()?;
-        let permissions = std::fs::metadata(&target).into_diagnostic()?.permissions();
+        let original = std::fs::File::open(&target).into_diagnostic()?;
+        let metadata = original.metadata().into_diagnostic()?;
         // Not named `*.plist`, so launchd does not pick it up.
         let temp = target.with_extension("plist.pitchfork-tmp");
         // The registration may hold secrets, so the copy is private until it
@@ -199,13 +201,38 @@ mod imp {
             .open(&temp)
             .and_then(|mut file| {
                 file.write_all(contents)?;
-                file.set_permissions(permissions)
+                // The group before the mode, which may grant it access.
+                std::os::unix::fs::fchown(&file, None, Some(metadata.gid()))?;
+                file.set_permissions(metadata.permissions())?;
+                copy_acl_and_xattrs(&original, &file)?;
+                // On disk before the rename can be.
+                file.sync_all()
             })
             .and_then(|()| std::fs::rename(&temp, &target));
         if result.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
         result.into_diagnostic()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn copy_acl_and_xattrs(from: &std::fs::File, to: &std::fs::File) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: both descriptors are open for the duration of the call, and
+        // a null state is allowed.
+        let result = unsafe {
+            libc::fcopyfile(
+                from.as_raw_fd(),
+                to.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]

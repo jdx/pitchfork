@@ -75,7 +75,25 @@ fn stable_boot_plist_preserves_local_policy() {
         std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
         1
     );
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+    // A group other than the one a new file in the directory would get, if the
+    // user running this has one.
+    let inherited = std::fs::metadata(file.parent().unwrap()).unwrap().gid();
+    let groups = Command::new("/usr/bin/id").arg("-G").output().unwrap();
+    let group = String::from_utf8(groups.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|gid| gid.parse::<u32>().unwrap())
+        .find(|gid| *gid != inherited)
+        .unwrap_or(inherited);
+    std::os::unix::fs::chown(&file, None, Some(group)).unwrap();
+    let acl = Command::new("/bin/chmod")
+        .args(["+a", "user:nobody deny read"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(acl.success());
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut older = plist::Value::from_file(&file).unwrap();
     older.as_dictionary_mut().unwrap().remove("ProcessType");
@@ -90,6 +108,14 @@ fn stable_boot_plist_preserves_local_policy() {
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    assert_eq!(std::fs::metadata(&file).unwrap().gid(), group);
+    let listing = Command::new("/bin/ls")
+        .arg("-le")
+        .arg(&file)
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing.contains("nobody deny read"), "{listing}");
     let repaired_in_place = plist::Value::from_file(&file).unwrap();
     assert_eq!(
         repaired_in_place.as_dictionary().unwrap()["ExitTimeOut"].as_signed_integer(),
