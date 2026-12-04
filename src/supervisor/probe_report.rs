@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 /// How much of the end of a probe's output is kept.
@@ -96,10 +97,31 @@ async fn read_into(pipe: Option<impl AsyncRead + Unpin>, tail: &OutputTail) {
     }
 }
 
+/// Send an exited probe's status. A failure waits for the rest of what the probe
+/// wrote, which is about to be quoted. A success is sent at once: nothing quotes
+/// it, and holding it back could carry it past the check's deadline.
+pub(crate) async fn report_exit(
+    status: std::io::Result<ExitStatus>,
+    drain: Option<JoinHandle<()>>,
+    result_tx: oneshot::Sender<std::io::Result<ExitStatus>>,
+) {
+    let Some(drain) = drain else {
+        let _ = result_tx.send(status);
+        return;
+    };
+    if status.as_ref().is_ok_and(ExitStatus::success) {
+        let _ = result_tx.send(status);
+        finish_drain(drain).await;
+    } else {
+        finish_drain(drain).await;
+        let _ = result_tx.send(status);
+    }
+}
+
 /// Wait for the rest of an exited probe's output. Pipes that a process it left
 /// behind still holds go on being read, so that process is neither blocked nor
 /// broken by writing to them.
-pub(crate) async fn finish_drain(mut drain: JoinHandle<()>) {
+async fn finish_drain(mut drain: JoinHandle<()>) {
     if tokio::time::timeout(DRAIN_GRACE, &mut drain).await.is_err() {
         HELD_OPEN.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
@@ -153,6 +175,21 @@ mod tests {
         assert_eq!(quote.chars().count(), TAIL_CHARS + 3);
         assert!(quote.starts_with("...x"));
         assert!(quote.ends_with("the end"));
+    }
+
+    /// With a process still holding the pipes, a success must not wait for them:
+    /// the clock is paused, so any wait would leave nothing received.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn only_a_failure_waits_for_the_rest_of_the_output() {
+        use std::os::unix::process::ExitStatusExt;
+        for (raw, sent_at_once) in [(0, true), (1 << 8, false)] {
+            let drain = tokio::spawn(std::future::pending::<()>());
+            let (tx, mut rx) = oneshot::channel();
+            tokio::spawn(report_exit(Ok(ExitStatus::from_raw(raw)), Some(drain), tx));
+            tokio::task::yield_now().await;
+            assert_eq!(rx.try_recv().is_ok(), sent_at_once, "status {raw}");
+        }
     }
 
     #[test]

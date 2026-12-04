@@ -3,7 +3,7 @@
 //! Contains the core `run()`, `run_once()`, and `stop()` methods for daemon process management.
 
 use super::hooks::{self, HookType, fire_hook};
-use super::probe_report::{OutputTail, ProbeOutcome, describe_attempt, drain_output, finish_drain};
+use super::probe_report::{OutputTail, ProbeOutcome, describe_attempt, drain_output, report_exit};
 use super::{SUPERVISOR, Supervisor};
 use crate::config_types::OneshotWait;
 use crate::daemon::RunOptions;
@@ -290,10 +290,7 @@ pub(crate) fn spawn_cmd_probe(
                 child.wait().await
             }
         };
-        if let Some(drain) = drain {
-            finish_drain(drain).await;
-        }
-        let _ = result_tx.send(status);
+        report_exit(status, drain, result_tx).await;
     });
 
     CmdProbe {
