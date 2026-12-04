@@ -4156,13 +4156,14 @@ mod port_conflict_tests {
     async fn bumping_moves_by_the_configured_step() {
         use crate::daemon_id::DaemonId;
         let _forks = FORKS.lock().await;
-        // A starting port whose stepped candidate is free too.
+        // A starting port whose stepped candidate is free too. Searched in a
+        // fixed range: the ports the OS hands out can stay near the top of the
+        // range, or be busy ten higher, for every try.
         let mut port = None;
-        for _ in 0..50 {
-            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let candidate = probe.local_addr().unwrap().port();
-            drop(probe);
-            if candidate <= 65000 && port_bind_conflict(candidate + 10).await.is_none() {
+        for candidate in (20_000..30_000).step_by(97) {
+            if port_bind_conflict(candidate).await.is_none()
+                && port_bind_conflict(candidate + 10).await.is_none()
+            {
                 port = Some(candidate);
                 break;
             }
