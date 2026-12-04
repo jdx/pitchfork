@@ -30,14 +30,16 @@ const MAX_INSTANCE_LEN: usize = 63;
 /// Dots in an instance name are literal, so a dotted slug is one label here and
 /// can exceed the label limit while its host name is still legal. Such a name
 /// is shortened, with a hash of the whole slug so that two long slugs sharing a
-/// prefix stay distinct. The published host name is not affected.
+/// prefix stay distinct. The `~` before the hash is not allowed in a slug, so a
+/// shortened name cannot equal another slug's own instance name. The published
+/// host name is not affected.
 fn instance_name(slug: &str) -> Cow<'_, str> {
     if slug.len() <= MAX_INSTANCE_LEN {
         return Cow::Borrowed(slug);
     }
     let mut hasher = DefaultHasher::new();
     slug.hash(&mut hasher);
-    let suffix = format!("-{:016x}", hasher.finish());
+    let suffix = format!("~{:016x}", hasher.finish());
     let mut end = MAX_INSTANCE_LEN - suffix.len();
     while !slug.is_char_boundary(end) {
         end -= 1;
@@ -213,5 +215,7 @@ mod tests {
         let two = format!("{prefix}.two");
         assert!(instance_name(&one).len() <= MAX_INSTANCE_LEN);
         assert_ne!(instance_name(&one), instance_name(&two));
+        // `proxy add` accepts no `~`, so no slug can claim a shortened name.
+        assert!(instance_name(&one).contains('~'));
     }
 }
