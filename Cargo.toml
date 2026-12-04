@@ -33,6 +33,7 @@ proxy-tls = ["rcgen", "x509-parser"]
 [dependencies]
 auto-launcher = "1"
 chrono = { version = "0.4", features = ["serde"] }
+tempfile = "3"
 usage_rs = { package = "usage-rs", version = "7", features = ["completions", "diagnostics", "config"] }
 # Direct dependency so the "toml" feature (FileLayer's TOML reader) is enabled;
 # usage-rs's "config" feature re-exports this crate as usage_rs::config.
@@ -145,7 +146,6 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # Parses launchd registrations; exercised on every platform by unit tests.
 plist = "1"
-tempfile = "3"
 # `test-util` for `#[tokio::test(start_paused = true)]`, so tests that assert a
 # timeout holds do not have to sleep through it. Features are additive, and a
 # dev-dependency does not reach the shipped binary.

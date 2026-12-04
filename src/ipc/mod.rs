@@ -206,6 +206,10 @@ pub enum IpcResponse {
         /// observe the attempt's actual (post-bump) ports.
         #[serde(default)]
         resolved_ports: Vec<u16>,
+        /// What failed, when the exit code alone does not say, such as the
+        /// `ready_cmd` that timed out. Absent from a supervisor that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Process was not running but had a PID record (unexpected exit)
     DaemonWasNotRunning,

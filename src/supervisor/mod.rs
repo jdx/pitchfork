@@ -18,6 +18,7 @@ mod idle;
 mod ipc_handlers;
 mod lifecycle;
 mod log_sink;
+mod probe_report;
 #[cfg(unix)]
 mod pty;
 mod retry;

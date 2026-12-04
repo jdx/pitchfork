@@ -377,8 +377,11 @@ impl IpcClient {
                     error_message: None,
                 })
             }
-            IpcResponse::DaemonFailedWithCode { exit_code, .. } => {
+            IpcResponse::DaemonFailedWithCode {
+                exit_code, reason, ..
+            } => {
                 let code = exit_code.unwrap_or(1);
+                let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
                 Ok(RunResult {
                     oneshot: opts.oneshot,
                     started: false,
@@ -386,7 +389,7 @@ impl IpcClient {
                     start_time,
                     resolved_ports: Vec::new(),
                     error_message: Some(format!(
-                        "Daemon {} failed with exit code {}",
+                        "Daemon {} failed with exit code {}{reason}",
                         opts.id, code
                     )),
                 })

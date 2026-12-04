@@ -3,6 +3,7 @@
 //! Contains the core `run()`, `run_once()`, and `stop()` methods for daemon process management.
 
 use super::hooks::{self, HookType, fire_hook};
+use super::probe_report::{ProbeOutcome, describe_attempt};
 use super::{SUPERVISOR, Supervisor};
 use crate::config_types::OneshotWait;
 use crate::daemon::RunOptions;
@@ -49,8 +50,16 @@ type PortProbe = std::pin::Pin<
 
 enum ReadyFailure {
     Exit(Option<i32>),
+    /// Every readiness check passed its deadline; `reason` names the failing
+    /// `ready_cmd`, when there is one.
+    TimedOut {
+        reason: Option<String>,
+    },
     Termination(String),
 }
+
+/// How long a `ready_cmd` may keep failing before the daemon's log says so.
+const READY_CMD_NOTICE_AFTER: Duration = Duration::from_secs(30);
 
 fn resolve_configured_ready_port(
     configured_port: u16,
@@ -117,6 +126,34 @@ pub(crate) fn get_or_compile_regex(pattern: &str) -> Option<Regex> {
 pub(crate) struct CmdProbe {
     pub(crate) cancel_tx: tokio::sync::oneshot::Sender<()>,
     pub(crate) result_rx: tokio::sync::oneshot::Receiver<std::io::Result<std::process::ExitStatus>>,
+    /// What the probe writes to stdout and stderr, when it was captured.
+    output: Option<std::fs::File>,
+    /// Why the probe could not be started.
+    spawn_error: Option<String>,
+}
+
+impl CmdProbe {
+    /// This probe while it has not finished.
+    fn describe_running(&self) -> String {
+        describe_attempt(&ProbeOutcome::Running, self.output.as_ref())
+    }
+
+    /// This probe after `result` arrived without it succeeding.
+    fn describe_failed(
+        &self,
+        result: Result<std::io::Result<std::process::ExitStatus>, oneshot::error::RecvError>,
+    ) -> String {
+        let outcome = match result {
+            Ok(Ok(status)) => ProbeOutcome::Exited(status),
+            Ok(Err(e)) => ProbeOutcome::Failed(e.to_string()),
+            Err(_) => ProbeOutcome::Failed(
+                self.spawn_error
+                    .clone()
+                    .unwrap_or_else(|| "the probe ended without a status".to_string()),
+            ),
+        };
+        describe_attempt(&outcome, self.output.as_ref())
+    }
 }
 
 /// Set the environment pitchfork gives a daemon and its `ready_cmd` probe:
@@ -151,17 +188,21 @@ fn apply_runtime_env(
 /// A probe whose result channel is already closed. The caller treats it the
 /// same as a probe that exited non-zero and respawns it after the
 /// ready_check_interval, preserving the existing retry behaviour.
-fn closed_cmd_probe() -> CmdProbe {
+fn closed_cmd_probe(error: String) -> CmdProbe {
     let (cancel_tx, _) = tokio::sync::oneshot::channel();
     let (_, result_rx) = tokio::sync::oneshot::channel();
     CmdProbe {
         cancel_tx,
         result_rx,
+        output: None,
+        spawn_error: Some(error),
     }
 }
 
 /// Spawn a readiness command probe and return a handle that can be used to wait
-/// for the exit status or cancel the probe.
+/// for the exit status or cancel the probe. With `capture_output` the probe's
+/// stdout and stderr are kept for messages about a failing check; otherwise they
+/// are discarded.
 ///
 /// The probe is started with `kill_on_drop(true)` as a cancellation fallback. The
 /// spawned task waits for the process to exit; if cancellation is requested, it
@@ -173,6 +214,7 @@ pub(crate) fn spawn_cmd_probe(
     retry_count: u32,
     daemon_env: Option<&IndexMap<String, String>>,
     resolved_ports: &[u16],
+    capture_output: bool,
 ) -> CmdProbe {
     let mut command = match cmd {
         // The argv form: the program and its arguments as written, with no
@@ -180,7 +222,7 @@ pub(crate) fn spawn_cmd_probe(
         RunCommand::Argv(argv) => {
             let Some((program, args)) = argv.split_first().filter(|(p, _)| !p.is_empty()) else {
                 warn!("daemon {id}: ready_cmd array has no program to run");
-                return closed_cmd_probe();
+                return closed_cmd_probe("the array has no program to run".to_string());
             };
             let mut c = tokio::process::Command::new(program);
             c.args(args);
@@ -204,10 +246,21 @@ pub(crate) fn spawn_cmd_probe(
             }
         },
     };
+    // A file rather than a pipe: a process the probe leaves behind can hold a
+    // pipe open for good, and would be broken by closing it.
+    let output = capture_output
+        .then(tempfile::tempfile)
+        .and_then(std::io::Result::ok);
+    let sink = || {
+        output
+            .as_ref()
+            .and_then(|file| file.try_clone().ok())
+            .map_or_else(std::process::Stdio::null, std::process::Stdio::from)
+    };
     command
         .current_dir(dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(sink())
+        .stderr(sink())
         .kill_on_drop(true)
         .hide_console_window()
         .close_inherited_fds();
@@ -216,7 +269,7 @@ pub(crate) fn spawn_cmd_probe(
         Ok(child) => child,
         Err(e) => {
             warn!("daemon {id}: failed to spawn command probe: {e}");
-            return closed_cmd_probe();
+            return closed_cmd_probe(format!("could not be started: {e}"));
         }
     };
 
@@ -238,6 +291,8 @@ pub(crate) fn spawn_cmd_probe(
     CmdProbe {
         cancel_tx,
         result_rx,
+        output,
+        spawn_error: None,
     }
 }
 
@@ -912,6 +967,7 @@ impl Supervisor {
                     IpcResponse::DaemonFailedWithCode {
                         exit_code,
                         resolved_ports,
+                        reason,
                     } => {
                         if attempt < opts.retry.count() {
                             // `run_once` reports failure the moment the process
@@ -961,6 +1017,7 @@ impl Supervisor {
                             return Ok(IpcResponse::DaemonFailedWithCode {
                                 exit_code,
                                 resolved_ports,
+                                reason,
                             });
                         }
                     }
@@ -1230,6 +1287,7 @@ impl Supervisor {
                         return IpcResponse::DaemonFailedWithCode {
                             exit_code,
                             resolved_ports: daemon.resolved_port.clone(),
+                            reason: None,
                         };
                     }
                 }
@@ -1245,6 +1303,7 @@ impl Supervisor {
                     return IpcResponse::DaemonFailedWithCode {
                         exit_code: None,
                         resolved_ports: daemon.resolved_port.clone(),
+                        reason: None,
                     };
                 }
                 DaemonStatus::Running
@@ -1262,6 +1321,7 @@ impl Supervisor {
                 return IpcResponse::DaemonFailedWithCode {
                     exit_code: Some(124),
                     resolved_ports: Vec::new(),
+                    reason: None,
                 };
             }
             time::sleep(interval).await;
@@ -2143,8 +2203,16 @@ impl Supervisor {
                     hook_retry_count,
                     readiness_daemon_env.as_ref(),
                     &readiness_resolved_ports,
+                    true,
                 ));
             }
+            // How the latest finished probe failed.
+            let mut cmd_last_failure: Option<String> = None;
+            let mut cmd_notice = ready_cmd
+                .as_ref()
+                .map(|_| Box::pin(time::sleep(READY_CMD_NOTICE_AFTER)));
+            // Names the `ready_cmd` once its deadline has passed.
+            let mut cmd_timeout_reason: Option<String> = None;
 
             // Use a channel to communicate process exit status
             let (exit_tx, mut exit_rx) =
@@ -2365,9 +2433,24 @@ impl Supervisor {
                     }, if !ready_notified && ready_cmd.is_some() => {
                         cmd_exhausted = true;
                         cmd_deadline = None;
+                        if let Some(ref cmd) = ready_cmd {
+                            let attempt = cmd_last_failure
+                                .take()
+                                .or_else(|| cmd_probe.as_ref().map(CmdProbe::describe_running));
+                            let timeout = cmd.timeout.unwrap_or_default();
+                            cmd_timeout_reason = Some(format!(
+                                "ready_cmd `{}` did not succeed within {} (last attempt: {})",
+                                cmd.run,
+                                humantime::format_duration(timeout),
+                                attempt.as_deref().unwrap_or("none finished"),
+                            ));
+                        }
                         stop_cmd_probe_state(&mut cmd_probe);
                         cmd_respawn_delay = None;
-                        warn!("daemon {id}: command readiness check timed out");
+                        warn!(
+                            "daemon {id}: command readiness check timed out: {}",
+                            cmd_timeout_reason.as_deref().unwrap_or_default()
+                        );
                         let any_remaining = any_ready_check_remaining(
                             ready_output.as_ref(),
                             output_exhausted,
@@ -2386,6 +2469,30 @@ impl Supervisor {
                                 opts.stop_signal.unwrap_or_default(),
                             ));
                             break;
+                        }
+                    }
+                    _ = async {
+                        if let Some(ref mut notice) = cmd_notice {
+                            notice.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if !ready_notified && !cmd_exhausted && cmd_notice.is_some() => {
+                        cmd_notice = None;
+                        if let Some(ref cmd) = ready_cmd {
+                            let attempt = cmd_last_failure
+                                .clone()
+                                .or_else(|| cmd_probe.as_ref().map(CmdProbe::describe_running));
+                            let message = format!(
+                                "pitchfork: still waiting for ready_cmd `{}` after {} (last attempt: {})",
+                                cmd.run,
+                                humantime::format_duration(READY_CMD_NOTICE_AFTER),
+                                attempt.as_deref().unwrap_or("none finished"),
+                            );
+                            warn!("daemon {id}: {message}");
+                            // In the daemon's log, which a waiting `start` prints.
+                            log_buffer.push(parse_line(&message));
+                            flush_logs(&mut log_buffer, &mut pending_log_writes);
                         }
                     }
                     _ = async {
@@ -2579,6 +2686,7 @@ impl Supervisor {
                                 hook_retry_count,
                                 readiness_daemon_env.as_ref(),
                                 &readiness_resolved_ports,
+                                true,
                             ));
                         }
                         cmd_respawn_delay = None;
@@ -2593,7 +2701,7 @@ impl Supervisor {
                         // The probe task has finished; remove the handle so it is not
                         // cancelled or reused. This must happen only after this branch
                         // actually wins the select, not while constructing the future.
-                        let _ = cmd_probe.take();
+                        let probe = cmd_probe.take();
                         match result {
                             Ok(Ok(status)) if status.success() => {
                                 info!("daemon {id} ready: readiness command succeeded");
@@ -2612,7 +2720,8 @@ impl Supervisor {
                                     detect_and_store_active_port(id.clone(), daemon_pid);
                                 }
                             }
-                            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                            failed => {
+                                cmd_last_failure = probe.map(|p| p.describe_failed(failed));
                                 trace!("daemon {id} cmd check: command not ready, will respawn");
                                 cmd_respawn_delay = Some(Box::pin(time::sleep(ready_check_interval)));
                             }
@@ -2778,7 +2887,9 @@ impl Supervisor {
                     Ok(_) => {
                         // The process is gone; free its ports before the drain.
                         port_claim.take();
-                        ReadyFailure::Exit(Some(124))
+                        ReadyFailure::TimedOut {
+                            reason: cmd_timeout_reason.take(),
+                        }
                     }
                     Err(error) => {
                         let error = format!(
@@ -3046,6 +3157,22 @@ impl Supervisor {
                         IpcResponse::DaemonFailedWithCode {
                             exit_code,
                             resolved_ports: attempt_resolved_ports,
+                            reason: None,
+                        }
+                    }
+                    Ok(Err(ReadyFailure::TimedOut { reason })) => {
+                        error!(
+                            "daemon {id} failed before becoming ready: {}",
+                            reason.as_deref().unwrap_or("readiness timed out")
+                        );
+                        if using_sink && last_attempt {
+                            super::log_sink::wait_for_output(&id, spawn_time, SINK_OUTPUT_TIMEOUT)
+                                .await;
+                        }
+                        IpcResponse::DaemonFailedWithCode {
+                            exit_code: Some(124),
+                            resolved_ports: attempt_resolved_ports,
+                            reason,
                         }
                     }
                     Ok(Err(ReadyFailure::Termination(error))) => {
@@ -4959,7 +5086,15 @@ mod ready_check_tests {
     #[tokio::test]
     async fn spawn_cmd_probe_reports_success() {
         let id = DaemonId::new("global", "probe-test");
-        let probe = spawn_cmd_probe(&id, &"true".into(), &std::env::temp_dir(), 0, None, &[]);
+        let probe = spawn_cmd_probe(
+            &id,
+            &"true".into(),
+            &std::env::temp_dir(),
+            0,
+            None,
+            &[],
+            false,
+        );
         let status = probe.result_rx.await.unwrap().unwrap();
         assert!(status.success());
     }
@@ -4985,6 +5120,7 @@ mod ready_check_tests {
             0,
             None,
             &[],
+            false,
         );
         assert!(probe.result_rx.await.unwrap().unwrap().success());
         // Through a shell, the unquoted string would split and expand, and fail.
@@ -4995,19 +5131,55 @@ mod ready_check_tests {
             0,
             None,
             &[],
+            false,
         );
         assert!(!probe.result_rx.await.unwrap().unwrap().success());
-        let probe = spawn_cmd_probe(&id, &argv("different"), &std::env::temp_dir(), 0, None, &[]);
+        let probe = spawn_cmd_probe(
+            &id,
+            &argv("different"),
+            &std::env::temp_dir(),
+            0,
+            None,
+            &[],
+            false,
+        );
         assert!(!probe.result_rx.await.unwrap().unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn a_captured_probe_reports_its_status_and_output() {
+        let id = DaemonId::new("global", "probe-test");
+        let mut probe = spawn_cmd_probe(
+            &id,
+            &"echo not yet&& exit 3".into(),
+            &std::env::temp_dir(),
+            0,
+            None,
+            &[],
+            true,
+        );
+        let result = (&mut probe.result_rx).await;
+        let report = probe.describe_failed(result);
+        assert!(report.contains('3'), "{report}");
+        assert!(report.ends_with(": not yet"), "{report}");
     }
 
     #[tokio::test]
     async fn spawn_cmd_probe_stops_on_request() {
         let id = DaemonId::new("global", "probe-test");
-        let probe = spawn_cmd_probe(&id, &"sleep 30".into(), &std::env::temp_dir(), 0, None, &[]);
+        let probe = spawn_cmd_probe(
+            &id,
+            &"sleep 30".into(),
+            &std::env::temp_dir(),
+            0,
+            None,
+            &[],
+            false,
+        );
         let CmdProbe {
             cancel_tx,
             result_rx,
+            ..
         } = probe;
         let _ = cancel_tx.send(());
         let status = result_rx.await.unwrap().unwrap();
@@ -5032,6 +5204,7 @@ mod ready_check_tests {
             2,
             Some(&daemon_env),
             &[4100, 5100],
+            false,
         );
         let status = probe.result_rx.await.unwrap().unwrap();
         assert!(status.success());
