@@ -669,8 +669,10 @@ pitchfork proxy add w537 --daemon web
 pitchfork proxy add emails.w537 --daemon emails
 ```
 
-An exact slug takes precedence over [wildcard matching](#wildcard-subdomain-matching),
-so other subdomains of `w537.<tld>` still reach `web`.
+An exact slug takes precedence over [wildcard matching](#wildcard-subdomain-matching).
+With `proxy.wildcard` enabled, a subdomain with no slug of its own reaches the
+nearest registered parent: `x.emails.w537.<tld>` reaches `emails`, and
+`x.w537.<tld>` reaches `web`.
 
 #### Public URL behind a tunnel {#slug-public-url}
 
