@@ -69,6 +69,23 @@ fn stable_boot_plist_preserves_local_policy() {
         newer.to_file_xml(&file).unwrap();
         drop(lock);
     });
+    // The repair replaces the file whole, keeping its mode and leaving nothing
+    // beside it.
+    assert_eq!(
+        std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+        1
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut older = plist::Value::from_file(&file).unwrap();
+    older.as_dictionary_mut().unwrap().remove("ProcessType");
+    older.to_file_xml(&file).unwrap();
+    manager.check_and_reregister_if_stale();
+    assert!(manager.is_current_level_up_to_date().unwrap());
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let repaired_in_place = plist::Value::from_file(&file).unwrap();
     assert_eq!(
         repaired_in_place.as_dictionary().unwrap()["ExitTimeOut"].as_signed_integer(),

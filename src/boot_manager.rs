@@ -170,6 +170,25 @@ mod imp {
         Ok(handle)
     }
 
+    /// Replace the contents of the existing registration at `path` all at
+    /// once, keeping its permissions: a write that fails part way must not
+    /// leave a plist launchd and the next repair cannot read. A symlinked
+    /// registration stays a symlink.
+    #[cfg(target_os = "macos")]
+    fn replace_registration(path: &std::path::Path, contents: &[u8]) -> Result<()> {
+        let target = path.canonicalize().into_diagnostic()?;
+        let permissions = std::fs::metadata(&target).into_diagnostic()?.permissions();
+        // Not named `*.plist`, so launchd does not pick it up.
+        let temp = target.with_extension("plist.pitchfork-tmp");
+        let result = std::fs::write(&temp, contents)
+            .and_then(|()| std::fs::set_permissions(&temp, permissions))
+            .and_then(|()| std::fs::rename(&temp, &target));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result.into_diagnostic()
+    }
+
     #[cfg(target_os = "macos")]
     fn add_launchd_keys(path: &std::path::Path, previous: Option<&[u8]>) -> Result<()> {
         let mut contents = std::fs::read(path).into_diagnostic()?;
@@ -189,7 +208,7 @@ mod imp {
             changed = true;
         }
         if changed {
-            std::fs::write(path, contents).into_diagnostic()?;
+            replace_registration(path, &contents)?;
         }
         Ok(())
     }
@@ -208,7 +227,7 @@ mod imp {
         let Some(updated) = super::launchd_with_process_type(&contents) else {
             return Ok(false);
         };
-        std::fs::write(path, updated).into_diagnostic()?;
+        replace_registration(path, &updated)?;
         Ok(true)
     }
 
