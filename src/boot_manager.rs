@@ -101,8 +101,8 @@ mod imp {
     /// does not emit: crash restart (the macOS counterpart of systemd's
     /// `Restart=on-failure`) and the process type.
     fn write_registration(launcher: &AutoLaunch) -> Result<()> {
-        // `enable` writes the plist anew, so a launchd policy the user set on
-        // the registration is read first and put back afterwards.
+        // `enable` writes the plist anew, so what the user set on the
+        // registration is read first and put back afterwards.
         #[cfg(target_os = "macos")]
         let path = current_plist_path()?;
         #[cfg(target_os = "macos")]
@@ -110,7 +110,7 @@ mod imp {
             Ok(previous) => Some(previous),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                warn!("cannot read the existing launchd plist to keep its policy: {e}");
+                warn!("cannot read the existing launchd plist to keep its custom keys: {e}");
                 None
             }
         };
@@ -135,7 +135,9 @@ mod imp {
     fn add_launchd_keys(path: &std::path::Path, previous: Option<&[u8]>) -> Result<()> {
         let mut contents = std::fs::read(path).into_diagnostic()?;
         let mut changed = false;
-        if let Some(restored) = previous.and_then(|p| super::launchd_with_policy_of(&contents, p)) {
+        if let Some(restored) =
+            previous.and_then(|p| super::launchd_with_local_keys_of(&contents, p))
+        {
             contents = restored;
             changed = true;
         }
@@ -747,26 +749,35 @@ fn launchd_program_arguments(plist: &[u8]) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The launchd keys of a registration that a user may set to their own values.
+/// Keys pitchfork writes a default for, where a value the user set wins.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 const LAUNCHD_POLICY_KEYS: [&str; 3] = ["KeepAlive", "ThrottleInterval", "ProcessType"];
 
-/// `plist` with the policy keys (see [`LAUNCHD_POLICY_KEYS`]) of `previous`,
-/// the registration it replaces, or `None` when `previous` has none to carry
-/// over (or either cannot be parsed). Rewriting a registration, as repairing a
-/// stale executable path does, must not drop a policy the user set on it.
+/// Keys of a replaced registration that must not come back: `Program` would
+/// override the executable in the new `ProgramArguments`, and `Disabled` would
+/// keep launchd from loading a registration that was just enabled.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
-fn launchd_with_policy_of(plist: &[u8], previous: &[u8]) -> Option<Vec<u8>> {
+const LAUNCHD_DROPPED_KEYS: [&str; 2] = ["Program", "Disabled"];
+
+/// `plist` with what the user set on `previous`, the registration it replaces,
+/// or `None` when there is nothing to carry over (or either cannot be parsed).
+/// Keys `plist` lacks are copied, apart from [`LAUNCHD_DROPPED_KEYS`], and the
+/// previous values of [`LAUNCHD_POLICY_KEYS`] replace those in `plist`.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn launchd_with_local_keys_of(plist: &[u8], previous: &[u8]) -> Option<Vec<u8>> {
     let previous = plist::Value::from_reader(std::io::Cursor::new(previous)).ok()?;
     let previous = previous.as_dictionary()?;
     let mut value = plist::Value::from_reader(std::io::Cursor::new(plist)).ok()?;
     let dict = value.as_dictionary_mut()?;
     let mut changed = false;
-    for key in LAUNCHD_POLICY_KEYS {
-        if let Some(policy) = previous.get(key)
-            && dict.get(key) != Some(policy)
-        {
-            dict.insert(key.into(), policy.clone());
+    for (key, old) in previous {
+        let key = key.as_str();
+        let carry = match dict.get(key) {
+            Some(new) => new != old && LAUNCHD_POLICY_KEYS.contains(&key),
+            None => !LAUNCHD_DROPPED_KEYS.contains(&key),
+        };
+        if carry {
+            dict.insert(key.into(), old.clone());
             changed = true;
         }
     }
@@ -831,7 +842,7 @@ fn launchd_with_process_type(plist: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::imp::service_args;
     use super::{
-        launchd_program_arguments, launchd_with_keep_alive, launchd_with_policy_of,
+        launchd_program_arguments, launchd_with_keep_alive, launchd_with_local_keys_of,
         launchd_with_process_type, systemd_exec_start,
     };
     use crate::env::invoking_user_arg;
@@ -951,7 +962,7 @@ mod tests {
         let own = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>ProcessType</key><string>Standard</string></dict></plist>"#;
         assert_eq!(launchd_with_process_type(own), None);
-        let restored = launchd_with_policy_of(&updated, own).unwrap();
+        let restored = launchd_with_local_keys_of(&updated, own).unwrap();
         let value = plist::Value::from_reader(std::io::Cursor::new(&restored)).unwrap();
         assert_eq!(
             value.as_dictionary().unwrap()["ProcessType"].as_string(),
@@ -975,11 +986,14 @@ mod tests {
 <dict>
     <key>Label</key><string>pitchfork</string>
     <key>ProgramArguments</key><array><string>/old/pitchfork</string></array>
+    <key>Program</key><string>/old/pitchfork</string>
+    <key>Disabled</key><true/>
+    <key>ExitTimeOut</key><integer>240</integer>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>30</integer>
 </dict>
 </plist>"#;
-        let restored = launchd_with_policy_of(rewritten, previous).unwrap();
+        let restored = launchd_with_local_keys_of(rewritten, previous).unwrap();
         let value = plist::Value::from_reader(std::io::Cursor::new(&restored)).unwrap();
         let dict = value.as_dictionary().unwrap();
         assert_eq!(dict.get("KeepAlive").unwrap().as_boolean(), Some(true));
@@ -991,13 +1005,19 @@ mod tests {
             launchd_program_arguments(&restored).unwrap(),
             vec!["/new/pitchfork".to_string()]
         );
+        assert_eq!(
+            dict.get("ExitTimeOut").unwrap().as_signed_integer(),
+            Some(240)
+        );
+        assert!(!dict.contains_key("Program"));
+        assert!(!dict.contains_key("Disabled"));
         assert_eq!(launchd_with_keep_alive(&restored), None);
 
         // A previous registration with no policy leaves the defaults to come.
         let no_policy = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>Label</key><string>pitchfork</string></dict></plist>"#;
-        assert_eq!(launchd_with_policy_of(rewritten, no_policy), None);
-        assert_eq!(launchd_with_policy_of(rewritten, b"not a plist"), None);
+        assert_eq!(launchd_with_local_keys_of(rewritten, no_policy), None);
+        assert_eq!(launchd_with_local_keys_of(rewritten, b"not a plist"), None);
         assert!(launchd_with_keep_alive(rewritten).is_some());
     }
 

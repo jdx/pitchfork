@@ -40,6 +40,16 @@ fn stable_boot_plist_preserves_local_policy() {
     let dict = plist.as_dictionary_mut().unwrap();
     assert_eq!(dict["ProcessType"].as_string(), Some("Interactive"));
 
+    // `enable` on a registration from an older version keeps custom keys.
+    dict.remove("ProcessType");
+    dict.insert("ExitTimeOut".into(), plist::Value::Integer(240.into()));
+    plist.to_file_xml(&file).unwrap();
+    manager.refresh().unwrap();
+    let mut plist = plist::Value::from_file(&file).unwrap();
+    let dict = plist.as_dictionary_mut().unwrap();
+    assert_eq!(dict["ProcessType"].as_string(), Some("Interactive"));
+    assert_eq!(dict["ExitTimeOut"].as_signed_integer(), Some(240));
+
     // A registration from an older version gets the key on self-repair.
     dict.remove("ProcessType");
     plist.to_file_xml(&file).unwrap();

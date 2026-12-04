@@ -84,7 +84,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/pitchfork.plist
 
 For a system service, use the commands in
 [Update an existing system service](#updating-an-existing-system-level-entry).
-To choose another value, edit `ProcessType` in the plist. Pitchfork keeps it.
+To choose another value, edit `ProcessType` in the plist. Pitchfork keeps it,
+along with other keys you add, when it rewrites the registration.
 
 ## Choose which daemons start {#configure-boot-daemons}
 
