@@ -204,15 +204,20 @@ mod tests {
     async fn a_capture_keeps_its_room_until_the_pipes_close() {
         static ONE: Semaphore = Semaphore::const_new(1);
         let capture = Capture::reserve_from(&ONE).unwrap();
-        // The shell exits at once, leaving a process that holds its output.
+        // The shell exits at once, leaving a process that holds its output
+        // until the test closes its input.
         let mut child = tokio::process::Command::new("sh")
-            .args(["-c", "sleep 1 & echo kept"])
+            .args(["-c", "exec 3<&0; (read -r line <&3) & echo kept"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        // Taken first: waiting for the child would close it.
+        let release = child.stdin.take().unwrap();
         let (tail, drain) = capture.drain(&mut child);
         child.wait().await.unwrap();
         assert!(Capture::reserve_from(&ONE).is_none());
+        drop(release);
         drain.await.unwrap();
         assert!(Capture::reserve_from(&ONE).is_some());
         assert_eq!(tail.quote().as_deref(), Some("kept"));
