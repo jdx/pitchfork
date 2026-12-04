@@ -116,6 +116,18 @@ fn stable_boot_plist_preserves_local_policy() {
         .unwrap();
     let listing = String::from_utf8_lossy(&listing.stdout);
     assert!(listing.contains("nobody deny read"), "{listing}");
+    // A read-only registration is repaired too, and stays read-only.
+    let mut older = plist::Value::from_file(&file).unwrap();
+    older.as_dictionary_mut().unwrap().remove("ProcessType");
+    older.to_file_xml(&file).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    manager.check_and_reregister_if_stale();
+    assert!(manager.is_current_level_up_to_date().unwrap());
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let repaired_in_place = plist::Value::from_file(&file).unwrap();
     assert_eq!(
         repaired_in_place.as_dictionary().unwrap()["ExitTimeOut"].as_signed_integer(),

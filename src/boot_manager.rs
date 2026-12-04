@@ -201,10 +201,11 @@ mod imp {
             .open(&temp)
             .and_then(|mut file| {
                 file.write_all(contents)?;
-                // The group before the mode, which may grant it access.
+                // The group before the mode, which may grant it access, and
+                // the mode last, as it may not allow writing.
                 std::os::unix::fs::fchown(&file, None, Some(metadata.gid()))?;
-                file.set_permissions(metadata.permissions())?;
                 copy_acl_and_xattrs(&original, &file)?;
+                file.set_permissions(metadata.permissions())?;
                 // On disk before the rename can be.
                 file.sync_all()
             })
@@ -254,7 +255,9 @@ mod imp {
             changed = true;
         }
         if changed {
-            replace_registration(path, &contents)?;
+            // In place, as `enable` has just written the file: it keeps its
+            // metadata, and nothing short of write access can stop the keys.
+            std::fs::write(path, contents).into_diagnostic()?;
         }
         Ok(())
     }
