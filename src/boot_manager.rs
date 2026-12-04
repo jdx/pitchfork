@@ -176,12 +176,31 @@ mod imp {
     /// registration stays a symlink.
     #[cfg(target_os = "macos")]
     fn replace_registration(path: &std::path::Path, contents: &[u8]) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
         let target = path.canonicalize().into_diagnostic()?;
         let permissions = std::fs::metadata(&target).into_diagnostic()?.permissions();
         // Not named `*.plist`, so launchd does not pick it up.
         let temp = target.with_extension("plist.pitchfork-tmp");
-        let result = std::fs::write(&temp, contents)
-            .and_then(|()| std::fs::set_permissions(&temp, permissions))
+        // The registration may hold secrets, so the copy is private until it
+        // takes the registration's own permissions. It is always created anew:
+        // one left by an interrupted run keeps whatever mode it had.
+        match std::fs::remove_file(&temp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).into_diagnostic();
+            }
+            _ => {}
+        }
+        let result = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .and_then(|mut file| {
+                file.write_all(contents)?;
+                file.set_permissions(permissions)
+            })
             .and_then(|()| std::fs::rename(&temp, &target));
         if result.is_err() {
             let _ = std::fs::remove_file(&temp);

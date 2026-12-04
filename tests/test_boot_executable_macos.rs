@@ -80,7 +80,11 @@ fn stable_boot_plist_preserves_local_policy() {
     let mut older = plist::Value::from_file(&file).unwrap();
     older.as_dictionary_mut().unwrap().remove("ProcessType");
     older.to_file_xml(&file).unwrap();
+    // A copy left by an interrupted repair does not stop the next one.
+    let leftover = file.with_extension("plist.pitchfork-tmp");
+    std::fs::write(&leftover, "partial").unwrap();
     manager.check_and_reregister_if_stale();
+    assert!(!leftover.exists());
     assert!(manager.is_current_level_up_to_date().unwrap());
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
