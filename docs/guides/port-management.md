@@ -658,6 +658,20 @@ Slugs are resolved before automatic hostnames, so an existing slug wins a
 matching route. Use them for existing integrations, global daemons, or LAN
 mDNS discovery. Project daemons can use automatic hostnames without a slug.
 
+A slug may contain dots to claim a nested hostname. This sends `w537.<tld>` and
+`emails.w537.<tld>` to different daemons:
+
+```bash
+pitchfork proxy add w537 --daemon web
+```
+
+```bash
+pitchfork proxy add emails.w537 --daemon emails
+```
+
+An exact slug takes precedence over [wildcard matching](#wildcard-subdomain-matching),
+so other subdomains of `w537.<tld>` still reach `web`.
+
 #### Public URL behind a tunnel {#slug-public-url}
 
 A tunnel such as `cloudflared` can send a public hostname to the proxy by

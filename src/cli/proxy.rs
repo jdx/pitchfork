@@ -874,6 +874,10 @@ fn collect_projects(
 /// If --dir is not specified, uses the current directory.
 /// If --daemon is not specified, defaults to the slug name.
 ///
+/// A slug may contain dots to claim a nested hostname, such as emails.myapp for
+/// emails.myapp.localhost. It takes precedence over the wildcard match that
+/// would otherwise send that hostname to the slug myapp.
+///
 /// Adding a slug that already exists repoints it, keeping its public URL
 /// unless --public-url gives a new one.
 ///
@@ -882,6 +886,7 @@ fn collect_projects(
 /// ```text
 /// pitchfork proxy add api
 /// pitchfork proxy add api --daemon server
+/// pitchfork proxy add emails.api --daemon emails
 /// pitchfork proxy add api --dir /home/user/my-api --daemon server
 /// pitchfork proxy add api --public-url https://dev.example.com
 /// ```
@@ -915,25 +920,24 @@ impl Add {
         if slug.is_empty() {
             miette::bail!("Slug must be non-empty.");
         }
-        if slug.contains('.') {
-            miette::bail!(
-                "Slug '{slug}' contains a dot ('.'). \
-                 Slugs must not contain dots because they are used as \
-                 DNS subdomain labels in proxy URLs (<slug>.<tld>)."
-            );
-        }
         if !slug
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
             miette::bail!(
                 "Slug '{slug}' contains invalid characters. \
-                 Slugs must be alphanumeric with '-' and '_' allowed."
+                 Slugs must be alphanumeric with '-', '_' and '.' allowed."
             );
         }
-        // The slug becomes a single DNS label in `<slug>.<tld>`, so it has to
-        // fit a label (63 bytes) as well as leave the whole host name inside
-        // 253. A short TLD does not excuse an over-long label.
+        if slug.split('.').any(str::is_empty) {
+            miette::bail!(
+                "Slug '{slug}' has an empty label. \
+                 Dots must separate non-empty labels, as in 'emails.myapp'."
+            );
+        }
+        // The slug becomes the DNS labels left of the TLD in `<slug>.<tld>`, so
+        // each has to fit a label (63 bytes) and the whole host name has to stay
+        // inside 253. A short TLD does not excuse an over-long label.
         //
         // Measured against the TLD actually in force, which LAN mode replaces
         // with `local`; `proxy.tld` alone would check the wrong suffix.
@@ -941,8 +945,8 @@ impl Add {
         let tld = crate::proxy::effective_tld(&settings);
         if !crate::proxy::pac::hostname_fits(slug, tld) {
             miette::bail!(
-                "Slug '{slug}' is too long: it must be at most 63 bytes as a DNS \
-                 label, and '{slug}.{tld}' at most 253 bytes as a host name."
+                "Slug '{slug}' is too long: each dot-separated label must be at most \
+                 63 bytes, and '{slug}.{tld}' at most 253 bytes as a host name."
             );
         }
 

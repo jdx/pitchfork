@@ -100,6 +100,37 @@ EOF
   assert_success
 }
 
+@test "proxy add accepts a dotted slug and rejects empty labels" {
+  local proj="$TEST_TEMP_DIR/dotted-slug"
+  mkdir -p "$proj"
+  cd "$proj"
+  create_pitchfork_toml <<'EOF'
+[daemons.emails]
+run = "sleep 60"
+EOF
+
+  run pitchfork proxy add emails.w537 --daemon emails
+  assert_success
+
+  run pitchfork start emails.w537
+  assert_success
+  run pitchfork status emails.w537
+  assert_success
+  assert_output --partial "dotted-slug/emails"
+  run pitchfork stop emails.w537
+  assert_success
+
+  local bad
+  for bad in .w537 w537. emails..w537; do
+    run pitchfork proxy add "$bad" --daemon emails
+    assert_failure
+    assert_output --partial "empty label"
+  done
+
+  run pitchfork proxy remove emails.w537
+  assert_success
+}
+
 @test "slug takes priority over daemon name in another namespace" {
   local proj_a="$TEST_TEMP_DIR/proj-a"
   local proj_b="$TEST_TEMP_DIR/proj-b"
