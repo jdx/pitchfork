@@ -1101,6 +1101,10 @@ When LAN mode is enabled:
 - The proxy binds to `0.0.0.0` instead of `127.0.0.1` (overridable via `proxy.host`)
 - Automatic project hostnames are not published through mDNS; use a slug for discovery
 - Each registered slug is published as an mDNS address record (`myapp.local → 192.168.1.42`)
+- A [dotted slug](#slugs-legacy) is published too, but some clients do not look up
+  `.local` names with more than one label before `.local`. For example, Ubuntu's
+  default `nss-mdns` setup resolves `myapp.local` but not `emails.myapp.local`.
+  Use a slug without dots for devices like these.
 - Your LAN IP is auto-detected; if it changes, mDNS records are re-published
 
 ### Pinning the LAN IP
