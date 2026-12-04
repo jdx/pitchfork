@@ -6,11 +6,10 @@
 
 use std::collections::VecDeque;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::task::JoinHandle;
 
 /// How much of the end of a probe's output is kept.
@@ -22,12 +21,12 @@ const TAIL_CHARS: usize = 400;
 /// How long an exited probe's output is waited for: a process it left behind can
 /// hold the pipes open.
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
-/// How many probes may have pipes still held open by processes they left behind.
-/// Past this, new probes are not captured, so the supervisor does not run out of
-/// file descriptors.
-const MAX_HELD_OPEN: usize = 32;
+/// How many probes' pipes may be open at once, counting those that processes left
+/// behind still hold. Past this, new probes are not captured, so the supervisor
+/// does not run out of file descriptors.
+const MAX_CAPTURES: usize = 64;
 
-static HELD_OPEN: AtomicUsize = AtomicUsize::new(0);
+static CAPTURES: Semaphore = Semaphore::const_new(MAX_CAPTURES);
 
 /// The end of what a probe wrote. It stays in memory and bounded however much
 /// the probe, or anything it leaves behind, writes.
@@ -35,11 +34,6 @@ static HELD_OPEN: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct OutputTail(Arc<Mutex<VecDeque<u8>>>);
 
 impl OutputTail {
-    /// A tail for a new probe, unless too many earlier ones are still open.
-    pub(crate) fn for_new_probe() -> Option<Self> {
-        (HELD_OPEN.load(Ordering::Relaxed) < MAX_HELD_OPEN).then(Self::default)
-    }
-
     fn push(&self, bytes: &[u8]) {
         let mut tail = self.0.lock().unwrap_or_else(|e| e.into_inner());
         tail.extend(bytes);
@@ -80,13 +74,32 @@ impl OutputTail {
     }
 }
 
-/// Read the child's piped stdout and stderr into `tail` until both close.
-pub(crate) fn drain_output(child: &mut tokio::process::Child, tail: OutputTail) -> JoinHandle<()> {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    tokio::spawn(async move {
-        tokio::join!(read_into(stdout, &tail), read_into(stderr, &tail));
-    })
+/// Room to capture one probe's output, taken before the probe is started.
+pub(crate) struct Capture(SemaphorePermit<'static>);
+
+impl Capture {
+    /// `None` when too many probes' pipes are already open.
+    pub(crate) fn reserve() -> Option<Self> {
+        Self::reserve_from(&CAPTURES)
+    }
+
+    fn reserve_from(slots: &'static Semaphore) -> Option<Self> {
+        slots.try_acquire().ok().map(Self)
+    }
+
+    /// Read the child's piped stdout and stderr until both close, which is also
+    /// how long the room stays taken.
+    pub(crate) fn drain(self, child: &mut tokio::process::Child) -> (OutputTail, JoinHandle<()>) {
+        let tail = OutputTail::default();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let reader = tail.clone();
+        let drain = tokio::spawn(async move {
+            tokio::join!(read_into(stdout, &reader), read_into(stderr, &reader));
+            drop(self.0);
+        });
+        (tail, drain)
+    }
 }
 
 async fn read_into(pipe: Option<impl AsyncRead + Unpin>, tail: &OutputTail) {
@@ -118,17 +131,11 @@ pub(crate) async fn report_exit(
     }
 }
 
-/// Wait for the rest of an exited probe's output. Pipes that a process it left
-/// behind still holds go on being read, so that process is neither blocked nor
-/// broken by writing to them.
-async fn finish_drain(mut drain: JoinHandle<()>) {
-    if tokio::time::timeout(DRAIN_GRACE, &mut drain).await.is_err() {
-        HELD_OPEN.fetch_add(1, Ordering::Relaxed);
-        tokio::spawn(async move {
-            let _ = drain.await;
-            HELD_OPEN.fetch_sub(1, Ordering::Relaxed);
-        });
-    }
+/// Wait for the rest of an exited probe's output. Giving up leaves the reader
+/// running: pipes that a process the probe left behind still holds go on being
+/// read, so that process is neither blocked nor broken by writing to them.
+async fn finish_drain(drain: JoinHandle<()>) {
+    let _ = tokio::time::timeout(DRAIN_GRACE, drain).await;
 }
 
 pub(crate) enum ProbeOutcome {
@@ -190,6 +197,25 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(rx.try_recv().is_ok(), sent_at_once, "status {raw}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_capture_keeps_its_room_until_the_pipes_close() {
+        static ONE: Semaphore = Semaphore::const_new(1);
+        let capture = Capture::reserve_from(&ONE).unwrap();
+        // The shell exits at once, leaving a process that holds its output.
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 1 & echo kept"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tail, drain) = capture.drain(&mut child);
+        child.wait().await.unwrap();
+        assert!(Capture::reserve_from(&ONE).is_none());
+        drain.await.unwrap();
+        assert!(Capture::reserve_from(&ONE).is_some());
+        assert_eq!(tail.quote().as_deref(), Some("kept"));
     }
 
     #[test]

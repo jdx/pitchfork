@@ -3,7 +3,7 @@
 //! Contains the core `run()`, `run_once()`, and `stop()` methods for daemon process management.
 
 use super::hooks::{self, HookType, fire_hook};
-use super::probe_report::{OutputTail, ProbeOutcome, describe_attempt, drain_output, report_exit};
+use super::probe_report::{Capture, OutputTail, ProbeOutcome, describe_attempt, report_exit};
 use super::{SUPERVISOR, Supervisor};
 use crate::config_types::OneshotWait;
 use crate::daemon::RunOptions;
@@ -256,8 +256,8 @@ pub(crate) fn spawn_cmd_probe(
             }
         },
     };
-    let output = capture_output.then(OutputTail::for_new_probe).flatten();
-    let sink = || match output {
+    let capture = capture_output.then(Capture::reserve).flatten();
+    let sink = || match capture {
         Some(_) => std::process::Stdio::piped(),
         None => std::process::Stdio::null(),
     };
@@ -277,7 +277,7 @@ pub(crate) fn spawn_cmd_probe(
         }
     };
 
-    let drain = output.clone().map(|tail| drain_output(&mut child, tail));
+    let (output, drain) = capture.map(|capture| capture.drain(&mut child)).unzip();
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
