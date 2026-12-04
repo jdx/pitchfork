@@ -11,13 +11,54 @@
 //! the network.
 
 use mdns_sd::ServiceDaemon;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
 
 /// The virtual service type used to publish slug hostnames via mDNS.
 /// The service name "pitchfork" is exactly 10 chars, well under the RFC 6763
 /// limit of 15 chars.
 const SERVICE_TYPE: &str = "_pitchfork._tcp.local.";
+
+/// Maximum length of a DNS-SD instance name, which is a single DNS label.
+const MAX_INSTANCE_LEN: usize = 63;
+
+/// The DNS-SD instance name for a slug.
+///
+/// Dots in an instance name are literal, so a dotted slug is one label here and
+/// can exceed the label limit while its host name is still legal. Such a name
+/// is shortened, with a hash of the whole slug so that two long slugs sharing a
+/// prefix stay distinct. The `~` before the hash is not allowed in a slug, so a
+/// shortened name cannot equal another slug's own instance name. The published
+/// host name is not affected.
+fn instance_name(slug: &str) -> Cow<'_, str> {
+    if slug.len() <= MAX_INSTANCE_LEN {
+        return Cow::Borrowed(slug);
+    }
+    let mut hasher = DefaultHasher::new();
+    slug.hash(&mut hasher);
+    let suffix = format!("~{:016x}", hasher.finish());
+    let mut end = MAX_INSTANCE_LEN - suffix.len();
+    while !slug.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!("{}{suffix}", &slug[..end]))
+}
+
+/// The host name to hand `mdns-sd` so that it publishes `hostname`.
+///
+/// `ServiceInfo` wants a trailing dot, and drops one `local.` from a name ending
+/// in `.local.local.`. That is a legal name here, from a slug such as
+/// `api.local`, so it is given one more `local.` for the library to drop.
+fn service_host_name(hostname: &str) -> String {
+    let mut host_name = format!("{hostname}.");
+    if host_name.ends_with(".local.local.") {
+        host_name.push_str("local.");
+    }
+    host_name
+}
 
 /// Manages mDNS address records for slug hostnames on the LAN.
 pub struct MdnsPublisher {
@@ -59,14 +100,14 @@ impl MdnsPublisher {
         }
 
         // Derive instance name from hostname: "myapp.local" → "myapp"
-        let instance_name = hostname.strip_suffix(".local").unwrap_or(hostname);
+        let instance_name = instance_name(hostname.strip_suffix(".local").unwrap_or(hostname));
 
         // ServiceInfo requires host_name to end with ".local."
-        let host_name = format!("{hostname}.");
+        let host_name = service_host_name(hostname);
 
         let service = match mdns_sd::ServiceInfo::new(
             SERVICE_TYPE,
-            instance_name,
+            &instance_name,
             &host_name,
             self.lan_ip.to_string(),
             port,
@@ -168,5 +209,47 @@ impl MdnsPublisher {
         } else {
             log::info!("mDNS: publisher shut down");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_published_host_name_is_the_one_asked_for() {
+        for hostname in [
+            "api.local",
+            "emails.api.local",
+            "api.local.local",
+            "api.local.local.local",
+        ] {
+            let service = mdns_sd::ServiceInfo::new(
+                SERVICE_TYPE,
+                "api",
+                &service_host_name(hostname),
+                "127.0.0.1",
+                443,
+                &[] as &[(&str, &str)],
+            )
+            .unwrap();
+            assert_eq!(service.get_hostname(), format!("{hostname}."));
+        }
+    }
+
+    #[test]
+    fn a_short_slug_is_its_own_instance_name() {
+        assert_eq!(instance_name("emails.w537"), "emails.w537");
+    }
+
+    #[test]
+    fn a_long_dotted_slug_gets_a_distinct_name_that_fits_one_label() {
+        let prefix = "a".repeat(63);
+        let one = format!("{prefix}.one");
+        let two = format!("{prefix}.two");
+        assert!(instance_name(&one).len() <= MAX_INSTANCE_LEN);
+        assert_ne!(instance_name(&one), instance_name(&two));
+        // `proxy add` accepts no `~`, so no slug can claim a shortened name.
+        assert!(instance_name(&one).contains('~'));
     }
 }

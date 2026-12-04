@@ -658,6 +658,22 @@ Slugs are resolved before automatic hostnames, so an existing slug wins a
 matching route. Use them for existing integrations, global daemons, or LAN
 mDNS discovery. Project daemons can use automatic hostnames without a slug.
 
+A slug may contain dots to claim a nested hostname. This sends `w537.<tld>` and
+`emails.w537.<tld>` to different daemons:
+
+```bash
+pitchfork proxy add w537 --daemon web
+```
+
+```bash
+pitchfork proxy add emails.w537 --daemon emails
+```
+
+An exact slug takes precedence over [wildcard matching](#wildcard-subdomain-matching).
+With `proxy.wildcard` enabled, a subdomain with no slug of its own reaches the
+nearest registered parent: `x.emails.w537.<tld>` reaches `emails`, and
+`x.w537.<tld>` reaches `web`.
+
 #### Public URL behind a tunnel {#slug-public-url}
 
 A tunnel such as `cloudflared` can send a public hostname to the proxy by
@@ -1085,6 +1101,10 @@ When LAN mode is enabled:
 - The proxy binds to `0.0.0.0` instead of `127.0.0.1` (overridable via `proxy.host`)
 - Automatic project hostnames are not published through mDNS; use a slug for discovery
 - Each registered slug is published as an mDNS address record (`myapp.local → 192.168.1.42`)
+- A [dotted slug](#slugs-legacy) is published too, but some clients do not look up
+  `.local` names with more than one label before `.local`. For example, Ubuntu's
+  default `nss-mdns` setup resolves `myapp.local` but not `emails.myapp.local`.
+  Use a slug without dots for devices like these.
 - Your LAN IP is auto-detected; if it changes, mDNS records are re-published
 
 ### Pinning the LAN IP

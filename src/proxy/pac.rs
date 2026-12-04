@@ -49,12 +49,15 @@ pub fn is_valid_tld(tld: &str) -> bool {
     })
 }
 
-/// Whether `label` is a legal DNS label and `<label>.<tld>` fits in a host name.
+/// Whether every label of `name` and `<name>.<tld>` as a whole are within the
+/// DNS length limits.
 ///
 /// Two separate limits: a label may not exceed 63 bytes however short the
-/// suffix is, and the whole name may not exceed 253 however short the label is.
-pub fn hostname_fits(label: &str, tld: &str) -> bool {
-    label.len() <= MAX_LABEL && label.len() + 1 + tld.len() <= MAX_HOSTNAME
+/// suffix is, and the whole name may not exceed 253 however short the labels
+/// are. `name` may be several dot-separated labels.
+pub fn hostname_fits(name: &str, tld: &str) -> bool {
+    name.split('.').all(|label| label.len() <= MAX_LABEL)
+        && name.len() + 1 + tld.len() <= MAX_HOSTNAME
 }
 
 /// Generate the PAC script routing `*.<tld>` through `host:port`.
@@ -160,6 +163,13 @@ mod tests {
         // bytes, well inside the host name limit, but the label is not legal.
         assert!(hostname_fits(&"a".repeat(63), "localhost"));
         assert!(!hostname_fits(&"a".repeat(64), "localhost"));
+    }
+
+    #[test]
+    fn the_label_limit_applies_to_each_dotted_label() {
+        let long = "a".repeat(63);
+        assert!(hostname_fits(&format!("{long}.{long}"), "localhost"));
+        assert!(!hostname_fits(&format!("api.{long}a"), "localhost"));
     }
 
     #[test]

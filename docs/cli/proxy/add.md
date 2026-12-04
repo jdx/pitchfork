@@ -14,6 +14,10 @@ registration.
 If --dir is not specified, uses the current directory.
 If --daemon is not specified, defaults to the slug name.
 
+A slug may contain dots to claim a nested hostname, such as emails.myapp for
+emails.myapp.localhost. It takes precedence over the wildcard match that
+would otherwise send that hostname to the slug myapp.
+
 Adding a slug that already exists repoints it, keeping its public URL
 unless --public-url gives a new one.
 
@@ -22,6 +26,7 @@ Example:
 ```text
 pitchfork proxy add api
 pitchfork proxy add api --daemon server
+pitchfork proxy add emails.api --daemon emails
 pitchfork proxy add api --dir /home/user/my-api --daemon server
 pitchfork proxy add api --public-url https://dev.example.com
 ```
