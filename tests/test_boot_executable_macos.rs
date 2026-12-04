@@ -55,14 +55,8 @@ fn stable_boot_plist_preserves_local_policy() {
     dict.remove("ProcessType");
     plist.to_file_xml(&file).unwrap();
     assert!(!manager.is_current_level_up_to_date().unwrap());
-    // The lock is named for the resolved directory and a file that never exists.
-    let key = file
-        .parent()
-        .unwrap()
-        .canonicalize()
-        .unwrap()
-        .join("pitchfork.plist.pitchfork-lock");
-    let lock = xx::fslock::get(&key, false).unwrap();
+    let lock = std::fs::File::open(file.parent().unwrap()).unwrap();
+    lock.lock().unwrap();
     std::thread::scope(|scope| {
         let repair = scope.spawn(|| manager.check_and_reregister_if_stale());
         std::thread::sleep(std::time::Duration::from_millis(300));
