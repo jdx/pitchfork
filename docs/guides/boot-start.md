@@ -65,6 +65,27 @@ Keep the executable and its parent directories trusted, especially for a root
 service. Changing the symlink does not restart the running supervisor. Reload or
 restart the service when ready to use a new target.
 
+## Process priority on macOS {#macos-process-type}
+
+The launchd registration sets `ProcessType` to `Interactive`. launchd throttles
+the CPU and I/O of a job without that key, along with every process it starts, so
+daemons run slower than they do from a shell.
+
+A registration written by an older version gets the key the next time a
+supervisor starts, or when you run `pitchfork boot enable` again. launchd reads
+it when it next loads the service: at your next login or restart, or now if you
+reload it, which interrupts running daemons:
+
+```sh
+pitchfork boot enable
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/pitchfork.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/pitchfork.plist
+```
+
+For a system service, use the commands in
+[Update an existing system service](#updating-an-existing-system-level-entry).
+To choose another value, edit `ProcessType` in the plist. Pitchfork keeps it.
+
 ## Choose which daemons start {#configure-boot-daemons}
 
 Set `boot_start = true` on daemons that should start with the supervisor. For

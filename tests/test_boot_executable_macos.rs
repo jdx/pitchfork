@@ -38,6 +38,22 @@ fn stable_boot_plist_preserves_local_policy() {
         stable.to_str()
     );
     let dict = plist.as_dictionary_mut().unwrap();
+    assert_eq!(dict["ProcessType"].as_string(), Some("Interactive"));
+
+    // A registration from an older version gets the key on self-repair.
+    dict.remove("ProcessType");
+    plist.to_file_xml(&file).unwrap();
+    assert!(!manager.is_current_level_up_to_date().unwrap());
+    manager.check_and_reregister_if_stale();
+    assert!(manager.is_current_level_up_to_date().unwrap());
+    let mut plist = plist::Value::from_file(&file).unwrap();
+    let dict = plist.as_dictionary_mut().unwrap();
+    assert_eq!(dict["ProcessType"].as_string(), Some("Interactive"));
+
+    dict.insert(
+        "ProcessType".into(),
+        plist::Value::String("Standard".into()),
+    );
     dict.insert("KeepAlive".into(), plist::Value::Boolean(true));
     dict.insert("ExitTimeOut".into(), plist::Value::Integer(240.into()));
     plist.to_file_xml(&file).unwrap();
@@ -69,7 +85,11 @@ fn stable_boot_plist_preserves_local_policy() {
             .as_string(),
         stable.to_str()
     );
-    // The rewrite keeps the restart policy set on the registration.
+    // The rewrite keeps the launchd policy set on the registration.
+    assert_eq!(
+        repaired.as_dictionary().unwrap()["ProcessType"].as_string(),
+        Some("Standard")
+    );
     assert_eq!(
         repaired.as_dictionary().unwrap()["KeepAlive"].as_boolean(),
         Some(true)
