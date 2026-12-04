@@ -128,6 +128,20 @@ mod imp {
         if nix::unistd::Uid::effective().is_root() {
             return Ok(SYSTEM_REGISTRATION.into());
         }
+        user_plist_path()
+    }
+
+    /// The plist at the other privilege level from [`current_plist_path`].
+    #[cfg(target_os = "macos")]
+    fn other_plist_path() -> Result<std::path::PathBuf> {
+        if nix::unistd::Uid::effective().is_root() {
+            return user_plist_path();
+        }
+        Ok(SYSTEM_REGISTRATION.into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn user_plist_path() -> Result<std::path::PathBuf> {
         let home =
             dirs::home_dir().ok_or_else(|| miette::miette!("failed to find home directory"))?;
         Ok(home.join("Library/LaunchAgents/pitchfork.plist"))
@@ -139,7 +153,7 @@ mod imp {
     /// before their change.
     #[cfg(target_os = "macos")]
     fn lock_registration(path: &std::path::Path) -> Result<Option<xx::fslock::LockFile>> {
-        xx::fslock::get(path, false).into_diagnostic()
+        xx::fslock::get(&super::registration_lock_key(path), false).into_diagnostic()
     }
 
     #[cfg(target_os = "macos")]
@@ -501,6 +515,8 @@ mod imp {
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if self.other.is_enabled().into_diagnostic()? {
+                #[cfg(target_os = "macos")]
+                let _lock = lock_registration(&other_plist_path()?)?;
                 self.other.disable().into_diagnostic()?;
             }
             #[cfg(target_os = "macos")]
@@ -772,6 +788,21 @@ fn launchd_program_arguments(plist: &[u8]) -> Option<Vec<String>> {
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 const LAUNCHD_POLICY_KEYS: [&str; 3] = ["KeepAlive", "ThrottleInterval", "ProcessType"];
 
+/// What to hand `xx::fslock` to lock the registration at `path`. It names the
+/// lock after the canonical form of an existing file and the given spelling of
+/// a missing one, which differ under a symlinked directory, and a registration
+/// is both before and after it exists. So this resolves the directory and adds
+/// a name no file has.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn registration_lock_key(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".pitchfork-lock");
+    match path.parent().map(std::path::Path::canonicalize) {
+        Some(Ok(parent)) => parent.join(name),
+        _ => path.with_file_name(name),
+    }
+}
+
 /// Keys of a replaced registration that must not come back: `Program` would
 /// override the executable in the new `ProgramArguments`, and `Disabled` would
 /// keep launchd from loading a registration that was just enabled.
@@ -862,7 +893,7 @@ mod tests {
     use super::imp::service_args;
     use super::{
         launchd_program_arguments, launchd_with_keep_alive, launchd_with_local_keys_of,
-        launchd_with_process_type, systemd_exec_start,
+        launchd_with_process_type, registration_lock_key, systemd_exec_start,
     };
     use crate::env::invoking_user_arg;
 
@@ -963,6 +994,24 @@ mod tests {
         assert_eq!(launchd_program_arguments(&updated).unwrap().len(), 2);
         assert_eq!(launchd_with_keep_alive(&updated), None);
         assert_eq!(launchd_with_keep_alive(b"not a plist"), None);
+    }
+
+    #[test]
+    fn registration_lock_key_does_not_depend_on_the_file_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let plist = link.join("pitchfork.plist");
+        let missing = registration_lock_key(&plist);
+        std::fs::write(&plist, "").unwrap();
+        assert_eq!(registration_lock_key(&plist), missing);
+        assert_eq!(
+            registration_lock_key(&real.join("pitchfork.plist")),
+            missing
+        );
+        assert!(!missing.exists());
     }
 
     #[test]
