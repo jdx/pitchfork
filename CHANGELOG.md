@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.38.0](https://github.com/jdx/pitchfork/compare/v2.37.0...v2.38.0) - 2026-12-04
+
+### Added
+
+- *(proxy)* let a committed worktree_label template name each worktree ([#1190](https://github.com/jdx/pitchfork/pull/1190))
+
+### Fixed
+
+- *(proxy)* accept dotted slugs in proxy add ([#1196](https://github.com/jdx/pitchfork/pull/1196))
+- *(supervisor)* report why a ready_cmd keeps failing ([#1194](https://github.com/jdx/pitchfork/pull/1194))
+- *(supervisor)* stop launchd from throttling the supervisor and its daemons ([#1193](https://github.com/jdx/pitchfork/pull/1193))
+
+### Other
+
+- *(deps)* lock file maintenance ([#1184](https://github.com/jdx/pitchfork/pull/1184))
+
 ## [2.37.0](https://github.com/jdx/pitchfork/compare/v2.36.0...v2.37.0) - 2026-11-30
 
 ### Added
