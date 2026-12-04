@@ -97,26 +97,33 @@ mod imp {
         env::invoking_user_arg(argv?.into_iter().map(Into::into))
     }
 
-    /// Write the launchd registration, then add the crash-restart keys that
-    /// `auto-launcher` does not emit (the macOS counterpart of systemd's
-    /// `Restart=on-failure`).
+    /// Write the launchd registration, then add the keys that `auto-launcher`
+    /// does not emit: crash restart (the macOS counterpart of systemd's
+    /// `Restart=on-failure`) and the process type.
     fn write_registration(launcher: &AutoLaunch) -> Result<()> {
-        // `enable` writes the plist anew, so a restart policy the user set on
-        // the registration is read first and put back afterwards.
+        // `enable` writes the plist anew, so what the user set on the
+        // registration is read first and put back afterwards.
         #[cfg(target_os = "macos")]
         let path = current_plist_path()?;
+        // The first registration may come before its directory.
+        #[cfg(target_os = "macos")]
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).into_diagnostic()?;
+        }
+        #[cfg(target_os = "macos")]
+        let _lock = lock_registration(&path)?;
         #[cfg(target_os = "macos")]
         let previous = match std::fs::read(&path) {
             Ok(previous) => Some(previous),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                warn!("cannot read the existing launchd plist to keep its restart policy: {e}");
+                warn!("cannot read the existing launchd plist to keep its custom keys: {e}");
                 None
             }
         };
         launcher.enable().into_diagnostic()?;
         #[cfg(target_os = "macos")]
-        add_keep_alive(&path, previous.as_deref())?;
+        add_launchd_keys(&path, previous.as_deref())?;
         Ok(())
     }
 
@@ -126,17 +133,115 @@ mod imp {
         if nix::unistd::Uid::effective().is_root() {
             return Ok(SYSTEM_REGISTRATION.into());
         }
+        user_plist_path()
+    }
+
+    /// The plist at the other privilege level from [`current_plist_path`].
+    #[cfg(target_os = "macos")]
+    fn other_plist_path() -> Result<std::path::PathBuf> {
+        if nix::unistd::Uid::effective().is_root() {
+            return user_plist_path();
+        }
+        Ok(SYSTEM_REGISTRATION.into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn user_plist_path() -> Result<std::path::PathBuf> {
         let home =
             dirs::home_dir().ok_or_else(|| miette::miette!("failed to find home directory"))?;
         Ok(home.join("Library/LaunchAgents/pitchfork.plist"))
     }
 
+    /// Serializes changes to the registration at `path`. A starting supervisor
+    /// repairs it in the background, possibly while `boot enable` or `boot
+    /// disable` runs; without the lock it could write back a plist it read
+    /// before their change.
+    ///
+    /// The lock is on the directory holding the plist, which must exist: every
+    /// process then locks the same file whatever its `TMPDIR` or however it
+    /// spells the path. Dropping the returned handle releases it.
     #[cfg(target_os = "macos")]
-    fn add_keep_alive(path: &std::path::Path, previous: Option<&[u8]>) -> Result<()> {
+    fn lock_registration(path: &std::path::Path) -> Result<std::fs::File> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| miette::miette!("{} has no parent directory", path.display()))?;
+        let handle = std::fs::File::open(dir).into_diagnostic()?;
+        handle.lock().into_diagnostic()?;
+        Ok(handle)
+    }
+
+    /// Replace the contents of the existing registration at `path` all at
+    /// once, keeping its group, mode, ACL and extended attributes: a write that
+    /// fails part way must not leave a plist launchd and the next repair cannot
+    /// read. If any of those cannot be kept, the registration is left as it
+    /// was. A symlinked registration stays a symlink.
+    #[cfg(target_os = "macos")]
+    fn replace_registration(path: &std::path::Path, contents: &[u8]) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let target = path.canonicalize().into_diagnostic()?;
+        let original = std::fs::File::open(&target).into_diagnostic()?;
+        let metadata = original.metadata().into_diagnostic()?;
+        // Not named `*.plist`, so launchd does not pick it up.
+        let temp = target.with_extension("plist.pitchfork-tmp");
+        // The registration may hold secrets, so the copy is private until it
+        // takes the registration's own permissions. It is always created anew:
+        // one left by an interrupted run keeps whatever mode it had.
+        match std::fs::remove_file(&temp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).into_diagnostic();
+            }
+            _ => {}
+        }
+        let result = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .and_then(|mut file| {
+                file.write_all(contents)?;
+                // The group before the mode, which may grant it access, and
+                // the mode last, as it may not allow writing.
+                std::os::unix::fs::fchown(&file, None, Some(metadata.gid()))?;
+                copy_acl_and_xattrs(&original, &file)?;
+                file.set_permissions(metadata.permissions())?;
+                // On disk before the rename can be.
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&temp, &target));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result.into_diagnostic()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn copy_acl_and_xattrs(from: &std::fs::File, to: &std::fs::File) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: both descriptors are open for the duration of the call, and
+        // a null state is allowed.
+        let result = unsafe {
+            libc::fcopyfile(
+                from.as_raw_fd(),
+                to.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn add_launchd_keys(path: &std::path::Path, previous: Option<&[u8]>) -> Result<()> {
         let mut contents = std::fs::read(path).into_diagnostic()?;
         let mut changed = false;
         if let Some(restored) =
-            previous.and_then(|p| super::launchd_with_restart_policy_of(&contents, p))
+            previous.and_then(|p| super::launchd_with_local_keys_of(&contents, p))
         {
             contents = restored;
             changed = true;
@@ -145,10 +250,34 @@ mod imp {
             contents = updated;
             changed = true;
         }
+        if let Some(updated) = super::launchd_with_process_type(&contents) {
+            contents = updated;
+            changed = true;
+        }
         if changed {
+            // In place, as `enable` has just written the file: it keeps its
+            // metadata, and nothing short of write access can stop the keys.
             std::fs::write(path, contents).into_diagnostic()?;
         }
         Ok(())
+    }
+
+    /// Add a missing `ProcessType` to the registration at `path` without
+    /// rewriting anything else in it. Returns whether it was added.
+    #[cfg(target_os = "macos")]
+    fn add_missing_process_type(path: &std::path::Path) -> Result<bool> {
+        let _lock = lock_registration(path)?;
+        let contents = match std::fs::read(path) {
+            Ok(contents) => contents,
+            // Disabled since the caller looked.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).into_diagnostic(),
+        };
+        let Some(updated) = super::launchd_with_process_type(&contents) else {
+            return Ok(false);
+        };
+        replace_registration(path, &updated)?;
+        Ok(true)
     }
 
     impl BootManager {
@@ -326,11 +455,13 @@ mod imp {
             if registered.as_deref() != Some(self.app_path.as_str()) {
                 return Ok(false);
             }
-            // Registrations written before crash-restart was added lack it.
+            // Registrations written by older versions lack these keys.
             #[cfg(target_os = "macos")]
             {
                 let plist = std::fs::read(current_plist_path()?).into_diagnostic()?;
-                if super::launchd_with_keep_alive(&plist).is_some() {
+                if super::launchd_with_keep_alive(&plist).is_some()
+                    || super::launchd_with_process_type(&plist).is_some()
+                {
                     return Ok(false);
                 }
             }
@@ -460,10 +591,14 @@ mod imp {
         /// afterwards to detect incomplete cleanup.
         pub fn disable(&self) -> Result<()> {
             if self.current.is_enabled().into_diagnostic()? {
+                #[cfg(target_os = "macos")]
+                let _lock = lock_registration(&current_plist_path()?)?;
                 self.current.disable().into_diagnostic()?;
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if self.other.is_enabled().into_diagnostic()? {
+                #[cfg(target_os = "macos")]
+                let _lock = lock_registration(&other_plist_path()?)?;
                 self.other.disable().into_diagnostic()?;
             }
             #[cfg(target_os = "macos")]
@@ -478,10 +613,12 @@ mod imp {
         /// Check whether the registered boot binary path matches the selected
         /// boot executable. If stale (binary moved after a package-manager upgrade),
         /// re-register at the current privilege level so the next boot uses the
-        /// correct path.
+        /// correct path. On macOS, a registration with the right path but no
+        /// `ProcessType` gets one, so that upgrading is enough to stop launchd
+        /// throttling the supervisor from its next load.
         ///
-        /// This is a no-op when boot start is not enabled, or when the registered
-        /// path already matches. Errors are logged and swallowed — this is a
+        /// This is a no-op when boot start is not enabled, or when the registration
+        /// needs neither repair. Errors are logged and swallowed — this is a
         /// best-effort self-heal that must not block supervisor startup.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         pub fn check_and_reregister_if_stale(&self) {
@@ -501,7 +638,16 @@ mod imp {
             };
 
             if registered == *current_bin {
-                return; // path matches, all good
+                #[cfg(target_os = "macos")]
+                match current_plist_path().and_then(|path| add_missing_process_type(&path)) {
+                    Ok(true) => info!(
+                        "added ProcessType = Interactive to the boot registration; \
+                        launchd applies it the next time it loads the service"
+                    ),
+                    Ok(false) => {}
+                    Err(e) => warn!("failed to add ProcessType to the boot registration: {e}"),
+                }
+                return; // path matches
             }
 
             info!(
@@ -720,27 +866,35 @@ fn launchd_program_arguments(plist: &[u8]) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The launchd keys that make up a registration's restart policy.
+/// Keys pitchfork writes a default for, where a value the user set wins.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
-const LAUNCHD_RESTART_KEYS: [&str; 2] = ["KeepAlive", "ThrottleInterval"];
+const LAUNCHD_POLICY_KEYS: [&str; 3] = ["KeepAlive", "ThrottleInterval", "ProcessType"];
 
-/// `plist` with the restart policy (`KeepAlive`, `ThrottleInterval`) of
-/// `previous`, the registration it replaces, or `None` when `previous` has
-/// none to carry over (or either cannot be parsed). Rewriting a registration,
-/// as repairing a stale executable path does, must not drop a policy the user
-/// set on it.
+/// Keys of a replaced registration that must not come back: `Program` would
+/// override the executable in the new `ProgramArguments`, and `Disabled` would
+/// keep launchd from loading a registration that was just enabled.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
-fn launchd_with_restart_policy_of(plist: &[u8], previous: &[u8]) -> Option<Vec<u8>> {
+const LAUNCHD_DROPPED_KEYS: [&str; 2] = ["Program", "Disabled"];
+
+/// `plist` with what the user set on `previous`, the registration it replaces,
+/// or `None` when there is nothing to carry over (or either cannot be parsed).
+/// Keys `plist` lacks are copied, apart from [`LAUNCHD_DROPPED_KEYS`], and the
+/// previous values of [`LAUNCHD_POLICY_KEYS`] replace those in `plist`.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn launchd_with_local_keys_of(plist: &[u8], previous: &[u8]) -> Option<Vec<u8>> {
     let previous = plist::Value::from_reader(std::io::Cursor::new(previous)).ok()?;
     let previous = previous.as_dictionary()?;
     let mut value = plist::Value::from_reader(std::io::Cursor::new(plist)).ok()?;
     let dict = value.as_dictionary_mut()?;
     let mut changed = false;
-    for key in LAUNCHD_RESTART_KEYS {
-        if let Some(policy) = previous.get(key)
-            && dict.get(key) != Some(policy)
-        {
-            dict.insert(key.into(), policy.clone());
+    for (key, old) in previous {
+        let key = key.as_str();
+        let carry = match dict.get(key) {
+            Some(new) => new != old && LAUNCHD_POLICY_KEYS.contains(&key),
+            None => !LAUNCHD_DROPPED_KEYS.contains(&key),
+        };
+        if carry {
+            dict.insert(key.into(), old.clone());
             changed = true;
         }
     }
@@ -780,12 +934,33 @@ fn launchd_with_keep_alive(plist: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `plist` with `ProcessType = Interactive` added, or `None` when it already
+/// has a `ProcessType` (or cannot be parsed). Without the key launchd throttles
+/// the CPU and I/O of the job and of every process it spawns, so daemons run
+/// slower than from a shell and a loaded supervisor can miss client timeouts.
+/// A value already there is the user's, and is kept.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn launchd_with_process_type(plist: &[u8]) -> Option<Vec<u8>> {
+    let mut value = plist::Value::from_reader(std::io::Cursor::new(plist)).ok()?;
+    let dict = value.as_dictionary_mut()?;
+    if dict.contains_key("ProcessType") {
+        return None;
+    }
+    dict.insert(
+        "ProcessType".into(),
+        plist::Value::String("Interactive".into()),
+    );
+    let mut out = Vec::new();
+    plist::to_writer_xml(&mut out, &value).ok()?;
+    Some(out)
+}
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::imp::service_args;
     use super::{
-        launchd_program_arguments, launchd_with_keep_alive, launchd_with_restart_policy_of,
-        systemd_exec_start,
+        launchd_program_arguments, launchd_with_keep_alive, launchd_with_local_keys_of,
+        launchd_with_process_type, systemd_exec_start,
     };
     use crate::env::invoking_user_arg;
 
@@ -888,6 +1063,30 @@ mod tests {
         assert_eq!(launchd_with_keep_alive(b"not a plist"), None);
     }
 
+    #[test]
+    fn launchd_plist_gains_process_type_once() {
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>pitchfork</string></dict></plist>"#;
+        let updated = launchd_with_process_type(plist).unwrap();
+        let value = plist::Value::from_reader(std::io::Cursor::new(&updated)).unwrap();
+        let dict = value.as_dictionary().unwrap();
+        assert_eq!(dict["ProcessType"].as_string(), Some("Interactive"));
+        assert_eq!(dict["Label"].as_string(), Some("pitchfork"));
+        assert_eq!(launchd_with_process_type(&updated), None);
+        assert_eq!(launchd_with_process_type(b"not a plist"), None);
+
+        // A value the user set is kept, including through a rewrite.
+        let own = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>ProcessType</key><string>Standard</string></dict></plist>"#;
+        assert_eq!(launchd_with_process_type(own), None);
+        let restored = launchd_with_local_keys_of(&updated, own).unwrap();
+        let value = plist::Value::from_reader(std::io::Cursor::new(&restored)).unwrap();
+        assert_eq!(
+            value.as_dictionary().unwrap()["ProcessType"].as_string(),
+            Some("Standard")
+        );
+    }
+
     /// A rewritten registration, as `auto-launcher` writes it, takes back
     /// the restart policy of the one it replaces, and then needs no default.
     #[test]
@@ -904,11 +1103,14 @@ mod tests {
 <dict>
     <key>Label</key><string>pitchfork</string>
     <key>ProgramArguments</key><array><string>/old/pitchfork</string></array>
+    <key>Program</key><string>/old/pitchfork</string>
+    <key>Disabled</key><true/>
+    <key>ExitTimeOut</key><integer>240</integer>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>30</integer>
 </dict>
 </plist>"#;
-        let restored = launchd_with_restart_policy_of(rewritten, previous).unwrap();
+        let restored = launchd_with_local_keys_of(rewritten, previous).unwrap();
         let value = plist::Value::from_reader(std::io::Cursor::new(&restored)).unwrap();
         let dict = value.as_dictionary().unwrap();
         assert_eq!(dict.get("KeepAlive").unwrap().as_boolean(), Some(true));
@@ -920,16 +1122,19 @@ mod tests {
             launchd_program_arguments(&restored).unwrap(),
             vec!["/new/pitchfork".to_string()]
         );
+        assert_eq!(
+            dict.get("ExitTimeOut").unwrap().as_signed_integer(),
+            Some(240)
+        );
+        assert!(!dict.contains_key("Program"));
+        assert!(!dict.contains_key("Disabled"));
         assert_eq!(launchd_with_keep_alive(&restored), None);
 
         // A previous registration with no policy leaves the defaults to come.
         let no_policy = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>Label</key><string>pitchfork</string></dict></plist>"#;
-        assert_eq!(launchd_with_restart_policy_of(rewritten, no_policy), None);
-        assert_eq!(
-            launchd_with_restart_policy_of(rewritten, b"not a plist"),
-            None
-        );
+        assert_eq!(launchd_with_local_keys_of(rewritten, no_policy), None);
+        assert_eq!(launchd_with_local_keys_of(rewritten, b"not a plist"), None);
         assert!(launchd_with_keep_alive(rewritten).is_some());
     }
 
