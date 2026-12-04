@@ -50,11 +50,29 @@ fn stable_boot_plist_preserves_local_policy() {
     assert_eq!(dict["ProcessType"].as_string(), Some("Interactive"));
     assert_eq!(dict["ExitTimeOut"].as_signed_integer(), Some(240));
 
-    // A registration from an older version gets the key on self-repair.
+    // A registration from an older version gets the key on self-repair, which
+    // waits for whoever else is changing the registration and keeps the result.
     dict.remove("ProcessType");
     plist.to_file_xml(&file).unwrap();
     assert!(!manager.is_current_level_up_to_date().unwrap());
-    manager.check_and_reregister_if_stale();
+    let lock = xx::fslock::get(&file, false).unwrap();
+    std::thread::scope(|scope| {
+        let repair = scope.spawn(|| manager.check_and_reregister_if_stale());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!repair.is_finished());
+        let mut newer = plist::Value::from_file(&file).unwrap();
+        newer
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("ExitTimeOut".into(), plist::Value::Integer(99.into()));
+        newer.to_file_xml(&file).unwrap();
+        drop(lock);
+    });
+    let repaired_in_place = plist::Value::from_file(&file).unwrap();
+    assert_eq!(
+        repaired_in_place.as_dictionary().unwrap()["ExitTimeOut"].as_signed_integer(),
+        Some(99)
+    );
     assert!(manager.is_current_level_up_to_date().unwrap());
     let mut plist = plist::Value::from_file(&file).unwrap();
     let dict = plist.as_dictionary_mut().unwrap();

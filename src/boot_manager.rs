@@ -106,6 +106,8 @@ mod imp {
         #[cfg(target_os = "macos")]
         let path = current_plist_path()?;
         #[cfg(target_os = "macos")]
+        let _lock = lock_registration(&path)?;
+        #[cfg(target_os = "macos")]
         let previous = match std::fs::read(&path) {
             Ok(previous) => Some(previous),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -129,6 +131,15 @@ mod imp {
         let home =
             dirs::home_dir().ok_or_else(|| miette::miette!("failed to find home directory"))?;
         Ok(home.join("Library/LaunchAgents/pitchfork.plist"))
+    }
+
+    /// Serializes changes to the registration at `path`. A starting supervisor
+    /// repairs it in the background, possibly while `boot enable` or `boot
+    /// disable` runs; without the lock it could write back a plist it read
+    /// before their change.
+    #[cfg(target_os = "macos")]
+    fn lock_registration(path: &std::path::Path) -> Result<Option<xx::fslock::LockFile>> {
+        xx::fslock::get(path, false).into_diagnostic()
     }
 
     #[cfg(target_os = "macos")]
@@ -159,7 +170,13 @@ mod imp {
     /// rewriting anything else in it. Returns whether it was added.
     #[cfg(target_os = "macos")]
     fn add_missing_process_type(path: &std::path::Path) -> Result<bool> {
-        let contents = std::fs::read(path).into_diagnostic()?;
+        let _lock = lock_registration(path)?;
+        let contents = match std::fs::read(path) {
+            Ok(contents) => contents,
+            // Disabled since the caller looked.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).into_diagnostic(),
+        };
         let Some(updated) = super::launchd_with_process_type(&contents) else {
             return Ok(false);
         };
@@ -478,6 +495,8 @@ mod imp {
         /// afterwards to detect incomplete cleanup.
         pub fn disable(&self) -> Result<()> {
             if self.current.is_enabled().into_diagnostic()? {
+                #[cfg(target_os = "macos")]
+                let _lock = lock_registration(&current_plist_path()?)?;
                 self.current.disable().into_diagnostic()?;
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
