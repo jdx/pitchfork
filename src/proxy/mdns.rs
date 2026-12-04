@@ -47,6 +47,19 @@ fn instance_name(slug: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{}{suffix}", &slug[..end]))
 }
 
+/// The host name to hand `mdns-sd` so that it publishes `hostname`.
+///
+/// `ServiceInfo` wants a trailing dot, and drops one `local.` from a name ending
+/// in `.local.local.`. That is a legal name here, from a slug such as
+/// `api.local`, so it is given one more `local.` for the library to drop.
+fn service_host_name(hostname: &str) -> String {
+    let mut host_name = format!("{hostname}.");
+    if host_name.ends_with(".local.local.") {
+        host_name.push_str("local.");
+    }
+    host_name
+}
+
 /// Manages mDNS address records for slug hostnames on the LAN.
 pub struct MdnsPublisher {
     daemon: ServiceDaemon,
@@ -90,7 +103,7 @@ impl MdnsPublisher {
         let instance_name = instance_name(hostname.strip_suffix(".local").unwrap_or(hostname));
 
         // ServiceInfo requires host_name to end with ".local."
-        let host_name = format!("{hostname}.");
+        let host_name = service_host_name(hostname);
 
         let service = match mdns_sd::ServiceInfo::new(
             SERVICE_TYPE,
@@ -202,6 +215,27 @@ impl MdnsPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_published_host_name_is_the_one_asked_for() {
+        for hostname in [
+            "api.local",
+            "emails.api.local",
+            "api.local.local",
+            "api.local.local.local",
+        ] {
+            let service = mdns_sd::ServiceInfo::new(
+                SERVICE_TYPE,
+                "api",
+                &service_host_name(hostname),
+                "127.0.0.1",
+                443,
+                &[] as &[(&str, &str)],
+            )
+            .unwrap();
+            assert_eq!(service.get_hostname(), format!("{hostname}."));
+        }
+    }
 
     #[test]
     fn a_short_slug_is_its_own_instance_name() {
