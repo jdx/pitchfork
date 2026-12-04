@@ -3,7 +3,7 @@
 //! Contains the core `run()`, `run_once()`, and `stop()` methods for daemon process management.
 
 use super::hooks::{self, HookType, fire_hook};
-use super::probe_report::{ProbeOutcome, describe_attempt};
+use super::probe_report::{OutputTail, ProbeOutcome, describe_attempt, drain_output, finish_drain};
 use super::{SUPERVISOR, Supervisor};
 use crate::config_types::OneshotWait;
 use crate::daemon::RunOptions;
@@ -127,7 +127,7 @@ pub(crate) struct CmdProbe {
     pub(crate) cancel_tx: tokio::sync::oneshot::Sender<()>,
     pub(crate) result_rx: tokio::sync::oneshot::Receiver<std::io::Result<std::process::ExitStatus>>,
     /// What the probe writes to stdout and stderr, when it was captured.
-    output: Option<std::fs::File>,
+    output: Option<OutputTail>,
     /// Why the probe could not be started.
     spawn_error: Option<String>,
 }
@@ -246,16 +246,10 @@ pub(crate) fn spawn_cmd_probe(
             }
         },
     };
-    // A file rather than a pipe: a process the probe leaves behind can hold a
-    // pipe open for good, and would be broken by closing it.
-    let output = capture_output
-        .then(tempfile::tempfile)
-        .and_then(std::io::Result::ok);
-    let sink = || {
-        output
-            .as_ref()
-            .and_then(|file| file.try_clone().ok())
-            .map_or_else(std::process::Stdio::null, std::process::Stdio::from)
+    let output = capture_output.then(OutputTail::for_new_probe).flatten();
+    let sink = || match output {
+        Some(_) => std::process::Stdio::piped(),
+        None => std::process::Stdio::null(),
     };
     command
         .current_dir(dir)
@@ -273,6 +267,7 @@ pub(crate) fn spawn_cmd_probe(
         }
     };
 
+    let drain = output.clone().map(|tail| drain_output(&mut child, tail));
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
@@ -285,6 +280,9 @@ pub(crate) fn spawn_cmd_probe(
                 child.wait().await
             }
         };
+        if let Some(drain) = drain {
+            finish_drain(drain).await;
+        }
         let _ = result_tx.send(status);
     });
 
@@ -5162,6 +5160,30 @@ mod ready_check_tests {
         let report = probe.describe_failed(result);
         assert!(report.contains('3'), "{report}");
         assert!(report.ends_with(": not yet"), "{report}");
+    }
+
+    /// A probe that leaves a process holding its output still reports, and one
+    /// that writes without end is quoted from what it wrote last.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_captured_probe_is_not_held_up_by_a_process_it_leaves_behind() {
+        let id = DaemonId::new("global", "probe-test");
+        let mut probe = spawn_cmd_probe(
+            &id,
+            &"head -c 1000000 /dev/zero | tr '\\0' x; echo; echo last words; sleep 20 & exit 3"
+                .into(),
+            &std::env::temp_dir(),
+            0,
+            None,
+            &[],
+            true,
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), &mut probe.result_rx)
+            .await
+            .expect("the probe reports without waiting for what it left behind");
+        let report = probe.describe_failed(result);
+        assert!(report.ends_with("last words"), "{report}");
+        assert!(report.len() < 600, "{report}");
     }
 
     #[tokio::test]
