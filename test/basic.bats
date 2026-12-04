@@ -913,6 +913,41 @@ EOF
   refute_output --partial "running"
 }
 
+@test "ready cmd timeout names the failing command and quotes its output" {
+  create_pitchfork_toml <<EOF
+[daemons.missing_probe]
+run = "sleep 30"
+ready_cmd = { run = "pitchfork-no-such-probe --check", timeout = "3s" }
+retry = 0
+EOF
+
+  run pitchfork start missing_probe
+
+  assert_failure
+  assert_output --partial "pitchfork-no-such-probe --check\` did not succeed within 3s"
+  assert_output --regexp "last finished attempt: exit (status|code): [0-9]+: .*pitchfork-no-such-probe"
+}
+
+@test "ready cmd that keeps failing is reported while start waits" {
+  local marker
+  marker="$TEST_TEMP_DIR/ready_notice_marker"
+  # No timeout, so the start keeps waiting; the daemon lets the check succeed
+  # after the notice is due.
+  create_pitchfork_toml <<EOF
+[daemons.slow_probe]
+run = "sleep 35; touch '$marker'; sleep 60"
+ready_cmd = "echo probe says not yet; test -f '$marker'"
+EOF
+
+  run pitchfork start slow_probe
+
+  assert_success
+  assert_output --partial "still waiting for ready_cmd"
+  assert_output --partial "probe says not yet"
+
+  pitchfork stop slow_probe
+}
+
 @test "ready cmd probe survives concurrent output lines" {
   create_pitchfork_toml <<EOF
 [daemons.cmd_output_race]

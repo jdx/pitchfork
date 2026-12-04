@@ -427,6 +427,7 @@ async fn health_cmd_probe(id: &DaemonId, daemon: &Daemon, cmd: &HealthCmd) -> bo
         daemon.retry_count,
         daemon.env.as_ref(),
         &daemon.resolved_port,
+        false,
     );
     let timeout = effective_cmd_timeout(cmd);
     match tokio::time::timeout(timeout, probe.result_rx).await {
