@@ -71,13 +71,13 @@ the command is still failing after 30 seconds, pitchfork writes its exit status
 and last lines of output to the daemon's log, which a waiting `start` prints:
 
 ```text
-pitchfork: still waiting for ready_cmd `redis-cli -p $PORT ping` after 30s (last attempt: exit status: 127: sh: redis-cli: command not found)
+pitchfork: still waiting for ready_cmd `redis-cli -p $PORT ping` after 30s (last finished attempt: exit status: 127: sh: redis-cli: command not found)
 ```
 
 With a `timeout`, the failed start reports the same details:
 
 ```text
-Daemon api/redis failed with exit code 124: ready_cmd `redis-cli -p $PORT ping` did not succeed within 30s (last attempt: exit status: 127: sh: redis-cli: command not found)
+Daemon api/redis failed with exit code 124: ready_cmd `redis-cli -p $PORT ping` did not succeed within 30s (last finished attempt: exit status: 127: sh: redis-cli: command not found)
 ```
 
 Whatever the command prints can appear in these messages, so keep secrets out of

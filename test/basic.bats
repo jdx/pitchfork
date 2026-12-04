@@ -925,7 +925,7 @@ EOF
 
   assert_failure
   assert_output --partial "pitchfork-no-such-probe --check\` did not succeed within 3s"
-  assert_output --regexp "last attempt: exit (status|code): [0-9]+: .*pitchfork-no-such-probe"
+  assert_output --regexp "last finished attempt: exit (status|code): [0-9]+: .*pitchfork-no-such-probe"
 }
 
 @test "ready cmd that keeps failing is reported while start waits" {

@@ -156,6 +156,16 @@ impl CmdProbe {
     }
 }
 
+/// What a `ready_cmd` that has not succeeded last did. `finished_failure` may be
+/// older than the probe now running, so it is labelled as the finished one.
+fn describe_progress(finished_failure: Option<&str>, running: Option<&CmdProbe>) -> String {
+    match (finished_failure, running) {
+        (Some(failure), _) => format!("last finished attempt: {failure}"),
+        (None, Some(probe)) => format!("first attempt: {}", probe.describe_running()),
+        (None, None) => "no attempt finished".to_string(),
+    }
+}
+
 /// Set the environment pitchfork gives a daemon and its `ready_cmd` probe:
 /// the original `PATH`, the daemon's own `env`, `PITCHFORK_DAEMON_ID`,
 /// `PITCHFORK_DAEMON_NAMESPACE`, `PITCHFORK_RETRY_COUNT`, and `PORT` /
@@ -2432,15 +2442,12 @@ impl Supervisor {
                         cmd_exhausted = true;
                         cmd_deadline = None;
                         if let Some(ref cmd) = ready_cmd {
-                            let attempt = cmd_last_failure
-                                .take()
-                                .or_else(|| cmd_probe.as_ref().map(CmdProbe::describe_running));
                             let timeout = cmd.timeout.unwrap_or_default();
                             cmd_timeout_reason = Some(format!(
-                                "ready_cmd `{}` did not succeed within {} (last attempt: {})",
+                                "ready_cmd `{}` did not succeed within {} ({})",
                                 cmd.run,
                                 humantime::format_duration(timeout),
-                                attempt.as_deref().unwrap_or("none finished"),
+                                describe_progress(cmd_last_failure.as_deref(), cmd_probe.as_ref()),
                             ));
                         }
                         stop_cmd_probe_state(&mut cmd_probe);
@@ -2478,14 +2485,11 @@ impl Supervisor {
                     }, if !ready_notified && !cmd_exhausted && cmd_notice.is_some() => {
                         cmd_notice = None;
                         if let Some(ref cmd) = ready_cmd {
-                            let attempt = cmd_last_failure
-                                .clone()
-                                .or_else(|| cmd_probe.as_ref().map(CmdProbe::describe_running));
                             let message = format!(
-                                "pitchfork: still waiting for ready_cmd `{}` after {} (last attempt: {})",
+                                "pitchfork: still waiting for ready_cmd `{}` after {} ({})",
                                 cmd.run,
                                 humantime::format_duration(READY_CMD_NOTICE_AFTER),
-                                attempt.as_deref().unwrap_or("none finished"),
+                                describe_progress(cmd_last_failure.as_deref(), cmd_probe.as_ref()),
                             );
                             warn!("daemon {id}: {message}");
                             // In the daemon's log, which a waiting `start` prints.
