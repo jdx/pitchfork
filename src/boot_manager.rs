@@ -255,9 +255,10 @@ mod imp {
             changed = true;
         }
         if changed {
-            // In place, as `enable` has just written the file: it keeps its
-            // metadata, and nothing short of write access can stop the keys.
-            std::fs::write(path, contents).into_diagnostic()?;
+            // All at once, so a crash part way cannot leave a truncated plist
+            // that launchd would fail to load at the next boot. The file
+            // `enable` just wrote keeps its metadata.
+            replace_registration(path, &contents)?;
         }
         Ok(())
     }
@@ -762,6 +763,47 @@ mod imp {
                 };
                 assert!(contents.contains(&expected), "{contents}");
             }
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    mod macos_tests {
+        use super::add_launchd_keys;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// The keys are added by replacing the plist whole, which must leave its
+        /// mode alone and no temporary copy beside it.
+        #[test]
+        fn adding_launchd_keys_replaces_the_plist_and_keeps_its_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pitchfork.plist");
+            std::fs::write(
+                &path,
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>pitchfork</string>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+            add_launchd_keys(&path, None).unwrap();
+
+            let contents = std::fs::read_to_string(&path).unwrap();
+            assert!(contents.contains("KeepAlive"), "{contents}");
+            assert!(contents.contains("ProcessType"), "{contents}");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+            let names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["pitchfork.plist"]);
         }
     }
 }
