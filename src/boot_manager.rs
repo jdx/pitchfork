@@ -769,10 +769,11 @@ mod imp {
     #[cfg(all(test, target_os = "macos"))]
     mod macos_tests {
         use super::add_launchd_keys;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         /// The keys are added by replacing the plist whole, which must leave its
-        /// mode alone and no temporary copy beside it.
+        /// mode alone and no temporary copy beside it. A truncating write would
+        /// keep the inode, and a replacement cannot.
         #[test]
         fn adding_launchd_keys_replaces_the_plist_and_keeps_its_mode() {
             let dir = tempfile::tempdir().unwrap();
@@ -792,8 +793,11 @@ mod imp {
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
 
+            let inode = std::fs::metadata(&path).unwrap().ino();
+
             add_launchd_keys(&path, None).unwrap();
 
+            assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode);
             let contents = std::fs::read_to_string(&path).unwrap();
             assert!(contents.contains("KeepAlive"), "{contents}");
             assert!(contents.contains("ProcessType"), "{contents}");
