@@ -274,7 +274,15 @@ mod imp {
                     warn!("cannot replace the launchd plist all at once, writing it in place: {e}");
                     std::fs::write(path, contents).into_diagnostic()?;
                 }
-                Err(e) => return Err(e).into_diagnostic(),
+                // Whole, as `enable` left it, but without the custom keys it
+                // dropped, which no retry can bring back. Say so.
+                Err(e) => {
+                    miette::bail!(
+                        "cannot add the launchd keys to {}, which holds only what `enable` \
+                         wrote: any custom keys on it are gone: {e}",
+                        path.display()
+                    );
+                }
             }
         }
         Ok(())
