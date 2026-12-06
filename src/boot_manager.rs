@@ -177,26 +177,21 @@ mod imp {
     /// was. A symlinked registration stays a symlink.
     #[cfg(target_os = "macos")]
     fn replace_registration(path: &std::path::Path, contents: &[u8]) -> Result<()> {
-        try_replace_registration(path, contents).into_diagnostic()
-    }
-
-    /// [`replace_registration`], with the error as it came, for callers that
-    /// act on its kind.
-    #[cfg(target_os = "macos")]
-    fn try_replace_registration(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-        let target = path.canonicalize()?;
-        let original = std::fs::File::open(&target)?;
-        let metadata = original.metadata()?;
+        let target = path.canonicalize().into_diagnostic()?;
+        let original = std::fs::File::open(&target).into_diagnostic()?;
+        let metadata = original.metadata().into_diagnostic()?;
         // Not named `*.plist`, so launchd does not pick it up.
         let temp = target.with_extension("plist.pitchfork-tmp");
         // The registration may hold secrets, so the copy is private until it
         // takes the registration's own permissions. It is always created anew:
         // one left by an interrupted run keeps whatever mode it had.
         match std::fs::remove_file(&temp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).into_diagnostic();
+            }
             _ => {}
         }
         let result = std::fs::OpenOptions::new()
@@ -218,7 +213,7 @@ mod imp {
         if result.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
-        result
+        result.into_diagnostic()
     }
 
     #[cfg(target_os = "macos")]
@@ -263,26 +258,15 @@ mod imp {
             // All at once, so a crash part way cannot leave a truncated plist
             // that launchd would fail to load at the next boot. The file
             // `enable` just wrote keeps its metadata.
-            match try_replace_registration(path, &contents) {
-                Ok(()) => {}
-                // The plist is as `enable` left it, and its custom keys are
-                // already gone. Not being allowed to keep its group, or to
-                // make a file beside it, says nothing about writing to it, which
-                // `enable` has just shown it can be. Any other failure, a full
-                // disk say, could leave a truncated plist if written in place.
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    warn!("cannot replace the launchd plist all at once, writing it in place: {e}");
-                    std::fs::write(path, contents).into_diagnostic()?;
-                }
-                // Whole, as `enable` left it, but without the custom keys it
-                // dropped, which no retry can bring back. Say so.
-                Err(e) => {
-                    miette::bail!(
-                        "cannot add the launchd keys to {}, which holds only what `enable` \
-                         wrote: any custom keys on it are gone: {e}",
-                        path.display()
-                    );
-                }
+            // On failure the plist is whole, as `enable` left it, but without
+            // the custom keys it dropped, which no retry can bring back. An
+            // in-place write would risk a truncated plist, so say so instead.
+            if let Err(e) = replace_registration(path, &contents) {
+                miette::bail!(
+                    "cannot add the launchd keys to {}, which holds only what `enable` wrote: \
+                     any custom keys on it are gone: {e}",
+                    path.display()
+                );
             }
         }
         Ok(())
@@ -835,33 +819,30 @@ mod imp {
             assert_eq!(names, ["pitchfork.plist"]);
         }
 
-        /// When the replacement cannot be made, the keys still go in, so the
-        /// custom ones `enable` dropped are not lost to an error.
+        /// When the replacement cannot be made, the plist is left as it was:
+        /// never truncated or partly written.
         #[test]
-        fn adding_launchd_keys_falls_back_to_writing_in_place() {
+        fn adding_launchd_keys_leaves_the_plist_alone_when_it_cannot_be_replaced() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("pitchfork.plist");
-            std::fs::write(
-                &path,
-                br#"<?xml version="1.0" encoding="UTF-8"?>
+            let original: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
 	<key>Label</key>
 	<string>pitchfork</string>
 </dict>
-</plist>"#,
-            )
-            .unwrap();
-            // No new file can be made beside the plist, but it can be written.
+</plist>"#;
+            std::fs::write(&path, original).unwrap();
+            let inode = std::fs::metadata(&path).unwrap().ino();
+            // No new file can be made beside the plist, though it can be written.
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
 
             let result = add_launchd_keys(&path, None);
 
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            result.unwrap();
-            let contents = std::fs::read_to_string(&path).unwrap();
-            assert!(contents.contains("KeepAlive"), "{contents}");
-            assert!(contents.contains("ProcessType"), "{contents}");
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         }
     }
 }
