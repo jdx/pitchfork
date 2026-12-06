@@ -255,9 +255,19 @@ mod imp {
             changed = true;
         }
         if changed {
-            // In place, as `enable` has just written the file: it keeps its
-            // metadata, and nothing short of write access can stop the keys.
-            std::fs::write(path, contents).into_diagnostic()?;
+            // All at once, so a crash part way cannot leave a truncated plist
+            // that launchd would fail to load at the next boot. The file
+            // `enable` just wrote keeps its metadata.
+            // On failure the plist is whole, as `enable` left it, but without
+            // the custom keys it dropped, which no retry can bring back. An
+            // in-place write would risk a truncated plist, so say so instead.
+            if let Err(e) = replace_registration(path, &contents) {
+                miette::bail!(
+                    "cannot add the launchd keys to {}, which holds only what `enable` wrote: \
+                     any custom keys on it are gone: {e}",
+                    path.display()
+                );
+            }
         }
         Ok(())
     }
@@ -762,6 +772,77 @@ mod imp {
                 };
                 assert!(contents.contains(&expected), "{contents}");
             }
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    mod macos_tests {
+        use super::add_launchd_keys;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        /// The keys are added by replacing the plist whole, which must leave its
+        /// mode alone and no temporary copy beside it. A truncating write would
+        /// keep the inode, and a replacement cannot.
+        #[test]
+        fn adding_launchd_keys_replaces_the_plist_and_keeps_its_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pitchfork.plist");
+            std::fs::write(
+                &path,
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>pitchfork</string>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+            let inode = std::fs::metadata(&path).unwrap().ino();
+
+            add_launchd_keys(&path, None).unwrap();
+
+            assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode);
+            let contents = std::fs::read_to_string(&path).unwrap();
+            assert!(contents.contains("KeepAlive"), "{contents}");
+            assert!(contents.contains("ProcessType"), "{contents}");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+            let names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["pitchfork.plist"]);
+        }
+
+        /// When the replacement cannot be made, the plist is left as it was:
+        /// never truncated or partly written.
+        #[test]
+        fn adding_launchd_keys_leaves_the_plist_alone_when_it_cannot_be_replaced() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pitchfork.plist");
+            let original: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>pitchfork</string>
+</dict>
+</plist>"#;
+            std::fs::write(&path, original).unwrap();
+            let inode = std::fs::metadata(&path).unwrap().ino();
+            // No new file can be made beside the plist, though it can be written.
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let result = add_launchd_keys(&path, None);
+
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         }
     }
 }
