@@ -258,7 +258,14 @@ mod imp {
             // All at once, so a crash part way cannot leave a truncated plist
             // that launchd would fail to load at the next boot. The file
             // `enable` just wrote keeps its metadata.
-            replace_registration(path, &contents)?;
+            if let Err(e) = replace_registration(path, &contents) {
+                // `enable` has already dropped the custom keys, so failing here
+                // would lose them. The replacement leaves the plist as it was
+                // when it fails, and write access, which `enable` has just
+                // shown, is all an in-place write needs.
+                warn!("cannot replace the launchd plist all at once, writing it in place: {e}");
+                std::fs::write(path, contents).into_diagnostic()?;
+            }
         }
         Ok(())
     }
@@ -808,6 +815,35 @@ mod imp {
                 .map(|e| e.unwrap().file_name())
                 .collect();
             assert_eq!(names, ["pitchfork.plist"]);
+        }
+
+        /// When the replacement cannot be made, the keys still go in, so the
+        /// custom ones `enable` dropped are not lost to an error.
+        #[test]
+        fn adding_launchd_keys_falls_back_to_writing_in_place() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pitchfork.plist");
+            std::fs::write(
+                &path,
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>pitchfork</string>
+</dict>
+</plist>"#,
+            )
+            .unwrap();
+            // No new file can be made beside the plist, but it can be written.
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let result = add_launchd_keys(&path, None);
+
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            result.unwrap();
+            let contents = std::fs::read_to_string(&path).unwrap();
+            assert!(contents.contains("KeepAlive"), "{contents}");
+            assert!(contents.contains("ProcessType"), "{contents}");
         }
     }
 }
