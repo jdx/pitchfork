@@ -1716,6 +1716,17 @@ impl PitchforkToml {
             .unwrap_or_else(|| "global".to_string()))
     }
 
+    /// The project directory whose configuration is nearest to `dir`: the one
+    /// [`Self::namespace_for_dir`] takes the namespace from. `None` when only
+    /// global configuration applies.
+    pub fn project_dir_for(dir: &Path) -> Option<PathBuf> {
+        Self::list_paths_from(dir)
+            .iter()
+            .filter(|p| p.exists() && !is_global_config(p))
+            .filter_map(|p| project_dir_for_config(p))
+            .max_by_key(|dir| dir.components().count())
+    }
+
     /// Convenience method: resolves a single user ID using the merged config and current directory.
     ///
     /// Equivalent to:
@@ -1960,12 +1971,55 @@ impl PitchforkToml {
         if crate::settings::settings().general.worktree
             && let Some(project_root) = find_project_root(start_dir)
         {
+            // A project configured in a subdirectory (`app/pitchfork.toml`)
+            // has it at the same place in every worktree, and the worktree's
+            // root alone would not read it. Reading from the subdirectory
+            // still merges everything above it, root config included.
+            let subdir = Self::project_dir_for(start_dir)
+                .and_then(|dir| dir.canonicalize().ok())
+                .and_then(|dir| dir.strip_prefix(&project_root).ok().map(Path::to_path_buf))
+                .unwrap_or_default();
             let worktrees = crate::proxy::worktree::discover_worktrees(&project_root);
             for wt in &worktrees {
-                match Self::all_merged_from(&wt.path) {
+                let from_subdir = Self::all_merged_from(&wt.path.join(&subdir));
+                let merged = match from_subdir {
+                    // A broken `app/` config in one worktree must not hide the
+                    // daemons its root config declares.
+                    Err(e) if !subdir.as_os_str().is_empty() => {
+                        log::warn!(
+                            "Failed to load worktree '{}' config from {}: {e}",
+                            wt.branch,
+                            wt.path.join(&subdir).display()
+                        );
+                        Self::all_merged_from(&wt.path)
+                    }
+                    result => result,
+                };
+                match merged {
                     Ok(wt_config) => {
+                        let read_from = wt.path.join(&subdir);
+                        // Each declaring chain is loaded once per worktree.
+                        let mut chain_envs: HashMap<PathBuf, Option<IndexMap<String, String>>> =
+                            HashMap::new();
                         for (daemon_id, daemon_config) in wt_config.daemons {
                             if !pt.daemons.contains_key(&daemon_id) {
+                                // It renders against the `[env]` of the config
+                                // chain that declares it: not the requesting
+                                // checkout's, and not `app/`'s for a daemon
+                                // declared at the worktree root.
+                                let env =
+                                    match Self::declaring_chain_dir(&daemon_config, &read_from) {
+                                        Some(declaring) => chain_envs
+                                            .entry(declaring)
+                                            .or_insert_with_key(|declaring| {
+                                                Self::all_merged_from(declaring)
+                                                    .map(|pt| pt.env)
+                                                    .unwrap_or_else(|_| wt_config.env.clone())
+                                            })
+                                            .clone(),
+                                        None => wt_config.env.clone(),
+                                    };
+                                pt.foreign_env.insert(daemon_id.clone(), env);
                                 pt.daemons.insert(daemon_id, daemon_config);
                             }
                         }
@@ -1983,6 +2037,18 @@ impl PitchforkToml {
         }
 
         Ok(pt)
+    }
+
+    /// The project directory whose config chain declares `daemon`, when that
+    /// is not the chain read from `read_from` (whose `[env]` the caller already
+    /// has). `None` means the caller's `[env]` applies.
+    fn declaring_chain_dir(daemon: &PitchforkTomlDaemon, read_from: &Path) -> Option<PathBuf> {
+        let declaring = project_dir_for_config(daemon.path.as_deref()?)?;
+        let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        };
+        (!same(&declaring, read_from)).then_some(declaring)
     }
 
     /// Merge all configuration files starting from a given directory.
@@ -4981,7 +5047,7 @@ dir = "~/projects/web"
         // Config in the linked worktree (different namespace: dir name).
         std::fs::write(
             wt.join("pitchfork.toml"),
-            "[daemons.worker]\nrun = \"echo wt\"\n",
+            "[env]\nREGION = \"feature-root\"\n[daemons.worker]\nrun = \"echo wt\"\n",
         )
         .unwrap();
 
@@ -5001,6 +5067,46 @@ dir = "~/projects/web"
         // Resolving from the main checkout must also see the worktree daemon.
         let pt_from_main = PitchforkToml::all_merged_all_namespaces_from_blocking(&repo).unwrap();
         assert!(pt_from_main.daemons.contains_key(&wt_id));
+
+        // From a project in a subdirectory, the same subdirectory of the other
+        // worktree is read, along with everything above it.
+        for (checkout, region) in [(&repo, "main"), (&wt, "feature")] {
+            std::fs::create_dir_all(checkout.join("app")).unwrap();
+            std::fs::write(
+                checkout.join("app/pitchfork.toml"),
+                format!("[env]\nREGION = \"{region}\"\n[daemons.web]\nrun = \"echo web\"\n"),
+            )
+            .unwrap();
+        }
+        super::invalidate_config_cache();
+        let wt_app_id = DaemonId::new("my-repo-feature-app", "web");
+        let pt_from_app =
+            PitchforkToml::all_merged_all_namespaces_from_blocking(&repo.join("app")).unwrap();
+        assert!(pt_from_app.daemons.contains_key(&wt_app_id));
+        assert!(pt_from_app.daemons.contains_key(&wt_id));
+        // The worktree's daemons render against their own `[env]`: not the
+        // requesting checkout's, and for the root's `worker` not `app/`'s.
+        let region = |pt: &PitchforkToml, id: &DaemonId| {
+            pt.env_for(id).and_then(|env| env.get("REGION").cloned())
+        };
+        assert_eq!(region(&pt_from_app, &wt_app_id).as_deref(), Some("feature"));
+        assert_eq!(
+            region(&pt_from_app, &wt_id).as_deref(),
+            Some("feature-root")
+        );
+        assert_eq!(
+            region(&pt_from_app, &DaemonId::new("app", "web")).as_deref(),
+            Some("main")
+        );
+
+        // A broken subdirectory config in the worktree still leaves the
+        // daemons its root declares.
+        std::fs::write(wt.join("app/pitchfork.toml"), "this is not toml = [\n").unwrap();
+        super::invalidate_config_cache();
+        let pt_broken =
+            PitchforkToml::all_merged_all_namespaces_from_blocking(&repo.join("app")).unwrap();
+        assert!(pt_broken.daemons.contains_key(&wt_id));
+        assert!(!pt_broken.daemons.contains_key(&wt_app_id));
 
         // Clean up.
         let _ = std::process::Command::new("git")

@@ -654,6 +654,54 @@ EOF
   kill_port "$daemon_port"
 }
 
+@test "a config in a subdirectory gets hostnames in the primary checkout and its worktrees" {
+  local project="$TEST_TEMP_DIR/subproj"
+  mkdir -p "$project/app"
+  cd "$project"
+  git init -q .
+
+  local url_script daemon_port proxy_port
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
+  daemon_port=$(free_port)
+  proxy_port=$(free_port)
+
+  # Nothing at the checkout root: the whole stack lives in app/.
+  cat > app/pitchfork.toml <<EOF
+[daemons.api]
+run = 'python3 -u $url_script $daemon_port PITCHFORK_URL'
+port = $daemon_port
+ready_http = "http://127.0.0.1:$daemon_port/"
+EOF
+  git add app/pitchfork.toml
+  git -c user.email=t@t -c user.name=t commit -q -m init
+  git worktree add -q ../fix-login -b fix-login
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  # Start only the worktree's copy, so the primary checkout's daemon cannot be
+  # the one answering.
+  cd "$TEST_TEMP_DIR/fix-login/app"
+  run pitchfork start api
+  assert_success
+  assert_output --partial "http://api.fix-login.subproj.localhost:$proxy_port"
+  sleep 3
+
+  run curl -s -H "Host: api.fix-login.subproj.localhost" "http://127.0.0.1:$proxy_port/"
+  assert_success
+  assert_output --partial "http://api.fix-login.subproj.localhost:$proxy_port"
+
+  # The project is listed, and the primary checkout's app/ has its hostname
+  # too, though its daemon was never started.
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.projects[] | select(.project == \"subproj\") | .daemons[].host'"
+  assert_success
+  assert_output "api.subproj"
+
+  run pitchfork stop fix-login-app/api || true
+  kill_port "$daemon_port"
+}
+
 @test "worktree_label from a registered external config renames the hostname" {
   local project="$TEST_TEMP_DIR/labelproj"
   local generated="$TEST_TEMP_DIR/generated-label"
@@ -1896,6 +1944,8 @@ EOT
 # repository's hostnames: the proxy routes `api.monorepo` to the root's `api`,
 # so the nested `api` must not be shown that URL as its own.
 @test "a nested project's daemon is not shown the URL of the repository's daemon of the same name" {
+  # The root's `api` keeps its hostname. The nested project's `web` takes the
+  # label the root leaves free; its `api` gets none.
   local repo="$TEST_TEMP_DIR/monorepo"
   local root_port api_port web_port
   root_port=$(free_port)
@@ -1938,7 +1988,7 @@ EOT
   web_url=$(proxy_url frontend/web)
   assert_equal "$root_url" "http://api.monorepo.localhost:7777"
   assert_equal "$api_url" ""
-  assert_equal "$web_url" ""
+  assert_equal "$web_url" "http://web.monorepo.localhost:7777"
 
   pitchfork stop monorepo/api frontend/api frontend/web || true
 }

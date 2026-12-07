@@ -576,6 +576,31 @@ Daemons defined in global configuration have no project hostname; use a
 [slug](#slugs-legacy) to route them. A linked worktree of a bare git repository
 is treated as a separate project, using `<daemon>.<project>.<tld>`.
 
+### Configuration in a Subdirectory
+
+A repository can keep its `pitchfork.toml` in a subdirectory, such as `app/`.
+Its daemons use the hostnames of the checkout that contains them:
+
+```text
+myrepo/app/pitchfork.toml            web.myrepo.localhost
+feature-a/app/pitchfork.toml         web.feature-a.myrepo.localhost
+```
+
+The proxy finds the subdirectory through a known project: a registered
+namespace or a daemon in the state file. After one daemon in a checkout's
+`app/` is started or registered, pitchfork checks `app/` in the primary checkout
+and in every linked worktree. A worktree whose branch has no `app/` configuration
+does not get those hostnames. `worktree_label` may be set in `app/pitchfork.toml`;
+a value set at the worktree root takes precedence.
+
+If the checkout root also has a configuration, the root's daemons keep their
+labels. A subdirectory's daemon with the same label as a root daemon has no
+hostname, and `pitchfork proxy status` lists it under **Conflicts**. Set its
+`proxy` label to give it a hostname. A label that more than one subdirectory
+daemon claims goes to none of them. If two subdirectories declare the same daemon
+ID, for example by setting the same `namespace`, neither copy gets a hostname,
+because only one of them can run at a time.
+
 ### Rename or Disable a Hostname
 
 Use `proxy` to override the daemon label or disable its automatic hostname:
@@ -612,6 +637,12 @@ Give each checkout a distinct namespace to run those copies together. If a
 daemon is already running in another checkout with the same identity, the
 proxy returns an error identifying the conflicting checkouts. See
 [namespaces](/concepts/namespaces#git-worktrees).
+
+The proxy places a running daemon by the directory whose configuration declared
+it. A daemon declared in another checkout, of this project or of another git
+repository, never answers this checkout's hostname, even after that checkout's
+configuration becomes unreadable. A daemon whose `dir` points elsewhere is
+still served by the checkout that declares it.
 
 ### Reserved Addresses and Conflicts
 

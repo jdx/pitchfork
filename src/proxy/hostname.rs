@@ -185,6 +185,113 @@ pub fn checkout_root_of(dir: &Path) -> PathBuf {
     checkout.root().to_path_buf()
 }
 
+/// Whether a daemon's state record is the copy a hostname route names.
+///
+/// `checkout` is the route's checkout root and `config_dir` the project
+/// directory that declares the daemon there; `shared` says that more than one
+/// readable checkout declares the ID. The record is placed by the directory
+/// that declared it (`watch_base_dir`) when that lies inside a git checkout,
+/// otherwise by its working directory: an older record has no declaring
+/// directory, and a config above every checkout says nothing about which one
+/// runs the daemon.
+///
+/// - In the route's checkout, a declaring directory must also be the route's
+///   project directory, since two subdirectories can declare one ID.
+/// - A declaring directory in any other checkout, of this project or another,
+///   refuses the record. That checkout's config may have become unreadable,
+///   and so no longer count as declaring the ID, while its copy still runs.
+/// - Placed by its working directory, a record in another checkout is refused
+///   when the ID is shared or that checkout belongs to the same project. A
+///   daemon whose explicit `dir` lies outside the project is served when the
+///   ID is not shared.
+pub fn record_serves_route(
+    declaring_dir: Option<&Path>,
+    working_dir: Option<&Path>,
+    checkout: &Path,
+    config_dir: &Path,
+    shared: bool,
+) -> bool {
+    let declaring = declaring_dir.filter(|d| is_in_git_checkout(d));
+    let Some(placed) = declaring.or(working_dir) else {
+        return !shared;
+    };
+    let running = detect_checkout(placed);
+    if running.root() == checkout {
+        if let Some(declaring) = declaring {
+            let declaring = canonicalize_best_effort(declaring);
+            let route = canonicalize_best_effort(config_dir);
+            if let (Ok(a), Ok(b)) = (
+                declaring.strip_prefix(checkout),
+                route.strip_prefix(checkout),
+            ) {
+                return a == b;
+            }
+        }
+        return true;
+    }
+    if declaring.is_some() {
+        return false;
+    }
+    !shared && running.primary != detect_checkout(checkout).primary
+}
+
+/// Why a running record that [`record_serves_route`] refused cannot answer
+/// `host`, for the proxy's error page.
+///
+/// Names the directory the record was placed by: the config that declared it
+/// when that is inside a git checkout, otherwise its working directory.
+pub fn other_copy_message(
+    host: &str,
+    declaring_dir: Option<&Path>,
+    working_dir: Option<&Path>,
+    checkout: &Path,
+    config_dir: &Path,
+    namespace: &str,
+    daemon: &str,
+) -> String {
+    let id = format!("{namespace}/{daemon}");
+    let Some(declaring) = declaring_dir.filter(|d| is_in_git_checkout(d)) else {
+        let running = working_dir.map_or_else(
+            || "an unknown directory".to_string(),
+            |p| p.display().to_string(),
+        );
+        return format!(
+            "'{host}' belongs to the checkout at {}, but daemon '{id}' is running from \
+             {running}.\n\
+             These checkouts share the namespace '{namespace}', so pitchfork cannot run both \
+             copies at once.\n\
+             Give each checkout its own top-level `namespace`, or stop the other one first.",
+            checkout.display(),
+        );
+    };
+    if checkout_root_of(declaring) == checkout {
+        return format!(
+            "'{host}' routes to '{id}' as declared in {}, but the running copy was declared in \
+             {}.\n\
+             Both directories of this checkout declare '{id}', so pitchfork cannot run both \
+             copies at once.\n\
+             Rename one of the daemons or give one directory its own `namespace`, or stop the \
+             running one first.",
+            config_dir.display(),
+            declaring.display(),
+        );
+    }
+    format!(
+        "'{host}' belongs to the checkout at {}, but the running daemon '{id}' was declared in \
+         {}.\n\
+         These checkouts share the namespace '{namespace}', so pitchfork cannot run both copies \
+         at once.\n\
+         Give each checkout its own top-level `namespace`, or stop the other one first.",
+        checkout.display(),
+        declaring.display(),
+    )
+}
+
+/// Whether `dir` is inside a git checkout, rather than outside every one.
+fn is_in_git_checkout(dir: &Path) -> bool {
+    detect_checkout(dir).root().join(".git").exists()
+}
+
 /// Locate the checkout containing `dir` by walking up to the nearest `.git`.
 ///
 /// A `.git` directory marks the primary checkout. A `.git` file whose
@@ -310,8 +417,17 @@ fn pick_project_label(
 /// `{{ worktree.parent }}` gives every worktree its own label. A template
 /// that fails to render leaves the worktree without a label (and unrouted)
 /// rather than quietly falling back to a hostname the user did not ask for.
-pub fn worktree_label(worktree: &Path) -> Option<String> {
-    if let Some(label) = PitchforkToml::project_worktree_label(worktree) {
+///
+/// A project configured in a subdirectory keeps the key in that
+/// subdirectory's config, so the known subdirectories in `nested` (relative to
+/// the worktree root, in order) are read after the root's own configuration.
+pub fn worktree_label(worktree: &Path, nested: &[PathBuf]) -> Option<String> {
+    let configured = PitchforkToml::project_worktree_label(worktree).or_else(|| {
+        nested
+            .iter()
+            .find_map(|rel| PitchforkToml::project_worktree_label(&worktree.join(rel)))
+    });
+    if let Some(label) = configured {
         return match crate::template::render_worktree_label(&label, worktree) {
             Ok(rendered) => sanitize_label(&rendered),
             Err(e) => {
@@ -362,16 +478,24 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
     let base = crate::pitchfork_toml::project_dir_for_config(path)?;
     let checkout = detect_checkout(&base);
     let project_label = project_label(&checkout.primary)?;
-    if project_label_is_ambiguous(&project_label, &checkout.primary) {
+    let mut candidates = candidate_dirs();
+    if project_label_is_ambiguous(&project_label, &checkout.primary, &candidates) {
         return None;
     }
 
-    let project = project_hosts_for(&checkout.primary, &project_label)?;
+    // The daemon's own directory counts as known, as its checkout does.
+    candidates.push(base);
+    let nested = projects_by_primary(&candidates)
+        .into_iter()
+        .find(|(primary, _)| *primary == checkout.primary)
+        .map(|(_, nested)| nested)
+        .unwrap_or_default();
+    let project = project_hosts_for(&checkout.primary, &project_label, &nested);
     let (hosts, worktree) = match &checkout.worktree {
         Some(dir) => {
             // A worktree missing from the project either collided with another
             // worktree's label or failed to load; either way it is not routed.
-            let label = worktree_label(dir)?;
+            let label = worktree_label(dir, &nested)?;
             (project.worktrees.get(&label)?, Some(label))
         }
         None => (&project.primary, None),
@@ -396,14 +520,13 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
 /// to another one.
 ///
 /// The namespace counts as well as the name: a project nested in a monorepo
-/// shares the repository's checkout, whose hostnames are those of the root's
-/// daemons, so the nested `frontend/api` must not take `repo/api`'s URL.
+/// shares the repository's checkout, where the root's `api` keeps its label,
+/// so the nested `frontend/api` must not take `repo/api`'s URL.
 fn routes_label_to(hosts: &CheckoutHosts, label: &str, id: &DaemonId) -> bool {
-    hosts.namespace == id.namespace()
-        && hosts
-            .daemons
-            .get(label)
-            .is_some_and(|d| d.name == id.name())
+    hosts
+        .daemons
+        .get(label)
+        .is_some_and(|d| d.namespace == id.namespace() && d.name == id.name())
 }
 
 /// The hostname to advertise for a daemon: a legacy `[slugs]` entry when one
@@ -438,8 +561,6 @@ pub fn host_for_daemon(
 pub struct CheckoutHosts {
     /// Root directory of this checkout.
     pub dir: PathBuf,
-    /// Namespace the checkout's daemons belong to.
-    pub namespace: String,
     /// Daemon label → the daemon it names.
     pub daemons: HashMap<String, DaemonHost>,
 }
@@ -454,8 +575,14 @@ pub struct CheckoutHosts {
 /// because its config happened to be unreadable at that moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonHost {
+    /// The daemon's namespace. Daemons of one checkout can have different
+    /// ones when some are configured in a subdirectory.
+    pub namespace: String,
     /// The daemon's name within its namespace.
     pub name: String,
+    /// The project directory whose configuration declares the daemon: the
+    /// checkout root, or a subdirectory such as `app/`.
+    pub config_dir: PathBuf,
     /// `proxy_tls` as the checkout's config had it, `None` when unset.
     pub proxy_tls: Option<crate::config_types::ProxyTlsMode>,
     /// `proxy_protocol` as the checkout's config had it, `None` when unset.
@@ -464,57 +591,271 @@ pub struct DaemonHost {
     pub proxy_tls_port: Option<u16>,
 }
 
+/// The routable daemons one project directory declares, before they are
+/// combined with the rest of the checkout.
+struct ProjectDirHosts {
+    /// Daemon labels paired with the daemons they name, in config order.
+    daemons: Vec<(String, DaemonHost)>,
+    /// Labels two of this directory's daemons both claim. Neither keeps it,
+    /// and no other directory may take it either.
+    contested: Vec<String>,
+    /// The `(namespace, name)` of every daemon declared here, including those
+    /// with no hostname (`proxy = false`, no `port`) or a lost label.
+    declared: Vec<(String, String)>,
+    errors: Vec<String>,
+}
+
+/// Load the routable daemons one project directory declares.
+///
+/// Two daemons whose labels reduce to the same string are both dropped:
+/// keeping either one would route half the requests to a daemon the user did
+/// not name, and which of the two won would depend on config order.
+fn load_project_dir(dir: &Path) -> Option<ProjectDirHosts> {
+    let namespace = PitchforkToml::namespace_for_dir(dir).ok()?;
+    let pt = PitchforkToml::all_merged_from(dir).ok()?;
+    let mut daemons: Vec<(String, DaemonHost)> = Vec::new();
+    let mut errors = Vec::new();
+    let mut contested: Vec<String> = Vec::new();
+    let mut declared: Vec<(String, String)> = Vec::new();
+    for (id, config) in &pt.daemons {
+        if id.namespace() != namespace {
+            continue;
+        }
+        // Every copy counts toward a shared ID, even one with no hostname of
+        // its own: it can still be the copy that is running.
+        declared.push((namespace.clone(), id.name().to_string()));
+        if config.port.is_none() {
+            continue;
+        }
+        let Some(label) = daemon_label(id.name(), config.proxy.as_ref()) else {
+            continue;
+        };
+        match daemons.iter().find(|(l, _)| *l == label) {
+            Some((_, other)) => {
+                errors.push(format!(
+                    "daemon hostname label '{label}' in {} is claimed by both '{other}' and \
+                     '{name}'. Rename one of them, or set `proxy = \"<label>\"` on one.",
+                    dir.display(),
+                    other = other.name,
+                    name = id.name(),
+                ));
+                contested.push(label);
+            }
+            None => daemons.push((
+                label,
+                DaemonHost {
+                    namespace: namespace.clone(),
+                    name: id.name().to_string(),
+                    config_dir: dir.to_path_buf(),
+                    proxy_tls: config.proxy_tls,
+                    proxy_protocol: config.proxy_protocol,
+                    proxy_tls_port: config.effective_proxy_tls_port(),
+                },
+            )),
+        }
+    }
+    daemons.retain(|(label, _)| !contested.contains(label));
+    Some(ProjectDirHosts {
+        daemons,
+        contested,
+        declared,
+        errors,
+    })
+}
+
+/// Whether `dir` is a project directory of its own: the nearest configuration
+/// to it lives in it, rather than in a parent.
+/// The project directory whose configuration a checkout root takes, when it
+/// is the checkout's own.
+///
+/// A linked worktree can sit inside its primary checkout (`.worktrees/feature`).
+/// Without a config of its own, the nearest one above it is the primary's,
+/// which describes the primary checkout rather than this one. A config above
+/// every checkout (outside any git repository) still applies.
+fn checkout_project_dir(root: &Path) -> Option<PathBuf> {
+    let found = PitchforkToml::project_dir_for(root)?;
+    if is_in_git_checkout(&found) && checkout_root_of(&found) != checkout_root_of(root) {
+        return None;
+    }
+    Some(found)
+}
+
+fn is_project_dir(dir: &Path) -> bool {
+    PitchforkToml::project_dir_for(dir)
+        .is_some_and(|found| canonicalize_best_effort(&found) == canonicalize_best_effort(dir))
+}
+
+/// Drop every hostname of a daemon ID that two directories of one checkout
+/// both declare, returning what was dropped.
+///
+/// Sibling subdirectories can set the same explicit `namespace` and daemon
+/// name. The state file keeps one record per ID, so only one of them can run,
+/// and a hostname of either would be answered by whichever copy is running.
+/// `declared` lists every declaration, including those that lost their label
+/// to the root or to a collision: such a copy can still be the one running.
+fn drop_ids_declared_twice(
+    root: &Path,
+    declared: &[(String, String, PathBuf)],
+    daemons: &mut HashMap<String, DaemonHost>,
+) -> Vec<String> {
+    let mut shared: Vec<(String, String)> = Vec::new();
+    let mut errors = Vec::new();
+    for (i, (ns, name, dir)) in declared.iter().enumerate() {
+        let id = (ns.clone(), name.clone());
+        if shared.contains(&id) {
+            continue;
+        }
+        let Some((_, _, other)) = declared[i + 1..]
+            .iter()
+            .find(|(n, m, d)| n == ns && m == name && d != dir)
+        else {
+            continue;
+        };
+        errors.push(format!(
+            "daemon '{ns}/{name}' in {} is declared in both {} and {}, and only one of them \
+             can run, so neither has a hostname. Give one of them a distinct `namespace`.",
+            root.display(),
+            dir.display(),
+            other.display(),
+        ));
+        shared.push(id);
+    }
+    daemons.retain(|_, d| !shared.contains(&(d.namespace.clone(), d.name.clone())));
+    errors
+}
+
 impl CheckoutHosts {
     /// Load the routable daemons of one checkout, along with any collisions
     /// found while doing so.
     ///
-    /// Two daemons whose labels reduce to the same string are both dropped:
-    /// keeping either one would route half the requests to a daemon the user
-    /// did not name, and which of the two won would depend on config order.
-    fn load(dir: &Path) -> Option<(Self, Vec<String>)> {
-        let namespace = PitchforkToml::namespace_for_dir(dir).ok()?;
-        let pt = PitchforkToml::all_merged_from(dir).ok()?;
+    /// The configuration at the checkout root comes first. Each directory in
+    /// `nested` — a path relative to the root, such as `app` for a monorepo
+    /// that keeps its `pitchfork.toml` in `app/` — then adds its daemons under
+    /// the labels still free. The same relative paths apply to every checkout
+    /// of a project, so a worktree's `app/` is found the same way as the
+    /// primary's. A path that is not a project directory in this checkout
+    /// (a branch without it, say) adds nothing.
+    ///
+    /// A label the root already uses stays the root's, which is what it
+    /// routed to before any subdirectory was known; that includes a label two
+    /// of the root's own daemons contest, which routes nowhere. A label
+    /// claimed more than once among the subdirectories is dropped, for the
+    /// same reason as a collision within one config.
+    fn load(root: &Path, nested: &[PathBuf]) -> Option<(Self, Vec<String>)> {
         let mut daemons: HashMap<String, DaemonHost> = HashMap::new();
         let mut errors = Vec::new();
-        let mut colliding: Vec<String> = Vec::new();
-        for (id, config) in &pt.daemons {
-            if id.namespace() != namespace || config.port.is_none() {
+        // Labels no daemon gets, because more than one claims them.
+        let mut contested: Vec<String> = Vec::new();
+        let mut declared: Vec<(String, String, PathBuf)> = Vec::new();
+        let mut loaded_any = false;
+        let mut failed_any = false;
+        // With no project configuration at or above the root, the root's
+        // namespace is the global one, and global daemons belong to no project.
+        if checkout_project_dir(root).is_some() {
+            // A checkout whose root config cannot be read is left out, so it
+            // cannot collide with a healthy checkout's label.
+            let found = load_project_dir(root)?;
+            loaded_any = true;
+            errors.extend(found.errors);
+            daemons.extend(found.daemons);
+            contested.extend(found.contested);
+            declared.extend(
+                found
+                    .declared
+                    .into_iter()
+                    .map(|(ns, name)| (ns, name, root.to_path_buf())),
+            );
+        }
+        let root_labels: Vec<String> = daemons.keys().chain(&contested).cloned().collect();
+
+        for rel in nested {
+            let dir = root.join(rel);
+            if !is_project_dir(&dir) {
                 continue;
             }
-            let Some(label) = daemon_label(id.name(), config.proxy.as_ref()) else {
+            let Some(found) = load_project_dir(&dir) else {
+                failed_any = true;
                 continue;
             };
-            match daemons.get(&label) {
-                Some(other) => {
-                    errors.push(format!(
-                        "daemon hostname label '{label}' in {} is claimed by both '{other}' and \
-                         '{name}'. Rename one of them, or set `proxy = \"<label>\"` on one.",
-                        dir.display(),
-                        other = other.name,
-                        name = id.name(),
-                    ));
-                    colliding.push(label);
+            loaded_any = true;
+            errors.extend(found.errors);
+            declared.extend(
+                found
+                    .declared
+                    .into_iter()
+                    .map(|(ns, name)| (ns, name, dir.clone())),
+            );
+            for label in found.contested {
+                // The root keeps its labels whatever a subdirectory does.
+                if root_labels.contains(&label) || contested.contains(&label) {
+                    continue;
                 }
-                None => {
-                    daemons.insert(
-                        label,
-                        DaemonHost {
-                            name: id.name().to_string(),
-                            proxy_tls: config.proxy_tls,
-                            proxy_protocol: config.proxy_protocol,
-                            proxy_tls_port: config.effective_proxy_tls_port(),
-                        },
-                    );
+                if let Some(other) = daemons.get(&label) {
+                    errors.push(format!(
+                        "daemon hostname label '{label}' in {} is claimed by more than one \
+                         daemon in {}, so '{}/{}' has no hostname. Set `proxy = \"<label>\"` \
+                         on it to give it one.",
+                        root.display(),
+                        dir.display(),
+                        other.namespace,
+                        other.name,
+                    ));
+                }
+                contested.push(label);
+            }
+            for (label, host) in found.daemons {
+                if root_labels.contains(&label) {
+                    errors.push(format!(
+                        "daemon hostname label '{label}' in {} is used at the checkout root, \
+                         so '{}/{}' in {} has no hostname. Set `proxy = \"<label>\"` on it to \
+                         give it one.",
+                        root.display(),
+                        host.namespace,
+                        host.name,
+                        dir.display(),
+                    ));
+                    continue;
+                }
+                match daemons.get(&label) {
+                    Some(other) => errors.push(format!(
+                        "daemon hostname label '{label}' in {} is claimed by both '{}/{}' and \
+                         '{}/{}'. Rename one of them, or set `proxy = \"<label>\"` on one.",
+                        root.display(),
+                        other.namespace,
+                        other.name,
+                        host.namespace,
+                        host.name,
+                    )),
+                    None if contested.contains(&label) => errors.push(format!(
+                        "daemon hostname label '{label}' in {} is claimed by more than one \
+                         daemon, so '{}/{}' in {} has no hostname. Set `proxy = \"<label>\"` \
+                         on it to give it one.",
+                        root.display(),
+                        host.namespace,
+                        host.name,
+                        dir.display(),
+                    )),
+                    None => {
+                        daemons.insert(label, host);
+                        continue;
+                    }
+                }
+                if !contested.contains(&label) {
+                    contested.push(label);
                 }
             }
         }
-        for label in colliding {
-            daemons.remove(&label);
+        for label in &contested {
+            daemons.remove(label);
         }
+        // Nothing here could be read at all: as unreadable as a broken root.
+        if failed_any && !loaded_any {
+            return None;
+        }
+        errors.extend(drop_ids_declared_twice(root, &declared, &mut daemons));
         Some((
             Self {
-                dir: dir.to_path_buf(),
-                namespace,
+                dir: root.to_path_buf(),
                 daemons,
             },
             errors,
@@ -567,7 +908,11 @@ pub enum HostTarget {
     Daemon {
         project: String,
         worktree: Option<String>,
+        /// Root of the checkout the hostname names.
         dir: PathBuf,
+        /// The project directory that declares the daemon, where an
+        /// auto-start loads its configuration from.
+        config_dir: PathBuf,
         namespace: String,
         daemon: String,
         /// `proxy_tls` as the checkout's config had it when the registry was
@@ -713,6 +1058,14 @@ fn candidate_dirs() -> Vec<PathBuf> {
             if let Some(dir) = &daemon.dir {
                 candidates.push(dir.clone());
             }
+            // The directory of the config that declares the daemon, which its
+            // working directory (`dir = ".."`, say) need not be inside. A
+            // project configured in a subdirectory is found through it.
+            if let Some(dir) = &daemon.watch_base_dir
+                && daemon.dir.as_ref() != Some(dir)
+            {
+                candidates.push(dir.clone());
+            }
         }
     }
     candidates
@@ -723,13 +1076,13 @@ fn candidate_dirs() -> Vec<PathBuf> {
 /// Such a label routes to neither project, so nothing may advertise a URL
 /// under it. This reads configuration files but never enumerates worktrees,
 /// which keeps it cheap enough for the per-daemon display paths.
-fn project_label_is_ambiguous(label: &str, primary: &Path) -> bool {
+fn project_label_is_ambiguous(label: &str, primary: &Path, candidates: &[PathBuf]) -> bool {
     let mut seen: Vec<PathBuf> = Vec::new();
-    for dir in candidate_dirs() {
+    for dir in candidates {
         if !dir.exists() {
             continue;
         }
-        let other = detect_checkout(&dir).primary;
+        let other = detect_checkout(dir).primary;
         if other == primary || seen.contains(&other) {
             continue;
         }
@@ -808,6 +1161,50 @@ fn worktree_dirs(primary: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Where a directory's project configuration sits inside its checkout, when
+/// that is below the checkout root: `app` for `<checkout>/app/pitchfork.toml`.
+fn nested_project_subdir(dir: &Path, checkout: &Checkout) -> Option<PathBuf> {
+    let config_dir = canonicalize_best_effort(&PitchforkToml::project_dir_for(dir)?);
+    let rel = config_dir.strip_prefix(checkout.root()).ok()?;
+    (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf())
+}
+
+/// Collapse known directories to distinct primary checkouts, each with the
+/// subdirectories (relative to a checkout root) that hold a project of their
+/// own.
+///
+/// A subdirectory found in any checkout of a project applies to all of them:
+/// a daemon started from `feature-a/app` makes the primary's `app/` routable
+/// too, and the other way round.
+fn projects_by_primary(dirs: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut primaries: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for dir in dirs {
+        if !dir.exists() {
+            continue;
+        }
+        let checkout = detect_checkout(dir);
+        let nested = nested_project_subdir(dir, &checkout);
+        let idx = match primaries.iter().position(|(p, _)| *p == checkout.primary) {
+            Some(idx) => idx,
+            None => {
+                primaries.push((checkout.primary.clone(), Vec::new()));
+                primaries.len() - 1
+            }
+        };
+        if let Some(rel) = nested
+            && !primaries[idx].1.contains(&rel)
+        {
+            primaries[idx].1.push(rel);
+        }
+    }
+    // Which subdirectory claims a contested label first must not depend on
+    // the order the state file lists its daemons in.
+    for (_, nested) in &mut primaries {
+        nested.sort();
+    }
+    primaries
+}
+
 /// Build one project's checkouts: its primary and every linked worktree.
 ///
 /// Returns the project together with the label collisions found inside it.
@@ -817,8 +1214,19 @@ fn build_project_hosts(
     primary: &Path,
     label: &str,
     worktrees: &[PathBuf],
-) -> Option<(ProjectHosts, Vec<String>)> {
-    let (primary_hosts, mut errors) = CheckoutHosts::load(primary)?;
+    nested: &[PathBuf],
+) -> (ProjectHosts, Vec<String>) {
+    // An unreadable primary checkout routes nothing itself, but its healthy
+    // worktrees still do.
+    let (primary_hosts, mut errors) = CheckoutHosts::load(primary, nested).unwrap_or_else(|| {
+        (
+            CheckoutHosts {
+                dir: primary.to_path_buf(),
+                daemons: HashMap::new(),
+            },
+            Vec::new(),
+        )
+    });
     let mut project = ProjectHosts {
         label: label.to_string(),
         primary: primary_hosts,
@@ -827,9 +1235,19 @@ fn build_project_hosts(
 
     let mut found: Vec<(String, CheckoutHosts)> = Vec::new();
     for wt_dir in worktrees {
-        let (Some(wt_label), Some((hosts, wt_errors))) =
-            (worktree_label(wt_dir), CheckoutHosts::load(wt_dir))
-        else {
+        // With known subdirectories, a worktree that has none of them and no
+        // root config either (a branch without the project) would only take
+        // its label from a worktree that does.
+        if !nested.is_empty()
+            && checkout_project_dir(wt_dir).is_none()
+            && !nested.iter().any(|rel| is_project_dir(&wt_dir.join(rel)))
+        {
+            continue;
+        }
+        let Some(wt_label) = worktree_label(wt_dir, nested) else {
+            continue;
+        };
+        let Some((hosts, wt_errors)) = CheckoutHosts::load(wt_dir, nested) else {
             continue;
         };
         errors.extend(wt_errors);
@@ -839,18 +1257,18 @@ fn build_project_hosts(
     project.worktrees = worktrees;
     errors.extend(wt_errors);
 
-    Some((project, errors))
+    (project, errors)
 }
 
 /// Build a project the way the proxy routes it, reusing a brief cache of its
 /// worktree enumeration.
-fn project_hosts_for(primary: &Path, label: &str) -> Option<ProjectHosts> {
+fn project_hosts_for(primary: &Path, label: &str, nested: &[PathBuf]) -> ProjectHosts {
     let worktrees = cached_worktree_dirs(primary);
-    let (project, errors) = build_project_hosts(primary, label, &worktrees)?;
+    let (project, errors) = build_project_hosts(primary, label, &worktrees, nested);
     for err in errors {
         warn_once(&err);
     }
-    Some(project)
+    project
 }
 
 impl HostRegistry {
@@ -869,21 +1287,9 @@ impl HostRegistry {
 
     /// Build the registry from an explicit list of project directories.
     pub fn from_dirs(dirs: &[PathBuf]) -> Self {
-        // Collapse the candidates to distinct primary checkouts.
-        let mut primaries: Vec<PathBuf> = Vec::new();
-        for dir in dirs {
-            if !dir.exists() {
-                continue;
-            }
-            let primary = detect_checkout(dir).primary;
-            if !primaries.contains(&primary) {
-                primaries.push(primary);
-            }
-        }
-
         let mut registry = Self::default();
         let mut colliding: Vec<String> = Vec::new();
-        for primary in primaries {
+        for (primary, nested) in projects_by_primary(dirs) {
             let Some(label) = project_label(&primary) else {
                 continue;
             };
@@ -907,9 +1313,7 @@ impl HostRegistry {
             }
 
             let worktrees = worktree_dirs(&primary);
-            let Some((project, errors)) = build_project_hosts(&primary, &label, &worktrees) else {
-                continue;
-            };
+            let (project, errors) = build_project_hosts(&primary, &label, &worktrees, &nested);
             registry.errors.extend(errors);
             // A directory with no routable daemon anywhere in it is not a
             // project worth a hostname; an ad-hoc daemon's working directory
@@ -939,7 +1343,11 @@ impl HostRegistry {
         self.projects
             .values()
             .flat_map(ProjectHosts::checkouts)
-            .filter(|c| c.namespace == namespace && c.daemons.values().any(|d| d.name == daemon))
+            .filter(|c| {
+                c.daemons
+                    .values()
+                    .any(|d| d.namespace == namespace && d.name == daemon)
+            })
             .count()
             > 1
     }
@@ -1007,7 +1415,8 @@ impl HostRegistry {
                 project: project.label.clone(),
                 worktree,
                 dir: checkout.dir.clone(),
-                namespace: checkout.namespace.clone(),
+                config_dir: daemon.config_dir.clone(),
+                namespace: daemon.namespace.clone(),
                 daemon: daemon.name.clone(),
                 proxy_tls: daemon.proxy_tls,
                 proxy_protocol: daemon.proxy_protocol,
@@ -1035,14 +1444,15 @@ mod tests {
     fn checkout(dir: &str, namespace: &str, daemons: &[(&str, &str)]) -> CheckoutHosts {
         CheckoutHosts {
             dir: PathBuf::from(dir),
-            namespace: namespace.to_string(),
             daemons: daemons
                 .iter()
                 .map(|(l, n)| {
                     (
                         l.to_string(),
                         DaemonHost {
+                            namespace: namespace.to_string(),
                             name: n.to_string(),
+                            config_dir: PathBuf::from(dir),
                             proxy_tls: None,
                             proxy_protocol: None,
                             proxy_tls_port: None,
@@ -1304,7 +1714,7 @@ mod tests {
         )
         .unwrap();
 
-        let (hosts, errors) = CheckoutHosts::load(&project).expect("checkout loads");
+        let (hosts, errors) = CheckoutHosts::load(&project, &[]).expect("checkout loads");
         assert!(errors.is_empty(), "{errors:?}");
 
         let secure = hosts.daemons.get("secure").expect("secure is routable");
@@ -1329,6 +1739,7 @@ mod tests {
                 project: "myproj".into(),
                 worktree: None,
                 dir: PathBuf::from("/repos/myproj"),
+                config_dir: PathBuf::from("/repos/myproj"),
                 namespace: "myproj".into(),
                 daemon: "api".into(),
                 proxy_tls: None,
@@ -1347,6 +1758,7 @@ mod tests {
                 project: "myproj".into(),
                 worktree: Some("fix-1".into()),
                 dir: PathBuf::from("/repos/fix-1"),
+                config_dir: PathBuf::from("/repos/fix-1"),
                 namespace: "fix-1".into(),
                 daemon: "web".into(),
                 proxy_tls: None,
@@ -1450,6 +1862,7 @@ mod tests {
             format!("{}\n", wt.join(".git").display()),
         )
         .unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
         (repo, wt)
     }
 
@@ -1561,18 +1974,550 @@ mod tests {
         );
     }
 
+    /// A project whose config lives in a subdirectory (`app/pitchfork.toml`)
+    /// with nothing at the checkout root gets the checkout's hostnames, in
+    /// the primary checkout and in every worktree, whichever of them made the
+    /// subdirectory known.
+    #[test]
+    fn test_project_in_subdirectory_routes_in_every_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "sub", "sub-feature-a");
+        for checkout in [&repo, &wt] {
+            std::fs::create_dir_all(checkout.join("app")).unwrap();
+            write_config(&checkout.join("app"), &[("web", "")]);
+        }
+
+        let (id, config) = daemon_config(&repo.join("app"), "web");
+        assert_eq!(
+            auto_host_for_daemon(&id, &config).as_deref(),
+            Some("web.sub")
+        );
+        let (wt_id, wt_config) = daemon_config(&wt.join("app"), "web");
+        assert_ne!(id, wt_id);
+        assert_eq!(
+            auto_host_for_daemon(&wt_id, &wt_config).as_deref(),
+            Some("web.sub-feature-a.sub")
+        );
+
+        // Knowing the worktree's subdirectory is enough for both checkouts.
+        let registry = HostRegistry::from_dirs(&[wt.join("app")]);
+        assert!(registry.errors.is_empty(), "{:?}", registry.errors);
+        for (host, checkout, id) in [
+            ("web.sub", &repo, &id),
+            ("web.sub-feature-a.sub", &wt, &wt_id),
+        ] {
+            match registry.resolve(host, true) {
+                HostTarget::Daemon {
+                    dir,
+                    config_dir,
+                    namespace,
+                    daemon,
+                    ..
+                } => {
+                    assert_eq!(dir, canonical(checkout), "{host}");
+                    assert_eq!(config_dir, canonical(&checkout.join("app")), "{host}");
+                    assert_eq!(namespace, id.namespace(), "{host}");
+                    assert_eq!(daemon, "web", "{host}");
+                }
+                other => panic!("{host} resolved to {other:?}"),
+            }
+        }
+        assert_eq!(
+            registry.resolve("sub", true),
+            HostTarget::ProjectPage {
+                project: "sub".into()
+            }
+        );
+    }
+
+    /// A label the checkout root's config uses stays the root's; a nested
+    /// project's daemons take only the labels left free, and the shadowed one
+    /// is reported rather than silently missing.
+    #[test]
+    fn test_root_daemon_keeps_its_label_over_a_nested_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("monorepo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("frontend")).unwrap();
+        write_config(&repo, &[("api", "")]);
+        write_config(&repo.join("frontend"), &[("api", ""), ("web", "")]);
+
+        let registry = HostRegistry::from_dirs(&[repo.clone(), repo.join("frontend")]);
+        let resolved = |host: &str| match registry.resolve(host, true) {
+            HostTarget::Daemon {
+                namespace, daemon, ..
+            } => format!("{namespace}/{daemon}"),
+            other => panic!("{host} resolved to {other:?}"),
+        };
+        assert_eq!(resolved("api.monorepo"), "monorepo/api");
+        assert_eq!(resolved("web.monorepo"), "frontend/web");
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        assert!(
+            registry.errors[0].contains("'frontend/api'"),
+            "{}",
+            registry.errors[0]
+        );
+
+        // The merged config from `frontend/` holds the root's `api` as well.
+        let pt = PitchforkToml::all_merged_from(&repo.join("frontend")).unwrap();
+        let api = DaemonId::try_new("frontend", "api").unwrap();
+        assert_eq!(auto_host_for_daemon(&api, &pt.daemons[&api]), None);
+        let (web, web_config) = daemon_config(&repo.join("frontend"), "web");
+        assert_eq!(
+            auto_host_for_daemon(&web, &web_config).as_deref(),
+            Some("web.monorepo")
+        );
+    }
+
+    /// Two nested projects that claim one label both lose it, as two daemons
+    /// of one config do.
+    #[test]
+    fn test_nested_projects_sharing_a_label_route_neither() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(repo.join(sub)).unwrap();
+        }
+        write_config(&repo.join("a"), &[("web", ""), ("api", "")]);
+        write_config(&repo.join("b"), &[("web", "")]);
+
+        let registry = HostRegistry::from_dirs(&[repo.join("b"), repo.join("a")]);
+        assert_eq!(registry.projects["shop"].primary.labels(), vec!["api"]);
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        assert!(
+            registry.errors[0].contains("'a/web'") && registry.errors[0].contains("'b/web'"),
+            "{}",
+            registry.errors[0]
+        );
+    }
+
+    /// A label two daemons of one subdirectory contest stays unrouted, rather
+    /// than passing to a third daemon in another subdirectory.
+    #[test]
+    fn test_label_contested_in_one_subdirectory_stays_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(repo.join(sub)).unwrap();
+        }
+        write_config(
+            &repo.join("a"),
+            &[("one", "proxy = \"web\""), ("two", "proxy = \"web\"")],
+        );
+        write_config(&repo.join("b"), &[("web", ""), ("api", "")]);
+
+        let registry = HostRegistry::from_dirs(&[repo.join("a"), repo.join("b")]);
+        assert_eq!(registry.projects["shop"].primary.labels(), vec!["api"]);
+        assert_eq!(registry.errors.len(), 2, "{:?}", registry.errors);
+        assert!(
+            registry.errors.iter().any(|e| e.contains("'b/web'")),
+            "{:?}",
+            registry.errors
+        );
+    }
+
+    /// A label contested inside a subdirectory leaves the root's daemon of
+    /// that label alone, and takes it from an earlier subdirectory with a
+    /// reported conflict rather than silently.
+    #[test]
+    fn test_label_contested_in_a_later_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(repo.join(sub)).unwrap();
+        }
+        write_config(&repo, &[("api", "")]);
+        write_config(&repo.join("a"), &[("web", "")]);
+        write_config(
+            &repo.join("b"),
+            &[
+                ("one", "proxy = \"web\""),
+                ("two", "proxy = \"web\""),
+                ("three", "proxy = \"api\""),
+                ("four", "proxy = \"api\""),
+            ],
+        );
+
+        let registry = HostRegistry::from_dirs(&[repo.clone(), repo.join("a"), repo.join("b")]);
+        let primary = &registry.projects["shop"].primary;
+        assert_eq!(primary.labels(), vec!["api"]);
+        assert_eq!(primary.daemons["api"].namespace, "shop");
+        assert!(
+            registry.errors.iter().any(|e| e.contains("'a/web'")),
+            "{:?}",
+            registry.errors
+        );
+    }
+
+    /// A daemon ID declared in two subdirectories loses every hostname even
+    /// when one copy's label went to the root, since that copy can still be
+    /// the one running.
+    #[test]
+    fn test_daemon_id_shared_with_a_shadowed_copy_routes_neither() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write_config(&repo, &[("api", "")]);
+        for (sub, label) in [("a", "left"), ("b", "api")] {
+            std::fs::create_dir_all(repo.join(sub)).unwrap();
+            std::fs::write(
+                repo.join(sub).join("pitchfork.toml"),
+                format!(
+                    "namespace = \"shared\"\n[daemons.web]\nrun = \"server\"\nport = 3000\n\
+                     proxy = \"{label}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let registry = HostRegistry::from_dirs(&[repo.clone(), repo.join("a"), repo.join("b")]);
+        let primary = &registry.projects["shop"].primary;
+        assert_eq!(primary.labels(), vec!["api"]);
+        assert_eq!(primary.daemons["api"].namespace, "shop");
+        assert!(
+            registry.errors.iter().any(|e| e.contains("'shared/web'")),
+            "{:?}",
+            registry.errors
+        );
+    }
+
+    /// A primary checkout whose config cannot be read routes nothing itself,
+    /// but its healthy worktrees keep their hostnames.
+    #[test]
+    fn test_unreadable_primary_keeps_healthy_worktree_routes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
+        for checkout in [&repo, &wt] {
+            std::fs::create_dir_all(checkout.join("app")).unwrap();
+        }
+        std::fs::write(repo.join("app/pitchfork.toml"), "this is not toml = [\n").unwrap();
+        write_config(&wt.join("app"), &[("web", "")]);
+
+        let registry = HostRegistry::from_dirs(&[wt.join("app")]);
+        assert!(registry.projects["shop"].primary.daemons.is_empty());
+        assert!(
+            matches!(
+                registry.resolve("web.fix-1.shop", true),
+                HostTarget::Daemon { ref dir, .. } if *dir == canonical(&wt)
+            ),
+            "{:?}",
+            registry.resolve("web.fix-1.shop", true)
+        );
+        let (id, config) = daemon_config(&wt.join("app"), "web");
+        assert_eq!(
+            auto_host_for_daemon(&id, &config).as_deref(),
+            Some("web.fix-1.shop")
+        );
+    }
+
+    /// A record is matched to a route by the checkout and the project
+    /// directory that declared it, with the working directory as the
+    /// fallback for older records.
+    #[test]
+    fn test_record_serves_route() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
+        for dir in [repo.join("a"), repo.join("b"), wt.join("a")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (repo_root, wt_root) = (canonical(&repo), canonical(&wt));
+        let wt_a = canonical(&wt.join("a"));
+        let serves = |declaring: Option<&Path>, working: Option<&Path>, shared: bool| {
+            record_serves_route(declaring, working, &wt_root, &wt_a, shared)
+        };
+
+        // Declared by this route's own directory.
+        assert!(serves(Some(&wt.join("a")), None, true));
+        assert!(serves(Some(&wt.join("a")), Some(&repo), false));
+        // Declared by another checkout of the project, shared or not.
+        assert!(!serves(Some(&repo.join("a")), None, true));
+        assert!(!serves(Some(&repo.join("a")), None, false));
+        // Declared by another subdirectory of this checkout.
+        let other_sub = canonical(&repo.join("b"));
+        assert!(!record_serves_route(
+            Some(&repo.join("a")),
+            None,
+            &repo_root,
+            &other_sub,
+            false
+        ));
+        // Declared by an unrelated checkout, shared or not: that checkout's
+        // config may just have become unreadable.
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        assert!(!serves(Some(&other), Some(&wt.join("a")), false));
+        assert!(!serves(Some(&other), None, true));
+        // An older record: the working directory decides.
+        assert!(serves(None, Some(&wt.join("a")), true));
+        assert!(!serves(None, Some(&repo.join("a")), false));
+        assert!(serves(None, Some(&elsewhere), false));
+        assert!(!serves(None, Some(&elsewhere), true));
+        // A declaring config above every checkout falls back to `dir`.
+        assert!(serves(Some(temp.path()), Some(&wt.join("a")), true));
+        assert!(serves(None, None, false));
+        assert!(!serves(None, None, true));
+    }
+
+    /// The refusal names the declaring directories, and blames a shared
+    /// namespace only when two checkouts are involved.
+    #[test]
+    fn test_other_copy_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
+        for dir in [repo.join("a"), repo.join("b"), wt.join("a")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let repo_root = canonical(&repo);
+        let message = |declaring: Option<&Path>, checkout: &Path, config_dir: &Path| {
+            other_copy_message(
+                "web.shop.localhost",
+                declaring,
+                Some(&repo.join("a")),
+                checkout,
+                config_dir,
+                "shared",
+                "web",
+            )
+        };
+
+        let same = message(Some(&repo.join("b")), &repo_root, &repo.join("a"));
+        assert!(
+            same.contains(&repo.join("a").display().to_string()),
+            "{same}"
+        );
+        assert!(
+            same.contains(&repo.join("b").display().to_string()),
+            "{same}"
+        );
+        assert!(same.contains("Both directories of this checkout"), "{same}");
+        assert!(!same.contains("share the namespace"), "{same}");
+
+        let other = message(Some(&wt.join("a")), &repo_root, &repo.join("a"));
+        assert!(
+            other.contains(&wt.join("a").display().to_string()),
+            "{other}"
+        );
+        assert!(other.contains("share the namespace 'shared'"), "{other}");
+
+        // An older record has only its working directory to name.
+        let older = message(None, &canonical(&wt), &wt.join("a"));
+        assert!(
+            older.contains(&format!("running from {}", repo.join("a").display())),
+            "{older}"
+        );
+    }
+
+    /// A worktree with no project config at all does not take its label away
+    /// from a worktree whose subdirectory config routes it.
+    #[test]
+    fn test_unconfigured_worktree_does_not_collide_with_a_configured_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, good) = git_project(temp.path(), "shop", "fix-1");
+        let (_, _empty) = git_project(temp.path(), "shop", "fix.1");
+        std::fs::create_dir_all(good.join("app")).unwrap();
+        write_config(&good.join("app"), &[("web", "")]);
+
+        let registry = HostRegistry::from_dirs(&[good.join("app")]);
+        assert_eq!(
+            registry.projects["shop"].worktree_labels(),
+            vec!["fix-1".to_string()]
+        );
+        assert!(registry.errors.is_empty(), "{:?}", registry.errors);
+        assert!(
+            matches!(
+                registry.resolve("web.fix-1.shop", true),
+                HostTarget::Daemon { ref dir, .. } if *dir == canonical(&good)
+            ),
+            "{:?}",
+            registry.resolve("web.fix-1.shop", true)
+        );
+        let _ = repo;
+    }
+
+    /// A worktree nested inside its primary checkout sees the primary's
+    /// config above it, but that config is not its own: it gets none of the
+    /// primary's daemons and does not take a configured worktree's label.
+    #[test]
+    fn test_worktree_inside_the_primary_does_not_inherit_its_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, good) = git_project(temp.path(), "shop", "fix-1");
+        write_config(&repo, &[("api", "")]);
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        write_config(&repo.join("app"), &[("web", "")]);
+        std::fs::create_dir_all(good.join("app")).unwrap();
+        write_config(&good.join("app"), &[("web", "")]);
+        // `shop/.worktrees/fix.1`, labelled `fix-1` too, with no config.
+        let admin = repo.join(".git/worktrees/fix.1");
+        std::fs::create_dir_all(&admin).unwrap();
+        let nested = repo.join(".worktrees/fix.1");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", nested.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+
+        let registry = HostRegistry::from_dirs(&[repo.join("app")]);
+        assert_eq!(
+            registry.projects["shop"].worktree_labels(),
+            vec!["fix-1".to_string()]
+        );
+        assert!(registry.errors.is_empty(), "{:?}", registry.errors);
+        assert!(
+            matches!(
+                registry.resolve("web.fix-1.shop", true),
+                HostTarget::Daemon { ref dir, .. } if *dir == canonical(&good)
+            ),
+            "{:?}",
+            registry.resolve("web.fix-1.shop", true)
+        );
+
+        // With no subdirectory known, the nested worktree is listed but routes
+        // none of the primary's daemons.
+        std::fs::remove_dir_all(&good).unwrap();
+        std::fs::remove_dir_all(repo.join(".git/worktrees/fix-1")).unwrap();
+        let (project, errors) =
+            build_project_hosts(&repo, "shop", std::slice::from_ref(&nested), &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(project.worktrees["fix-1"].daemons.is_empty());
+    }
+
+    /// A worktree whose config cannot be read is left out, rather than
+    /// colliding with a healthy worktree's label and taking it down too.
+    #[test]
+    fn test_unreadable_worktree_does_not_collide_with_a_healthy_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, good) = git_project(temp.path(), "shop", "fix-1");
+        // A second worktree whose directory name gives the same label.
+        let (_, bad) = git_project(temp.path(), "shop", "fix.1");
+        write_config(&repo, &[("api", "")]);
+        write_config(&good, &[("api", "")]);
+        std::fs::write(bad.join("pitchfork.toml"), "this is not toml = [\n").unwrap();
+
+        let registry = HostRegistry::from_dirs(std::slice::from_ref(&repo));
+        assert_eq!(
+            registry.projects["shop"].worktree_labels(),
+            vec!["fix-1".to_string()]
+        );
+        assert!(
+            matches!(
+                registry.resolve("api.fix-1.shop", true),
+                HostTarget::Daemon { ref dir, .. } if *dir == canonical(&good)
+            ),
+            "{:?}",
+            registry.resolve("api.fix-1.shop", true)
+        );
+    }
+
+    /// A label two of the root's daemons contest routes nowhere, and a
+    /// subdirectory's daemon does not take it over.
+    #[test]
+    fn test_label_contested_at_the_root_is_not_taken_by_a_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        write_config(&repo, &[("foo_bar", ""), ("foo-bar", ""), ("api", "")]);
+        write_config(&repo.join("app"), &[("foo-bar", ""), ("web", "")]);
+
+        let registry = HostRegistry::from_dirs(&[repo.clone(), repo.join("app")]);
+        assert_eq!(
+            registry.projects["shop"].primary.labels(),
+            vec!["api", "web"]
+        );
+        assert!(
+            registry.errors.iter().any(|e| e.contains("'app/foo-bar'")),
+            "{:?}",
+            registry.errors
+        );
+    }
+
+    /// `worktree_label` set in a subdirectory's config names the worktree,
+    /// as it does at the worktree root.
+    #[test]
+    fn test_worktree_label_from_a_subdirectory_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "sub", "sleepy-kapitsa-9f02fc");
+        for checkout in [&repo, &wt] {
+            std::fs::create_dir_all(checkout.join("app")).unwrap();
+        }
+        write_config(&repo.join("app"), &[("web", "")]);
+        std::fs::write(
+            wt.join("app/pitchfork.toml"),
+            "worktree_label = \"fix-1\"\n[daemons.web]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+
+        let nested = [PathBuf::from("app")];
+        assert_eq!(worktree_label(&wt, &nested).as_deref(), Some("fix-1"));
+        let (id, config) = daemon_config(&wt.join("app"), "web");
+        assert_eq!(
+            auto_host_for_daemon(&id, &config).as_deref(),
+            Some("web.fix-1.sub")
+        );
+        let registry = HostRegistry::from_dirs(&[repo.join("app")]);
+        assert_eq!(
+            registry.projects["sub"].worktree_labels(),
+            vec!["fix-1".to_string()]
+        );
+    }
+
+    /// Two subdirectories that declare one daemon ID under different labels
+    /// get neither hostname: the state file runs only one of them, and either
+    /// hostname would reach whichever copy that is.
+    #[test]
+    fn test_daemon_id_declared_in_two_subdirectories_routes_neither() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        for (sub, label) in [("a", "left"), ("b", "right")] {
+            std::fs::create_dir_all(repo.join(sub)).unwrap();
+            std::fs::write(
+                repo.join(sub).join("pitchfork.toml"),
+                format!(
+                    "namespace = \"shared\"\n[daemons.web]\nrun = \"server\"\nport = 3000\n\
+                     proxy = \"{label}\"\n[daemons.{sub}-only]\nrun = \"server\"\nport = 3001\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let registry = HostRegistry::from_dirs(&[repo.join("a"), repo.join("b")]);
+        assert_eq!(
+            registry.projects["shop"].primary.labels(),
+            vec!["a-only", "b-only"]
+        );
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        assert!(
+            registry.errors[0].contains("'shared/web'"),
+            "{}",
+            registry.errors[0]
+        );
+    }
+
     /// `worktree_label` in the worktree's own config replaces its directory name.
     #[test]
     fn test_worktree_label_override() {
         let temp = tempfile::tempdir().unwrap();
         let (_repo, wt) = git_project(temp.path(), "my-repo", "sleepy-kapitsa-9f02fc");
         assert_eq!(
-            worktree_label(&wt).as_deref(),
+            worktree_label(&wt, &[]).as_deref(),
             Some("sleepy-kapitsa-9f02fc")
         );
 
         std::fs::write(wt.join("pitchfork.toml"), "worktree_label = \"Fix 1\"\n").unwrap();
-        assert_eq!(worktree_label(&wt).as_deref(), Some("fix-1"));
+        assert_eq!(worktree_label(&wt, &[]).as_deref(), Some("fix-1"));
     }
 
     /// A committed template gives worktrees with the same directory name (the
@@ -1586,7 +2531,7 @@ mod tests {
             let wt = temp.path().join(id).join("my-app");
             std::fs::create_dir_all(&wt).unwrap();
             std::fs::write(wt.join("pitchfork.toml"), config).unwrap();
-            labels.push(worktree_label(&wt));
+            labels.push(worktree_label(&wt, &[]));
         }
         assert_eq!(labels, [Some("abc1".into()), Some("def2".into())]);
 
@@ -1597,7 +2542,7 @@ mod tests {
         )
         .unwrap();
         let depth = wt.to_string_lossy().split('/').count();
-        assert_eq!(worktree_label(&wt), Some(format!("w-my-app-{depth}")));
+        assert_eq!(worktree_label(&wt, &[]), Some(format!("w-my-app-{depth}")));
 
         // A template that does not render leaves the worktree unrouted.
         std::fs::write(
@@ -1605,7 +2550,7 @@ mod tests {
             "worktree_label = \"{{ nope }}\"\n",
         )
         .unwrap();
-        assert_eq!(worktree_label(&wt), None);
+        assert_eq!(worktree_label(&wt, &[]), None);
     }
 
     /// A daemon opts out with `proxy = false` and gets no hostname; one without
@@ -1649,7 +2594,7 @@ mod tests {
         )
         .unwrap();
 
-        let (hosts, errors) = CheckoutHosts::load(&repo).unwrap();
+        let (hosts, errors) = CheckoutHosts::load(&repo, &[]).unwrap();
         assert_eq!(hosts.labels(), vec!["other".to_string()]);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("foo-bar"), "{}", errors[0]);
