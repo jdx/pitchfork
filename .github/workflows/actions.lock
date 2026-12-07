@@ -47,7 +47,7 @@ workflows:
         - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
         - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
         - 'jdx/packslip@9d5b1c469ba90d26b6dbd0a0162e84a95da524d5'
-        - 'taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c'
+        - 'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83'
         - 'taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b'
         - 'taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6'
 dependencies:
@@ -156,14 +156,14 @@ dependencies:
         commit: 'sha1-3268eb413133e2960fa4ae0e963ca76380c54cd9'
         owner_id: 5430905
         repo_id: 1008931044
+    'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83':
+        ref: 'v2.90.11'
+        commit: 'sha1-073e1fd0bc889c9aee68dbaaa927cde1b5653a83'
+        owner_id: 43724913
+        repo_id: 442947557
     'taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b':
         ref: 'v2.89.0'
         commit: 'sha1-1919c4a95903d2c33e4a221102edca87309fc14b'
-        owner_id: 43724913
-        repo_id: 442947557
-    'taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c':
-        ref: 'v2.90.8'
-        commit: 'sha1-fe3acb53a98b62c772db35de75ce0e4595e7ca8c'
         owner_id: 43724913
         repo_id: 442947557
     'taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b':
