@@ -383,7 +383,7 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
         .find(|(primary, _)| *primary == checkout.primary)
         .map(|(_, nested)| nested)
         .unwrap_or_default();
-    let project = project_hosts_for(&checkout.primary, &project_label, &nested)?;
+    let project = project_hosts_for(&checkout.primary, &project_label, &nested);
     let (hosts, worktree) = match &checkout.worktree {
         Some(dir) => {
             // A worktree missing from the project either collided with another
@@ -1088,8 +1088,18 @@ fn build_project_hosts(
     label: &str,
     worktrees: &[PathBuf],
     nested: &[PathBuf],
-) -> Option<(ProjectHosts, Vec<String>)> {
-    let (primary_hosts, mut errors) = CheckoutHosts::load(primary, nested)?;
+) -> (ProjectHosts, Vec<String>) {
+    // An unreadable primary checkout routes nothing itself, but its healthy
+    // worktrees still do.
+    let (primary_hosts, mut errors) = CheckoutHosts::load(primary, nested).unwrap_or_else(|| {
+        (
+            CheckoutHosts {
+                dir: primary.to_path_buf(),
+                daemons: HashMap::new(),
+            },
+            Vec::new(),
+        )
+    });
     let mut project = ProjectHosts {
         label: label.to_string(),
         primary: primary_hosts,
@@ -1111,18 +1121,18 @@ fn build_project_hosts(
     project.worktrees = worktrees;
     errors.extend(wt_errors);
 
-    Some((project, errors))
+    (project, errors)
 }
 
 /// Build a project the way the proxy routes it, reusing a brief cache of its
 /// worktree enumeration.
-fn project_hosts_for(primary: &Path, label: &str, nested: &[PathBuf]) -> Option<ProjectHosts> {
+fn project_hosts_for(primary: &Path, label: &str, nested: &[PathBuf]) -> ProjectHosts {
     let worktrees = cached_worktree_dirs(primary);
-    let (project, errors) = build_project_hosts(primary, label, &worktrees, nested)?;
+    let (project, errors) = build_project_hosts(primary, label, &worktrees, nested);
     for err in errors {
         warn_once(&err);
     }
-    Some(project)
+    project
 }
 
 impl HostRegistry {
@@ -1167,11 +1177,7 @@ impl HostRegistry {
             }
 
             let worktrees = worktree_dirs(&primary);
-            let Some((project, errors)) =
-                build_project_hosts(&primary, &label, &worktrees, &nested)
-            else {
-                continue;
-            };
+            let (project, errors) = build_project_hosts(&primary, &label, &worktrees, &nested);
             registry.errors.extend(errors);
             // A directory with no routable daemon anywhere in it is not a
             // project worth a hostname; an ad-hoc daemon's working directory
@@ -2039,6 +2045,35 @@ mod tests {
             registry.errors.iter().any(|e| e.contains("'shared/web'")),
             "{:?}",
             registry.errors
+        );
+    }
+
+    /// A primary checkout whose config cannot be read routes nothing itself,
+    /// but its healthy worktrees keep their hostnames.
+    #[test]
+    fn test_unreadable_primary_keeps_healthy_worktree_routes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
+        for checkout in [&repo, &wt] {
+            std::fs::create_dir_all(checkout.join("app")).unwrap();
+        }
+        std::fs::write(repo.join("app/pitchfork.toml"), "this is not toml = [\n").unwrap();
+        write_config(&wt.join("app"), &[("web", "")]);
+
+        let registry = HostRegistry::from_dirs(&[wt.join("app")]);
+        assert!(registry.projects["shop"].primary.daemons.is_empty());
+        assert!(
+            matches!(
+                registry.resolve("web.fix-1.shop", true),
+                HostTarget::Daemon { ref dir, .. } if *dir == canonical(&wt)
+            ),
+            "{:?}",
+            registry.resolve("web.fix-1.shop", true)
+        );
+        let (id, config) = daemon_config(&wt.join("app"), "web");
+        assert_eq!(
+            auto_host_for_daemon(&id, &config).as_deref(),
+            Some("web.fix-1.shop")
         );
     }
 

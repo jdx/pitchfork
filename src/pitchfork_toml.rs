@@ -1999,6 +1999,10 @@ impl PitchforkToml {
                     Ok(wt_config) => {
                         for (daemon_id, daemon_config) in wt_config.daemons {
                             if !pt.daemons.contains_key(&daemon_id) {
+                                // It renders against its own checkout's
+                                // `[env]`, not the requesting checkout's.
+                                pt.foreign_env
+                                    .insert(daemon_id.clone(), wt_config.env.clone());
                                 pt.daemons.insert(daemon_id, daemon_config);
                             }
                         }
@@ -5037,11 +5041,11 @@ dir = "~/projects/web"
 
         // From a project in a subdirectory, the same subdirectory of the other
         // worktree is read, along with everything above it.
-        for checkout in [&repo, &wt] {
+        for (checkout, region) in [(&repo, "main"), (&wt, "feature")] {
             std::fs::create_dir_all(checkout.join("app")).unwrap();
             std::fs::write(
                 checkout.join("app/pitchfork.toml"),
-                "[daemons.web]\nrun = \"echo web\"\n",
+                format!("[env]\nREGION = \"{region}\"\n[daemons.web]\nrun = \"echo web\"\n"),
             )
             .unwrap();
         }
@@ -5051,6 +5055,16 @@ dir = "~/projects/web"
             PitchforkToml::all_merged_all_namespaces_from_blocking(&repo.join("app")).unwrap();
         assert!(pt_from_app.daemons.contains_key(&wt_app_id));
         assert!(pt_from_app.daemons.contains_key(&wt_id));
+        // The worktree's daemon renders against its own `[env]`, not the
+        // requesting checkout's.
+        let region = |pt: &PitchforkToml, id: &DaemonId| {
+            pt.env_for(id).and_then(|env| env.get("REGION").cloned())
+        };
+        assert_eq!(region(&pt_from_app, &wt_app_id).as_deref(), Some("feature"));
+        assert_eq!(
+            region(&pt_from_app, &DaemonId::new("app", "web")).as_deref(),
+            Some("main")
+        );
 
         // A broken subdirectory config in the worktree still leaves the
         // daemons its root declares.
