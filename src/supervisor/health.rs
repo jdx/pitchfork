@@ -321,7 +321,7 @@ static PROBE_TLS: once_cell::sync::Lazy<Option<rustls::ClientConfig>> =
     once_cell::sync::Lazy::new(|| {
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()
-            .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
+            .unwrap_or_else(|| std::sync::Arc::new(crate::tls::ring_provider()));
         let verifier = rustls_platform_verifier::Verifier::new(provider.clone()).ok()?;
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -686,7 +686,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_clients_share_tls_settings() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls::ring_provider().install_default();
         let _client = supervisor_http_client().await;
         // Building the first client built the shared settings.
         assert!(once_cell::sync::Lazy::get(&PROBE_TLS).is_some_and(Option::is_some));

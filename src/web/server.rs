@@ -177,7 +177,7 @@ async fn web_tls_config(cert: &str, key: &str) -> Result<Option<Arc<rustls::Serv
         .ok_or_else(|| miette::miette!("No private key found in {}", key_path.display()))?;
 
     // Install ring as the default CryptoProvider if none has been set yet.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls::ring_provider().install_default();
 
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
         .map_err(|e| miette::miette!("Failed to use the key in {}: {e}", key_path.display()))?;

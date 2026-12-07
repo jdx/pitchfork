@@ -30,6 +30,7 @@ mod shell;
 mod state_file;
 mod supervisor;
 mod template;
+mod tls;
 mod tui;
 mod ui;
 mod watch_files;
@@ -68,7 +69,7 @@ fn initialize() -> Result<()> {
     // Install ring as the default rustls crypto provider.
     // Required because reqwest is built with `rustls-tls-*-no-provider`, which
     // avoids pulling in aws-lc-sys but requires the caller to install a provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = tls::ring_provider().install_default();
     // Reject an unusable `supervisor run --invoking-user` before logging and
     // settings resolve paths: they would fall back to root's home and touch
     // its configuration and state.
