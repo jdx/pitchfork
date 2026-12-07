@@ -563,6 +563,10 @@ pub struct CheckoutHosts {
     pub dir: PathBuf,
     /// Daemon label → the daemon it names.
     pub daemons: HashMap<String, DaemonHost>,
+    /// Daemons left without a hostname because a worktree of the same
+    /// project took their label. They are still daemons of this checkout, so
+    /// they still count when telling checkouts that share a namespace apart.
+    pub shadowed: Vec<DaemonHost>,
 }
 
 /// A daemon reachable under a checkout's hostname, and how its TLS is served.
@@ -857,6 +861,7 @@ impl CheckoutHosts {
             Self {
                 dir: root.to_path_buf(),
                 daemons,
+                shadowed: Vec::new(),
             },
             errors,
         ))
@@ -1223,6 +1228,7 @@ fn build_project_hosts(
             CheckoutHosts {
                 dir: primary.to_path_buf(),
                 daemons: HashMap::new(),
+                shadowed: Vec::new(),
             },
             Vec::new(),
         )
@@ -1256,8 +1262,46 @@ fn build_project_hosts(
     let (worktrees, wt_errors) = group_worktrees(label, found);
     project.worktrees = worktrees;
     errors.extend(wt_errors);
+    errors.extend(shadow_primary_daemons(&mut project));
 
     (project, errors)
+}
+
+/// Take a primary-checkout daemon's hostname away when a worktree claims the
+/// same label, and report each such clash.
+///
+/// The proxy reads a label left of the project as a worktree first, so
+/// `api.<project>` opens the `api` worktree's page even when the primary
+/// checkout has an `api` daemon. Leaving that daemon in the checkout would
+/// advertise a URL that never reaches it.
+fn shadow_primary_daemons(project: &mut ProjectHosts) -> Vec<String> {
+    let mut clashing: Vec<String> = project
+        .primary
+        .daemons
+        .keys()
+        .filter(|label| project.worktrees.contains_key(*label))
+        .cloned()
+        .collect();
+    clashing.sort();
+    let mut errors = Vec::new();
+    for label in clashing {
+        let Some(daemon) = project.primary.daemons.remove(&label) else {
+            continue;
+        };
+        let worktree_dir = &project.worktrees[&label].dir;
+        errors.push(format!(
+            "daemon hostname label '{label}' of '{id}' in {primary} is also the label of the \
+             worktree at {worktree}, so '{label}.{project}' opens that worktree's page and '{id}' \
+             gets no hostname. Set a different `worktree_label` for the worktree, or set \
+             `proxy = \"<label>\"` on '{id}'.",
+            id = format_args!("{}/{}", daemon.namespace, daemon.name),
+            primary = project.primary.dir.display(),
+            worktree = worktree_dir.display(),
+            project = project.label,
+        ));
+        project.primary.shadowed.push(daemon);
+    }
+    errors
 }
 
 /// Build a project the way the proxy routes it, reusing a brief cache of its
@@ -1318,7 +1362,10 @@ impl HostRegistry {
             // A directory with no routable daemon anywhere in it is not a
             // project worth a hostname; an ad-hoc daemon's working directory
             // would otherwise become an empty one.
-            if project.checkouts().all(|c| c.daemons.is_empty()) {
+            if project
+                .checkouts()
+                .all(|c| c.daemons.is_empty() && c.shadowed.is_empty())
+            {
                 continue;
             }
             registry.projects.insert(label, project);
@@ -1346,6 +1393,7 @@ impl HostRegistry {
             .filter(|c| {
                 c.daemons
                     .values()
+                    .chain(&c.shadowed)
                     .any(|d| d.namespace == namespace && d.name == daemon)
             })
             .count()
@@ -1365,7 +1413,8 @@ impl HostRegistry {
     /// optional worktree label follows, and the label before the daemon's is
     /// where extra leading labels become wildcard subdomains of the same
     /// daemon. A label that names both a worktree and a daemon is read as the
-    /// worktree.
+    /// worktree; the registry never lists such a daemon (see
+    /// [`shadow_primary_daemons`]), so no surface advertises its URL.
     pub fn resolve(&self, subdomain: &str, wildcard: bool) -> HostTarget {
         let labels: Vec<String> = subdomain
             .split('.')
@@ -1460,6 +1509,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            shadowed: Vec::new(),
         }
     }
 
@@ -2664,6 +2714,159 @@ mod tests {
             auto_host_for_daemon(&id, &config).as_deref(),
             Some("api.wt-repo")
         );
+    }
+
+    /// A worktree whose label equals a primary-checkout daemon label takes
+    /// `<label>.<project>`, so that daemon is no longer advertised or listed,
+    /// and the clash is reported. Here the label is the worktree's directory
+    /// name.
+    #[test]
+    fn test_worktree_directory_label_shadows_primary_daemon() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "shadow-repo", "api");
+        write_config(&repo, &[("api", ""), ("web", "")]);
+        write_config(&wt, &[("api", "")]);
+
+        let host = |dir: &Path, name: &str| {
+            let (id, config) = daemon_config(dir, name);
+            auto_host_for_daemon(&id, &config)
+        };
+        assert_eq!(host(&repo, "api"), None);
+        assert_eq!(host(&repo, "web").as_deref(), Some("web.shadow-repo"));
+        assert_eq!(host(&wt, "api").as_deref(), Some("api.api.shadow-repo"));
+
+        let registry = HostRegistry::from_dirs(std::slice::from_ref(&repo));
+        let project = &registry.projects["shadow-repo"];
+        assert_eq!(project.primary.labels(), vec!["web".to_string()]);
+        let shadowed: Vec<_> = project.primary.shadowed.iter().map(|d| &d.name).collect();
+        assert_eq!(shadowed, ["api"]);
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        let err = &registry.errors[0];
+        assert!(err.contains("'api.shadow-repo'"), "{err}");
+        assert!(err.contains(&canonical(&wt).display().to_string()), "{err}");
+        assert!(err.contains("`worktree_label`"), "{err}");
+        assert!(err.contains("`proxy = \"<label>\"`"), "{err}");
+
+        // The documented precedence holds: the worktree page wins.
+        assert_eq!(
+            registry.resolve("api.shadow-repo", true),
+            HostTarget::WorktreePage {
+                project: "shadow-repo".into(),
+                worktree: "api".into(),
+            }
+        );
+    }
+
+    /// The same clash when the worktree takes the label from `worktree_label`.
+    #[test]
+    fn test_worktree_label_setting_shadows_primary_daemon() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "relabel-repo", "feature-x");
+        write_config(&repo, &[("admin", "")]);
+        std::fs::write(
+            wt.join("pitchfork.toml"),
+            "worktree_label = \"Admin\"\n\n[daemons.admin]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+
+        let (id, config) = daemon_config(&repo, "admin");
+        assert_eq!(auto_host_for_daemon(&id, &config), None);
+        let (wt_id, wt_config) = daemon_config(&wt, "admin");
+        assert_eq!(
+            auto_host_for_daemon(&wt_id, &wt_config).as_deref(),
+            Some("admin.admin.relabel-repo")
+        );
+
+        let registry = HostRegistry::from_dirs(std::slice::from_ref(&repo));
+        // The project stays routable even though its primary checkout has
+        // nothing left to route.
+        let project = &registry.projects["relabel-repo"];
+        assert!(project.primary.labels().is_empty());
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        assert!(
+            registry.errors[0].contains("'admin.relabel-repo'"),
+            "{}",
+            registry.errors[0]
+        );
+    }
+
+    /// The same clash when `worktree_label` is set in a subdirectory config,
+    /// and the shadowed daemon is one that subdirectory declares.
+    #[test]
+    fn test_subdirectory_worktree_label_shadows_primary_daemon() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "subclash", "sleepy-kapitsa-9f02fc");
+        for checkout in [&repo, &wt] {
+            std::fs::create_dir_all(checkout.join("app")).unwrap();
+        }
+        write_config(&repo.join("app"), &[("web", ""), ("api", "")]);
+        std::fs::write(
+            wt.join("app/pitchfork.toml"),
+            "worktree_label = \"web\"\n[daemons.web]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+
+        let (id, config) = daemon_config(&repo.join("app"), "web");
+        assert_eq!(auto_host_for_daemon(&id, &config), None);
+        let (id, config) = daemon_config(&repo.join("app"), "api");
+        assert_eq!(
+            auto_host_for_daemon(&id, &config).as_deref(),
+            Some("api.subclash")
+        );
+
+        let registry = HostRegistry::from_dirs(&[repo.join("app")]);
+        let primary = &registry.projects["subclash"].primary;
+        assert_eq!(primary.labels(), vec!["api".to_string()]);
+        assert_eq!(primary.shadowed.len(), 1);
+        assert_eq!(primary.shadowed[0].namespace, id.namespace());
+        assert!(
+            registry.errors.iter().any(|e| e.contains("'web.subclash'")
+                && e.contains(&format!("'{}/web'", id.namespace()))),
+            "{:?}",
+            registry.errors
+        );
+    }
+
+    /// A worktree label that is itself dropped for colliding routes nothing,
+    /// so it takes nothing away from the primary checkout's daemon.
+    #[test]
+    fn test_colliding_worktree_labels_shadow_nothing() {
+        let found = vec![
+            ("api".to_string(), checkout("/repos/a", "a", &[])),
+            ("api".to_string(), checkout("/repos/b", "b", &[])),
+        ];
+        let (worktrees, _) = group_worktrees("myproj", found);
+        let mut project = ProjectHosts {
+            label: "myproj".into(),
+            primary: checkout("/repos/myproj", "myproj", &[("api", "api")]),
+            worktrees,
+        };
+        assert!(shadow_primary_daemons(&mut project).is_empty());
+        assert_eq!(project.primary.labels(), vec!["api".to_string()]);
+    }
+
+    /// A shadowed daemon is still one of its checkout's daemons when deciding
+    /// whether checkouts that share a namespace can be told apart by ID.
+    #[test]
+    fn test_shares_daemon_id_counts_shadowed_daemons() {
+        let mut primary = checkout("/repos/myproj", "myproj", &[("api", "api")]);
+        let api = primary.daemons.remove("api").unwrap();
+        primary.shadowed.push(api);
+        let registry = HostRegistry {
+            projects: HashMap::from([(
+                "myproj".to_string(),
+                ProjectHosts {
+                    label: "myproj".into(),
+                    primary,
+                    worktrees: HashMap::from([(
+                        "api".to_string(),
+                        checkout("/repos/api", "myproj", &[("api", "api")]),
+                    )]),
+                },
+            )]),
+            errors: vec![],
+        };
+        assert!(registry.shares_daemon_id("myproj", "api"));
     }
 
     /// Checkouts that share a namespace cannot be told apart by daemon ID,

@@ -655,10 +655,15 @@ If the web UI is off, these addresses list the checkout's daemons and explain
 how to enable it. If the checkout has no registered project page, they explain
 how to register its directory.
 
-A worktree label takes precedence over a daemon label. If a worktree is named
-`api`, `api.myproject.localhost` displays the worktree page. Rename the worktree
-label or set a different `proxy` label for the primary checkout's `api` daemon
-to give that daemon an unambiguous hostname.
+A worktree label takes precedence over a daemon label. If a worktree's label is
+`api` (its directory is named `api`, or its config sets `worktree_label = "api"`),
+`api.myproject.localhost` displays the worktree page. The primary checkout's
+`api` daemon then has no hostname: `pitchfork status`, `pitchfork list`, start
+output and `PITCHFORK_URL` stop showing `api.myproject.localhost` for it.
+`pitchfork proxy status` lists the daemon as having no hostname and reports the
+clash under **Conflicts**. This applies to a `worktree_label` set in a
+subdirectory config too. Set a different `worktree_label` for the worktree, or a
+different `proxy` label for the daemon, to give it a hostname again.
 
 If two projects, two worktrees within a project, or two daemons within a
 checkout produce the same label, neither conflicting entry is routed. For
