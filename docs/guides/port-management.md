@@ -576,6 +576,28 @@ Daemons defined in global configuration have no project hostname; use a
 [slug](#slugs-legacy) to route them. A linked worktree of a bare git repository
 is treated as a separate project, using `<daemon>.<project>.<tld>`.
 
+### Configuration in a Subdirectory
+
+A repository can keep its `pitchfork.toml` in a subdirectory, such as `app/`.
+Its daemons use the hostnames of the checkout that contains them:
+
+```text
+myrepo/app/pitchfork.toml            web.myrepo.localhost
+feature-a/app/pitchfork.toml         web.feature-a.myrepo.localhost
+```
+
+The proxy finds the subdirectory through a known project: a registered
+namespace or a daemon in the state file. After one daemon in a checkout's
+`app/` is started or registered, pitchfork checks `app/` in the primary checkout
+and in every linked worktree. A worktree whose branch has no `app/` configuration
+does not get those hostnames.
+
+If the checkout root also has a configuration, the root's daemons keep their
+labels. A subdirectory's daemon with the same label as a root daemon has no
+hostname, and `pitchfork proxy status` lists it under **Conflicts**. Set its
+`proxy` label to give it a hostname. If two subdirectories use the same label,
+neither daemon gets that hostname.
+
 ### Rename or Disable a Hostname
 
 Use `proxy` to override the daemon label or disable its automatic hostname:

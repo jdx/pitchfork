@@ -1716,6 +1716,17 @@ impl PitchforkToml {
             .unwrap_or_else(|| "global".to_string()))
     }
 
+    /// The project directory whose configuration is nearest to `dir`: the one
+    /// [`Self::namespace_for_dir`] takes the namespace from. `None` when only
+    /// global configuration applies.
+    pub fn project_dir_for(dir: &Path) -> Option<PathBuf> {
+        Self::list_paths_from(dir)
+            .iter()
+            .filter(|p| p.exists() && !is_global_config(p))
+            .filter_map(|p| project_dir_for_config(p))
+            .max_by_key(|dir| dir.components().count())
+    }
+
     /// Convenience method: resolves a single user ID using the merged config and current directory.
     ///
     /// Equivalent to:
@@ -1960,9 +1971,17 @@ impl PitchforkToml {
         if crate::settings::settings().general.worktree
             && let Some(project_root) = find_project_root(start_dir)
         {
+            // A project configured in a subdirectory (`app/pitchfork.toml`)
+            // has it at the same place in every worktree, and the worktree's
+            // root alone would not read it. Reading from the subdirectory
+            // still merges everything above it, root config included.
+            let subdir = Self::project_dir_for(start_dir)
+                .and_then(|dir| dir.canonicalize().ok())
+                .and_then(|dir| dir.strip_prefix(&project_root).ok().map(Path::to_path_buf))
+                .unwrap_or_default();
             let worktrees = crate::proxy::worktree::discover_worktrees(&project_root);
             for wt in &worktrees {
-                match Self::all_merged_from(&wt.path) {
+                match Self::all_merged_from(&wt.path.join(&subdir)) {
                     Ok(wt_config) => {
                         for (daemon_id, daemon_config) in wt_config.daemons {
                             if !pt.daemons.contains_key(&daemon_id) {

@@ -789,21 +789,21 @@ fn collect_projects(
                 crate::proxy::hostname::hostname_fits(&format!("{label}.{suffix}"))
             })
             .map(|label| {
-                let name = checkout
+                let (namespace, name) = checkout
                     .daemons
                     .get(&label)
-                    .map(|d| d.name.clone())
+                    .map(|d| (d.namespace.clone(), d.name.clone()))
                     .unwrap_or_default();
                 let daemon = state_file.as_ref().and_then(|sf| {
                     sf.daemons
                         .iter()
-                        .find(|(id, _)| id.name() == name && id.namespace() == checkout.namespace)
+                        .find(|(id, _)| id.name() == name && id.namespace() == namespace)
                         .map(|(_, d)| d)
                 });
                 // Checkouts that share a namespace share one state record, so a
                 // record from another checkout says nothing about this one.
                 let other_checkout = daemon.is_some_and(|d| {
-                    registry.shares_daemon_id(&checkout.namespace, &name)
+                    registry.shares_daemon_id(&namespace, &name)
                         && !d.dir.as_deref().is_some_and(|dir| {
                             crate::proxy::hostname::checkout_root_of(dir) == checkout.dir
                         })

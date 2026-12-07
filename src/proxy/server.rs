@@ -4263,6 +4263,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
     match registry.resolve(subdomain, settings().proxy.wildcard) {
         crate::proxy::hostname::HostTarget::Daemon {
             ref dir,
+            ref config_dir,
             ref namespace,
             ref daemon,
             proxy_tls,
@@ -4284,7 +4285,16 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
             // names — the ID no longer says which checkout is running, so the
             // request has to be matched to the directory it named.
             let per_checkout = registry.shares_daemon_id(namespace, daemon);
-            resolve_registry_daemon(subdomain, dir, namespace, daemon, per_checkout, &route).await
+            resolve_registry_daemon(
+                subdomain,
+                dir,
+                config_dir,
+                namespace,
+                daemon,
+                per_checkout,
+                &route,
+            )
+            .await
         }
         crate::proxy::hostname::HostTarget::ProjectPage { project } => {
             let entry = registry.projects.get(&project);
@@ -4334,6 +4344,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
 async fn resolve_registry_daemon(
     host: &str,
     dir: &std::path::Path,
+    config_dir: &std::path::Path,
     namespace: &str,
     daemon: &str,
     per_checkout: bool,
@@ -4395,7 +4406,9 @@ async fn resolve_registry_daemon(
         slug: host.to_string(),
         namespace: Some(namespace.to_string()),
         daemon_name: daemon.to_string(),
-        dir: dir.to_path_buf(),
+        // The daemon may be declared in a subdirectory of the checkout, whose
+        // configuration the checkout root does not read.
+        dir: config_dir.to_path_buf(),
         worktrees: vec![],
         rejected_worktree_prefixes: std::collections::HashSet::new(),
         tls: *route,
