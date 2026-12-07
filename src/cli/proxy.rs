@@ -730,11 +730,11 @@ impl ProxyStatus {
             for project in &projects {
                 println!("  {} — {}", project.project, project.url);
                 println!("    Dir: {}", project.dir);
-                print_hosts(&project.daemons, "    ");
+                print_hosts(&project.daemons, &project.shadowed, "    ");
                 for wt in &project.worktrees {
                     println!("    {} — {}", wt.worktree, wt.url);
                     println!("      Dir: {}", wt.dir);
-                    print_hosts(&wt.daemons, "      ");
+                    print_hosts(&wt.daemons, &[], "      ");
                 }
                 println!();
             }
@@ -745,8 +745,11 @@ impl ProxyStatus {
 }
 
 /// Print one checkout's daemon hostnames under a heading.
-fn print_hosts(hosts: &[JsonProxyHost], indent: &str) {
-    if hosts.is_empty() {
+///
+/// Daemons that lost their hostname to a worktree label are listed after the
+/// rest, so a checkout whose daemons all clash is not shown as having none.
+fn print_hosts(hosts: &[JsonProxyHost], shadowed: &[String], indent: &str) {
+    if hosts.is_empty() && shadowed.is_empty() {
         println!("{indent}(no daemon with a port)");
         return;
     }
@@ -759,6 +762,9 @@ fn print_hosts(hosts: &[JsonProxyHost], indent: &str) {
             "{indent}{} — {} [{}{port}]",
             host.daemon, host.url, host.status
         );
+    }
+    for name in shadowed {
+        println!("{indent}{name} — no hostname: a worktree has its label (see Conflicts)");
     }
 }
 
@@ -789,24 +795,28 @@ fn collect_projects(
                 crate::proxy::hostname::hostname_fits(&format!("{label}.{suffix}"))
             })
             .map(|label| {
-                let name = checkout
+                let (namespace, name, config_dir) = checkout
                     .daemons
                     .get(&label)
-                    .map(|d| d.name.clone())
+                    .map(|d| (d.namespace.clone(), d.name.clone(), d.config_dir.clone()))
                     .unwrap_or_default();
                 let daemon = state_file.as_ref().and_then(|sf| {
                     sf.daemons
                         .iter()
-                        .find(|(id, _)| id.name() == name && id.namespace() == checkout.namespace)
+                        .find(|(id, _)| id.name() == name && id.namespace() == namespace)
                         .map(|(_, d)| d)
                 });
-                // Checkouts that share a namespace share one state record, so a
-                // record from another checkout says nothing about this one.
+                // Copies of one ID share one state record, so a record from
+                // another copy says nothing about this one. The proxy refuses
+                // that record by the same test.
                 let other_checkout = daemon.is_some_and(|d| {
-                    registry.shares_daemon_id(&checkout.namespace, &name)
-                        && !d.dir.as_deref().is_some_and(|dir| {
-                            crate::proxy::hostname::checkout_root_of(dir) == checkout.dir
-                        })
+                    !crate::proxy::hostname::record_serves_route(
+                        d.watch_base_dir.as_deref(),
+                        d.dir.as_deref(),
+                        &checkout.dir,
+                        &config_dir,
+                        registry.shares_daemon_id(&namespace, &name),
+                    )
                 });
                 let (status, port) = match daemon {
                     _ if other_checkout => ("other checkout".to_string(), None),
@@ -853,6 +863,12 @@ fn collect_projects(
             Some(JsonProxyProject {
                 url: url(&label),
                 daemons: hosts(&registry, &project.primary, &label),
+                shadowed: project
+                    .primary
+                    .shadowed
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect(),
                 dir: project.primary.dir.display().to_string(),
                 project: label,
                 worktrees,
