@@ -126,8 +126,8 @@ nix = { version = "0.32", features = ["signal", "process", "user", "net", "ioctl
 plist = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-registry = "0.100"
-windows-sys = { version = "0.61", features = [
+windows-registry = "0.101"
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Security",
@@ -137,7 +137,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Security_Authorization",
   "Win32_System_Registry",
 ] }
