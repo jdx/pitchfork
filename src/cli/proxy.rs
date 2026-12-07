@@ -730,11 +730,11 @@ impl ProxyStatus {
             for project in &projects {
                 println!("  {} — {}", project.project, project.url);
                 println!("    Dir: {}", project.dir);
-                print_hosts(&project.daemons, "    ");
+                print_hosts(&project.daemons, &project.shadowed, "    ");
                 for wt in &project.worktrees {
                     println!("    {} — {}", wt.worktree, wt.url);
                     println!("      Dir: {}", wt.dir);
-                    print_hosts(&wt.daemons, "      ");
+                    print_hosts(&wt.daemons, &[], "      ");
                 }
                 println!();
             }
@@ -745,8 +745,11 @@ impl ProxyStatus {
 }
 
 /// Print one checkout's daemon hostnames under a heading.
-fn print_hosts(hosts: &[JsonProxyHost], indent: &str) {
-    if hosts.is_empty() {
+///
+/// Daemons that lost their hostname to a worktree label are listed after the
+/// rest, so a checkout whose daemons all clash is not shown as having none.
+fn print_hosts(hosts: &[JsonProxyHost], shadowed: &[String], indent: &str) {
+    if hosts.is_empty() && shadowed.is_empty() {
         println!("{indent}(no daemon with a port)");
         return;
     }
@@ -759,6 +762,9 @@ fn print_hosts(hosts: &[JsonProxyHost], indent: &str) {
             "{indent}{} — {} [{}{port}]",
             host.daemon, host.url, host.status
         );
+    }
+    for name in shadowed {
+        println!("{indent}{name} — no hostname: a worktree has its label (see Conflicts)");
     }
 }
 
@@ -857,6 +863,12 @@ fn collect_projects(
             Some(JsonProxyProject {
                 url: url(&label),
                 daemons: hosts(&registry, &project.primary, &label),
+                shadowed: project
+                    .primary
+                    .shadowed
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect(),
                 dir: project.primary.dir.display().to_string(),
                 project: label,
                 worktrees,

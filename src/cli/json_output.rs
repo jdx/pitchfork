@@ -155,6 +155,11 @@ pub struct JsonProxyProject {
     /// URL of the project page.
     pub url: String,
     pub daemons: Vec<JsonProxyHost>,
+    /// Daemons of the primary checkout that have a port but no hostname,
+    /// because a worktree of the project has the same label. Each one is also
+    /// listed under `conflicts`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shadowed: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub worktrees: Vec<JsonProxyWorktree>,
 }

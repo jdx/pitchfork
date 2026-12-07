@@ -1047,7 +1047,7 @@ async fn serve_https_with_http_fallback(
     let (cert_path, key_path) = resolve_tls_paths(s)?;
 
     // Install ring as the default CryptoProvider if none has been set yet.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls::ring_provider().install_default();
 
     // A configured `tls_cert` is served as-is: the user supplied a certificate
     // for these host names, so pitchfork has no CA to mint from and no business
@@ -5095,7 +5095,7 @@ mod tests {
         // new CA never looks.
         let dir = tempfile::tempdir().unwrap();
         let (cert, key) = (dir.path().join("ca.pem"), dir.path().join("ca-key.pem"));
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls::ring_provider().install_default();
         ensure_ca(&cert, &key, || false).unwrap();
         let first = SniCertResolver::new(&cert, &key, "localhost".into()).unwrap();
         assert!(first.get_or_create_checked("api.localhost").is_some());
@@ -5158,7 +5158,7 @@ mod tests {
         let cert = dir.path().join("ca.pem");
         let key = dir.path().join("ca-key.pem");
         generate_ca(&cert, &key).unwrap();
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls::ring_provider().install_default();
         (
             SniCertResolver::new(&cert, &key, tld.to_string()).unwrap(),
             dir,
