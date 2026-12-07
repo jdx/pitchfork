@@ -185,6 +185,19 @@ pub fn checkout_root_of(dir: &Path) -> PathBuf {
     checkout.root().to_path_buf()
 }
 
+/// Whether a daemon working in `daemon_dir` runs in another checkout of the
+/// project that `checkout` (a checkout root) belongs to.
+///
+/// A hostname is matched to its daemon by ID. When only one readable checkout
+/// declares that ID (another's config is broken, say), nothing marks the ID as
+/// shared, yet a copy started from the other checkout can still be the one
+/// running. A directory outside every checkout of the project belongs to none
+/// of them, so a daemon with such an explicit `dir` is not refused.
+pub fn runs_in_sibling_checkout(daemon_dir: &Path, checkout: &Path) -> bool {
+    let running = detect_checkout(daemon_dir);
+    running.root() != checkout && running.primary == detect_checkout(checkout).primary
+}
+
 /// Locate the checkout containing `dir` by walking up to the nearest `.git`.
 ///
 /// A `.git` directory marks the primary checkout. A `.git` file whose
@@ -2075,6 +2088,25 @@ mod tests {
             auto_host_for_daemon(&id, &config).as_deref(),
             Some("web.fix-1.shop")
         );
+    }
+
+    /// A daemon running in another checkout of the same project is told
+    /// apart from one in this checkout, or one whose `dir` is outside the
+    /// project altogether.
+    #[test]
+    fn test_runs_in_sibling_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        std::fs::create_dir_all(wt.join("app")).unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let wt_root = canonical(&wt);
+
+        assert!(runs_in_sibling_checkout(&repo.join("app"), &wt_root));
+        assert!(!runs_in_sibling_checkout(&wt.join("app"), &wt_root));
+        assert!(!runs_in_sibling_checkout(&elsewhere, &wt_root));
+        assert!(runs_in_sibling_checkout(&wt.join("app"), &canonical(&repo)));
     }
 
     /// A worktree whose config cannot be read is left out, rather than

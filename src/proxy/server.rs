@@ -4371,7 +4371,7 @@ async fn resolve_registry_daemon(
     if let Some(d) = matches.first() {
         // A running daemon from another checkout would serve that checkout's
         // content under this one's hostname, so say what is wrong instead.
-        if per_checkout && !runs_in_checkout(d.clone(), dir).await {
+        if serves_other_checkout(d.clone(), dir, per_checkout).await {
             return ResolveResult::Error(format!(
                 "'{host}' belongs to the checkout at {}, but daemon '{namespace}/{daemon}' is \
                  running from {}.\n\
@@ -4420,7 +4420,7 @@ async fn resolve_registry_daemon(
     // The start can land on a record another checkout already owns, because the
     // supervisor refuses to run a second daemon under the same ID. Serving that
     // port would hand this hostname the other checkout's content.
-    if per_checkout && let ResolveResult::Ready(..) = result {
+    if let ResolveResult::Ready(..) = result {
         let started = {
             let state_file = SUPERVISOR.state_file.lock().await;
             state_file
@@ -4430,7 +4430,7 @@ async fn resolve_registry_daemon(
                 .map(|(_, d)| d.clone())
         };
         if let Some(d) = started
-            && !runs_in_checkout(d.clone(), dir).await
+            && serves_other_checkout(d.clone(), dir, per_checkout).await
         {
             return ResolveResult::Error(format!(
                 "'{host}' belongs to the checkout at {}, but daemon '{namespace}/{daemon}' is \
@@ -4485,6 +4485,32 @@ async fn runs_in_checkout(daemon: crate::daemon::Daemon, checkout: &std::path::P
     tokio::task::spawn_blocking(move || daemon_runs_in(&daemon, &checkout))
         .await
         .unwrap_or(false)
+}
+
+/// Whether answering this checkout's hostname with `daemon` would serve
+/// another checkout's copy.
+///
+/// With `per_checkout`, the ID is declared by several checkouts and the daemon
+/// must run in this one. Otherwise it is refused only when it runs in another
+/// checkout of the same project, which can happen when that checkout's config
+/// is unreadable and so no longer counts as declaring the ID.
+async fn serves_other_checkout(
+    daemon: crate::daemon::Daemon,
+    checkout: &std::path::Path,
+    per_checkout: bool,
+) -> bool {
+    if per_checkout {
+        return !runs_in_checkout(daemon, checkout).await;
+    }
+    let Some(dir) = daemon.dir.clone() else {
+        return false;
+    };
+    let checkout = checkout.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::proxy::hostname::runs_in_sibling_checkout(&dir, &checkout)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Order the candidates so that daemons running in this checkout come first.
