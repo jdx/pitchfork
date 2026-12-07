@@ -789,10 +789,10 @@ fn collect_projects(
                 crate::proxy::hostname::hostname_fits(&format!("{label}.{suffix}"))
             })
             .map(|label| {
-                let (namespace, name) = checkout
+                let (namespace, name, config_dir) = checkout
                     .daemons
                     .get(&label)
-                    .map(|d| (d.namespace.clone(), d.name.clone()))
+                    .map(|d| (d.namespace.clone(), d.name.clone(), d.config_dir.clone()))
                     .unwrap_or_default();
                 let daemon = state_file.as_ref().and_then(|sf| {
                     sf.daemons
@@ -800,13 +800,17 @@ fn collect_projects(
                         .find(|(id, _)| id.name() == name && id.namespace() == namespace)
                         .map(|(_, d)| d)
                 });
-                // Checkouts that share a namespace share one state record, so a
-                // record from another checkout says nothing about this one.
+                // Copies of one ID share one state record, so a record from
+                // another copy says nothing about this one. The proxy refuses
+                // that record by the same test.
                 let other_checkout = daemon.is_some_and(|d| {
-                    registry.shares_daemon_id(&namespace, &name)
-                        && !d.dir.as_deref().is_some_and(|dir| {
-                            crate::proxy::hostname::checkout_root_of(dir) == checkout.dir
-                        })
+                    !crate::proxy::hostname::record_serves_route(
+                        d.watch_base_dir.as_deref(),
+                        d.dir.as_deref(),
+                        &checkout.dir,
+                        &config_dir,
+                        registry.shares_daemon_id(&namespace, &name),
+                    )
                 });
                 let (status, port) = match daemon {
                     _ if other_checkout => ("other checkout".to_string(), None),

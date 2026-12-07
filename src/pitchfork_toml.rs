@@ -1997,12 +1997,16 @@ impl PitchforkToml {
                 };
                 match merged {
                     Ok(wt_config) => {
+                        let read_from = wt.path.join(&subdir);
                         for (daemon_id, daemon_config) in wt_config.daemons {
                             if !pt.daemons.contains_key(&daemon_id) {
-                                // It renders against its own checkout's
-                                // `[env]`, not the requesting checkout's.
-                                pt.foreign_env
-                                    .insert(daemon_id.clone(), wt_config.env.clone());
+                                // It renders against the `[env]` of the config
+                                // chain that declares it: not the requesting
+                                // checkout's, and not `app/`'s for a daemon
+                                // declared at the worktree root.
+                                let env = Self::env_of_declaring_chain(&daemon_config, &read_from)
+                                    .unwrap_or_else(|| wt_config.env.clone());
+                                pt.foreign_env.insert(daemon_id.clone(), env);
                                 pt.daemons.insert(daemon_id, daemon_config);
                             }
                         }
@@ -2020,6 +2024,24 @@ impl PitchforkToml {
         }
 
         Ok(pt)
+    }
+
+    /// The top-level `[env]` of the config chain that declares `daemon`, when
+    /// that is not the chain read from `read_from` (whose `[env]` the caller
+    /// already has). `None` means the caller's `[env]` applies.
+    fn env_of_declaring_chain(
+        daemon: &PitchforkTomlDaemon,
+        read_from: &Path,
+    ) -> Option<Option<IndexMap<String, String>>> {
+        let declaring = project_dir_for_config(daemon.path.as_deref()?)?;
+        let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        };
+        if same(&declaring, read_from) {
+            return None;
+        }
+        Self::all_merged_from(&declaring).ok().map(|pt| pt.env)
     }
 
     /// Merge all configuration files starting from a given directory.
@@ -5018,7 +5040,7 @@ dir = "~/projects/web"
         // Config in the linked worktree (different namespace: dir name).
         std::fs::write(
             wt.join("pitchfork.toml"),
-            "[daemons.worker]\nrun = \"echo wt\"\n",
+            "[env]\nREGION = \"feature-root\"\n[daemons.worker]\nrun = \"echo wt\"\n",
         )
         .unwrap();
 
@@ -5055,12 +5077,16 @@ dir = "~/projects/web"
             PitchforkToml::all_merged_all_namespaces_from_blocking(&repo.join("app")).unwrap();
         assert!(pt_from_app.daemons.contains_key(&wt_app_id));
         assert!(pt_from_app.daemons.contains_key(&wt_id));
-        // The worktree's daemon renders against its own `[env]`, not the
-        // requesting checkout's.
+        // The worktree's daemons render against their own `[env]`: not the
+        // requesting checkout's, and for the root's `worker` not `app/`'s.
         let region = |pt: &PitchforkToml, id: &DaemonId| {
             pt.env_for(id).and_then(|env| env.get("REGION").cloned())
         };
         assert_eq!(region(&pt_from_app, &wt_app_id).as_deref(), Some("feature"));
+        assert_eq!(
+            region(&pt_from_app, &wt_id).as_deref(),
+            Some("feature-root")
+        );
         assert_eq!(
             region(&pt_from_app, &DaemonId::new("app", "web")).as_deref(),
             Some("main")

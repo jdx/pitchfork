@@ -4371,7 +4371,7 @@ async fn resolve_registry_daemon(
     if let Some(d) = matches.first() {
         // A running daemon from another checkout would serve that checkout's
         // content under this one's hostname, so say what is wrong instead.
-        if serves_other_checkout(d.clone(), dir, per_checkout).await {
+        if serves_other_checkout(d.clone(), dir, config_dir, per_checkout).await {
             return ResolveResult::Error(format!(
                 "'{host}' belongs to the checkout at {}, but daemon '{namespace}/{daemon}' is \
                  running from {}.\n\
@@ -4430,7 +4430,7 @@ async fn resolve_registry_daemon(
                 .map(|(_, d)| d.clone())
         };
         if let Some(d) = started
-            && serves_other_checkout(d.clone(), dir, per_checkout).await
+            && serves_other_checkout(d.clone(), dir, config_dir, per_checkout).await
         {
             return ResolveResult::Error(format!(
                 "'{host}' belongs to the checkout at {}, but daemon '{namespace}/{daemon}' is \
@@ -4464,57 +4464,30 @@ fn is_local_client(req: &Request) -> bool {
         .is_some_and(|ci| ci.0.ip().is_loopback())
 }
 
-/// Whether a daemon is running from this checkout.
+/// Whether answering this route with `daemon` would serve another copy of it.
 ///
-/// The daemon's directory is resolved to the checkout that contains it rather
-/// than compared as a path prefix, so a worktree nested inside its primary
-/// checkout is attributed to the worktree, and a symlinked or non-canonical
-/// directory still matches. A daemon whose explicit `dir` lies outside every
-/// checkout belongs to none of them, which keeps it reachable as long as its
-/// hostname is unambiguous.
-fn daemon_runs_in(daemon: &crate::daemon::Daemon, checkout: &std::path::Path) -> bool {
-    daemon
-        .dir
-        .as_deref()
-        .is_some_and(|d| crate::proxy::hostname::checkout_root_of(d) == checkout)
-}
-
-/// [`daemon_runs_in`] off the async worker, since it walks the filesystem.
-async fn runs_in_checkout(daemon: crate::daemon::Daemon, checkout: &std::path::Path) -> bool {
-    let checkout = checkout.to_path_buf();
-    tokio::task::spawn_blocking(move || daemon_runs_in(&daemon, &checkout))
-        .await
-        .unwrap_or(false)
-}
-
-/// Whether answering this checkout's hostname with `daemon` would serve
-/// another checkout's copy.
-///
-/// With `per_checkout`, the ID is declared by several checkouts and the daemon
-/// must run in this one. Otherwise it is refused only when it was declared in
-/// another checkout of the same project, which can happen when that checkout's
-/// config is unreadable and so no longer counts as declaring the ID. The
-/// declaring directory is used rather than the working directory, so a daemon
-/// of this checkout whose `dir` points into the primary checkout still serves.
+/// See [`crate::proxy::hostname::record_serves_route`], which `pitchfork proxy
+/// status` uses too, so both agree on which checkout a running daemon is.
 async fn serves_other_checkout(
     daemon: crate::daemon::Daemon,
     checkout: &std::path::Path,
+    config_dir: &std::path::Path,
     per_checkout: bool,
 ) -> bool {
-    if per_checkout {
-        return !runs_in_checkout(daemon, checkout).await;
-    }
-    // A record from before the declaring directory was stored has only its
-    // working directory to go on.
-    let Some(dir) = daemon.watch_base_dir.clone().or_else(|| daemon.dir.clone()) else {
-        return false;
-    };
     let checkout = checkout.to_path_buf();
+    let config_dir = config_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        crate::proxy::hostname::runs_in_sibling_checkout(&dir, &checkout)
+        !crate::proxy::hostname::record_serves_route(
+            daemon.watch_base_dir.as_deref(),
+            daemon.dir.as_deref(),
+            &checkout,
+            &config_dir,
+            per_checkout,
+        )
     })
     .await
-    .unwrap_or(false)
+    // Unable to tell, a shared ID is refused rather than risk the wrong copy.
+    .unwrap_or(per_checkout)
 }
 
 /// Order the candidates so that daemons running in this checkout come first.
@@ -6575,11 +6548,12 @@ mod tests {
         assert_eq!(host_port_suffix("host:notaport"), "");
     }
 
-    /// A daemon belongs to the checkout that contains its working directory,
-    /// which is the worktree rather than the primary when one is nested inside
-    /// the other, and no checkout at all when its `dir` points elsewhere.
+    /// A daemon of a shared ID belongs to the checkout that contains its
+    /// working directory, which is the worktree rather than the primary when
+    /// one is nested inside the other, and no checkout at all when its `dir`
+    /// points elsewhere.
     #[test]
-    fn test_daemon_runs_in() {
+    fn test_record_serves_route_by_working_dir() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("my-repo");
         std::fs::create_dir_all(repo.join(".git/worktrees/feature")).unwrap();
@@ -6599,26 +6573,21 @@ mod tests {
         let root = |p: &std::path::Path| crate::proxy::hostname::checkout_root_of(p);
         let repo_root = root(&repo);
         let nested_root = root(&nested);
-
-        let mut daemon = crate::daemon::Daemon {
-            dir: Some(repo.join("sub")),
-            ..Default::default()
+        let runs_in = |dir: Option<&std::path::Path>, checkout: &std::path::Path| {
+            crate::proxy::hostname::record_serves_route(None, dir, checkout, checkout, true)
         };
-        assert!(daemon_runs_in(&daemon, &repo_root));
-        assert!(!daemon_runs_in(&daemon, &nested_root));
+
+        assert!(runs_in(Some(&repo.join("sub")), &repo_root));
+        assert!(!runs_in(Some(&repo.join("sub")), &nested_root));
 
         // Lexically the nested worktree sits under the primary; by checkout it
         // does not, so the primary's hostname must not claim it.
-        daemon.dir = Some(nested.clone());
-        assert!(daemon_runs_in(&daemon, &nested_root));
-        assert!(!daemon_runs_in(&daemon, &repo_root));
+        assert!(runs_in(Some(&nested), &nested_root));
+        assert!(!runs_in(Some(&nested), &repo_root));
 
         // An explicit dir outside every checkout belongs to none of them.
-        daemon.dir = Some(temp.path().join("elsewhere"));
-        assert!(!daemon_runs_in(&daemon, &repo_root));
-
-        daemon.dir = None;
-        assert!(!daemon_runs_in(&daemon, &repo_root));
+        assert!(!runs_in(Some(&temp.path().join("elsewhere")), &repo_root));
+        assert!(!runs_in(None, &repo_root));
     }
 
     fn forwarded(req: &Request, name: &str) -> String {
