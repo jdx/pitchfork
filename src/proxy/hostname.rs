@@ -634,9 +634,22 @@ impl CheckoutHosts {
             };
             errors.extend(found.errors);
             for label in found.contested {
-                if !contested.contains(&label) {
-                    contested.push(label);
+                // The root keeps its labels whatever a subdirectory does.
+                if root_labels.contains(&label) || contested.contains(&label) {
+                    continue;
                 }
+                if let Some(other) = daemons.get(&label) {
+                    errors.push(format!(
+                        "daemon hostname label '{label}' in {} is claimed by more than one \
+                         daemon in {}, so '{}/{}' has no hostname. Set `proxy = \"<label>\"` \
+                         on it to give it one.",
+                        root.display(),
+                        dir.display(),
+                        other.namespace,
+                        other.name,
+                    ));
+                }
+                contested.push(label);
             }
             for (label, host) in found.daemons {
                 if root_labels.contains(&label) {
@@ -1923,6 +1936,40 @@ mod tests {
         assert_eq!(registry.errors.len(), 2, "{:?}", registry.errors);
         assert!(
             registry.errors.iter().any(|e| e.contains("'b/web'")),
+            "{:?}",
+            registry.errors
+        );
+    }
+
+    /// A label contested inside a subdirectory leaves the root's daemon of
+    /// that label alone, and takes it from an earlier subdirectory with a
+    /// reported conflict rather than silently.
+    #[test]
+    fn test_label_contested_in_a_later_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(repo.join(sub)).unwrap();
+        }
+        write_config(&repo, &[("api", "")]);
+        write_config(&repo.join("a"), &[("web", "")]);
+        write_config(
+            &repo.join("b"),
+            &[
+                ("one", "proxy = \"web\""),
+                ("two", "proxy = \"web\""),
+                ("three", "proxy = \"api\""),
+                ("four", "proxy = \"api\""),
+            ],
+        );
+
+        let registry = HostRegistry::from_dirs(&[repo.clone(), repo.join("a"), repo.join("b")]);
+        let primary = &registry.projects["shop"].primary;
+        assert_eq!(primary.labels(), vec!["api"]);
+        assert_eq!(primary.daemons["api"].namespace, "shop");
+        assert!(
+            registry.errors.iter().any(|e| e.contains("'a/web'")),
             "{:?}",
             registry.errors
         );
