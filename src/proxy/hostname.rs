@@ -505,8 +505,8 @@ struct ProjectDirHosts {
     /// Labels two of this directory's daemons both claim. Neither keeps it,
     /// and no other directory may take it either.
     contested: Vec<String>,
-    /// The `(namespace, name)` of every daemon here that would have a
-    /// hostname, including those that lost their label.
+    /// The `(namespace, name)` of every daemon declared here, including those
+    /// with no hostname (`proxy = false`, no `port`) or a lost label.
     declared: Vec<(String, String)>,
     errors: Vec<String>,
 }
@@ -524,13 +524,18 @@ fn load_project_dir(dir: &Path) -> Option<ProjectDirHosts> {
     let mut contested: Vec<String> = Vec::new();
     let mut declared: Vec<(String, String)> = Vec::new();
     for (id, config) in &pt.daemons {
-        if id.namespace() != namespace || config.port.is_none() {
+        if id.namespace() != namespace {
+            continue;
+        }
+        // Every copy counts toward a shared ID, even one with no hostname of
+        // its own: it can still be the copy that is running.
+        declared.push((namespace.clone(), id.name().to_string()));
+        if config.port.is_none() {
             continue;
         }
         let Some(label) = daemon_label(id.name(), config.proxy.as_ref()) else {
             continue;
         };
-        declared.push((namespace.clone(), id.name().to_string()));
         match daemons.iter().find(|(l, _)| *l == label) {
             Some((_, other)) => {
                 errors.push(format!(
@@ -2107,6 +2112,42 @@ mod tests {
         assert!(!runs_in_sibling_checkout(&wt.join("app"), &wt_root));
         assert!(!runs_in_sibling_checkout(&elsewhere, &wt_root));
         assert!(runs_in_sibling_checkout(&wt.join("app"), &canonical(&repo)));
+    }
+
+    /// A copy with no hostname of its own (`proxy = false`, or no `port`)
+    /// still shares the ID, so the other copy's hostname is dropped too.
+    #[test]
+    fn test_daemon_id_shared_with_a_copy_without_a_hostname() {
+        for extra in ["port = 3001\nproxy = false\n", ""] {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("shop");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            for sub in ["a", "b"] {
+                std::fs::create_dir_all(repo.join(sub)).unwrap();
+            }
+            std::fs::write(
+                repo.join("a/pitchfork.toml"),
+                "namespace = \"shared\"\n[daemons.web]\nrun = \"server\"\nport = 3000\n",
+            )
+            .unwrap();
+            std::fs::write(
+                repo.join("b/pitchfork.toml"),
+                format!("namespace = \"shared\"\n[daemons.web]\nrun = \"server\"\n{extra}"),
+            )
+            .unwrap();
+
+            let registry = HostRegistry::from_dirs(&[repo.join("a"), repo.join("b")]);
+            assert!(
+                !registry.projects.contains_key("shop"),
+                "{extra:?}: {:?}",
+                registry.projects.get("shop").map(|p| p.primary.labels())
+            );
+            assert!(
+                registry.errors.iter().any(|e| e.contains("'shared/web'")),
+                "{extra:?}: {:?}",
+                registry.errors
+            );
+        }
     }
 
     /// A worktree whose config cannot be read is left out, rather than

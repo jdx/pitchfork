@@ -4491,9 +4491,11 @@ async fn runs_in_checkout(daemon: crate::daemon::Daemon, checkout: &std::path::P
 /// another checkout's copy.
 ///
 /// With `per_checkout`, the ID is declared by several checkouts and the daemon
-/// must run in this one. Otherwise it is refused only when it runs in another
-/// checkout of the same project, which can happen when that checkout's config
-/// is unreadable and so no longer counts as declaring the ID.
+/// must run in this one. Otherwise it is refused only when it was declared in
+/// another checkout of the same project, which can happen when that checkout's
+/// config is unreadable and so no longer counts as declaring the ID. The
+/// declaring directory is used rather than the working directory, so a daemon
+/// of this checkout whose `dir` points into the primary checkout still serves.
 async fn serves_other_checkout(
     daemon: crate::daemon::Daemon,
     checkout: &std::path::Path,
@@ -4502,7 +4504,9 @@ async fn serves_other_checkout(
     if per_checkout {
         return !runs_in_checkout(daemon, checkout).await;
     }
-    let Some(dir) = daemon.dir.clone() else {
+    // A record from before the declaring directory was stored has only its
+    // working directory to go on.
+    let Some(dir) = daemon.watch_base_dir.clone().or_else(|| daemon.dir.clone()) else {
         return false;
     };
     let checkout = checkout.to_path_buf();
