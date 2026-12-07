@@ -475,21 +475,28 @@ pub struct DaemonHost {
     pub proxy_tls_port: Option<u16>,
 }
 
-/// Daemon labels paired with the daemons they name, in config order.
-type LabeledDaemons = Vec<(String, DaemonHost)>;
+/// The routable daemons one project directory declares, before they are
+/// combined with the rest of the checkout.
+struct ProjectDirHosts {
+    /// Daemon labels paired with the daemons they name, in config order.
+    daemons: Vec<(String, DaemonHost)>,
+    /// Labels two of this directory's daemons both claim. Neither keeps it,
+    /// and no other directory may take it either.
+    contested: Vec<String>,
+    errors: Vec<String>,
+}
 
-/// The routable daemons one project directory declares, in config order,
-/// along with any collisions among them.
+/// Load the routable daemons one project directory declares.
 ///
 /// Two daemons whose labels reduce to the same string are both dropped:
 /// keeping either one would route half the requests to a daemon the user did
 /// not name, and which of the two won would depend on config order.
-fn load_project_dir(dir: &Path) -> Option<(LabeledDaemons, Vec<String>)> {
+fn load_project_dir(dir: &Path) -> Option<ProjectDirHosts> {
     let namespace = PitchforkToml::namespace_for_dir(dir).ok()?;
     let pt = PitchforkToml::all_merged_from(dir).ok()?;
     let mut daemons: Vec<(String, DaemonHost)> = Vec::new();
     let mut errors = Vec::new();
-    let mut colliding: Vec<String> = Vec::new();
+    let mut contested: Vec<String> = Vec::new();
     for (id, config) in &pt.daemons {
         if id.namespace() != namespace || config.port.is_none() {
             continue;
@@ -506,7 +513,7 @@ fn load_project_dir(dir: &Path) -> Option<(LabeledDaemons, Vec<String>)> {
                     other = other.name,
                     name = id.name(),
                 ));
-                colliding.push(label);
+                contested.push(label);
             }
             None => daemons.push((
                 label,
@@ -521,8 +528,12 @@ fn load_project_dir(dir: &Path) -> Option<(LabeledDaemons, Vec<String>)> {
             )),
         }
     }
-    daemons.retain(|(label, _)| !colliding.contains(label));
-    Some((daemons, errors))
+    daemons.retain(|(label, _)| !contested.contains(label));
+    Some(ProjectDirHosts {
+        daemons,
+        contested,
+        errors,
+    })
 }
 
 /// Whether `dir` is a project directory of its own: the nearest configuration
@@ -530,6 +541,45 @@ fn load_project_dir(dir: &Path) -> Option<(LabeledDaemons, Vec<String>)> {
 fn is_project_dir(dir: &Path) -> bool {
     PitchforkToml::project_dir_for(dir)
         .is_some_and(|found| canonicalize_best_effort(&found) == canonicalize_best_effort(dir))
+}
+
+/// Drop every hostname of a daemon ID that two directories of one checkout
+/// both declare, returning what was dropped.
+///
+/// Sibling subdirectories can set the same explicit `namespace` and daemon
+/// name. The state file keeps one record per ID, so only one of them can run,
+/// and a hostname of either would be answered by whichever copy is running.
+fn drop_ids_declared_twice(root: &Path, daemons: &mut HashMap<String, DaemonHost>) -> Vec<String> {
+    let mut labels: Vec<&String> = daemons.keys().collect();
+    labels.sort();
+    let mut shared: Vec<(String, String)> = Vec::new();
+    let mut errors = Vec::new();
+    for (i, a) in labels.iter().enumerate() {
+        let a = &daemons[*a];
+        for b in &labels[i + 1..] {
+            let b = &daemons[*b];
+            let id = (a.namespace.clone(), a.name.clone());
+            if a.namespace == b.namespace
+                && a.name == b.name
+                && a.config_dir != b.config_dir
+                && !shared.contains(&id)
+            {
+                errors.push(format!(
+                    "daemon '{}/{}' in {} is declared in both {} and {}, and only one of them \
+                     can run, so neither has a hostname. Give one of them a distinct \
+                     `namespace`.",
+                    a.namespace,
+                    a.name,
+                    root.display(),
+                    a.config_dir.display(),
+                    b.config_dir.display(),
+                ));
+                shared.push(id);
+            }
+        }
+    }
+    daemons.retain(|_, d| !shared.contains(&(d.namespace.clone(), d.name.clone())));
+    errors
 }
 
 impl CheckoutHosts {
@@ -545,51 +595,55 @@ impl CheckoutHosts {
     /// (a branch without it, say) adds nothing.
     ///
     /// A label the root already uses stays the root's, which is what it
-    /// routed to before any subdirectory was known. A label two subdirectories
-    /// both claim is dropped, for the same reason as a collision within one
-    /// config.
+    /// routed to before any subdirectory was known; that includes a label two
+    /// of the root's own daemons contest, which routes nowhere. A label
+    /// claimed more than once among the subdirectories is dropped, for the
+    /// same reason as a collision within one config.
     fn load(root: &Path, nested: &[PathBuf]) -> (Self, Vec<String>) {
         let mut daemons: HashMap<String, DaemonHost> = HashMap::new();
         let mut errors = Vec::new();
+        // Labels no daemon gets, because more than one claims them.
+        let mut contested: Vec<String> = Vec::new();
         // With no project configuration at or above the root, the root's
         // namespace is the global one, and global daemons belong to no project.
         if PitchforkToml::project_dir_for(root).is_some()
-            && let Some((found, errs)) = load_project_dir(root)
+            && let Some(found) = load_project_dir(root)
         {
-            errors.extend(errs);
-            daemons.extend(found);
+            errors.extend(found.errors);
+            daemons.extend(found.daemons);
+            contested.extend(found.contested);
         }
-        let root_labels: Vec<String> = daemons.keys().cloned().collect();
+        let root_labels: Vec<String> = daemons.keys().chain(&contested).cloned().collect();
 
-        let mut colliding: Vec<String> = Vec::new();
         for rel in nested {
             let dir = root.join(rel);
             if !is_project_dir(&dir) {
                 continue;
             }
-            let Some((found, errs)) = load_project_dir(&dir) else {
+            let Some(found) = load_project_dir(&dir) else {
                 continue;
             };
-            errors.extend(errs);
-            for (label, host) in found {
-                let Some(other) = daemons.get(&label) else {
-                    daemons.insert(label, host);
-                    continue;
-                };
+            errors.extend(found.errors);
+            for label in found.contested {
+                if !contested.contains(&label) {
+                    contested.push(label);
+                }
+            }
+            for (label, host) in found.daemons {
                 if root_labels.contains(&label) {
                     errors.push(format!(
-                        "daemon hostname label '{label}' in {} belongs to '{}/{}' at the \
-                         checkout root, so '{}/{}' in {} has no hostname. Set \
-                         `proxy = \"<label>\"` on it to give it one.",
+                        "daemon hostname label '{label}' in {} is used at the checkout root, \
+                         so '{}/{}' in {} has no hostname. Set `proxy = \"<label>\"` on it to \
+                         give it one.",
                         root.display(),
-                        other.namespace,
-                        other.name,
                         host.namespace,
                         host.name,
                         dir.display(),
                     ));
-                } else {
-                    errors.push(format!(
+                    continue;
+                }
+                match daemons.get(&label) {
+                    Some(other) => errors.push(format!(
                         "daemon hostname label '{label}' in {} is claimed by both '{}/{}' and \
                          '{}/{}'. Rename one of them, or set `proxy = \"<label>\"` on one.",
                         root.display(),
@@ -597,14 +651,30 @@ impl CheckoutHosts {
                         other.name,
                         host.namespace,
                         host.name,
-                    ));
-                    colliding.push(label);
+                    )),
+                    None if contested.contains(&label) => errors.push(format!(
+                        "daemon hostname label '{label}' in {} is claimed by more than one \
+                         daemon, so '{}/{}' in {} has no hostname. Set `proxy = \"<label>\"` \
+                         on it to give it one.",
+                        root.display(),
+                        host.namespace,
+                        host.name,
+                        dir.display(),
+                    )),
+                    None => {
+                        daemons.insert(label, host);
+                        continue;
+                    }
+                }
+                if !contested.contains(&label) {
+                    contested.push(label);
                 }
             }
         }
-        for label in colliding {
-            daemons.remove(&label);
+        for label in &contested {
+            daemons.remove(label);
         }
+        errors.extend(drop_ids_declared_twice(root, &mut daemons));
         (
             Self {
                 dir: root.to_path_buf(),
@@ -808,6 +878,14 @@ fn candidate_dirs() -> Vec<PathBuf> {
     if let Ok(state) = crate::state_file::StateFile::read(&*crate::env::PITCHFORK_STATE_FILE) {
         for daemon in state.daemons.values() {
             if let Some(dir) = &daemon.dir {
+                candidates.push(dir.clone());
+            }
+            // The directory of the config that declares the daemon, which its
+            // working directory (`dir = ".."`, say) need not be inside. A
+            // project configured in a subdirectory is found through it.
+            if let Some(dir) = &daemon.watch_base_dir
+                && daemon.dir.as_ref() != Some(dir)
+            {
                 candidates.push(dir.clone());
             }
         }
@@ -1810,6 +1888,65 @@ mod tests {
         assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
         assert!(
             registry.errors[0].contains("'a/web'") && registry.errors[0].contains("'b/web'"),
+            "{}",
+            registry.errors[0]
+        );
+    }
+
+    /// A label two daemons of one subdirectory contest stays unrouted, rather
+    /// than passing to a third daemon in another subdirectory.
+    #[test]
+    fn test_label_contested_in_one_subdirectory_stays_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(repo.join(sub)).unwrap();
+        }
+        write_config(
+            &repo.join("a"),
+            &[("one", "proxy = \"web\""), ("two", "proxy = \"web\"")],
+        );
+        write_config(&repo.join("b"), &[("web", ""), ("api", "")]);
+
+        let registry = HostRegistry::from_dirs(&[repo.join("a"), repo.join("b")]);
+        assert_eq!(registry.projects["shop"].primary.labels(), vec!["api"]);
+        assert_eq!(registry.errors.len(), 2, "{:?}", registry.errors);
+        assert!(
+            registry.errors.iter().any(|e| e.contains("'b/web'")),
+            "{:?}",
+            registry.errors
+        );
+    }
+
+    /// Two subdirectories that declare one daemon ID under different labels
+    /// get neither hostname: the state file runs only one of them, and either
+    /// hostname would reach whichever copy that is.
+    #[test]
+    fn test_daemon_id_declared_in_two_subdirectories_routes_neither() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        for (sub, label) in [("a", "left"), ("b", "right")] {
+            std::fs::create_dir_all(repo.join(sub)).unwrap();
+            std::fs::write(
+                repo.join(sub).join("pitchfork.toml"),
+                format!(
+                    "namespace = \"shared\"\n[daemons.web]\nrun = \"server\"\nport = 3000\n\
+                     proxy = \"{label}\"\n[daemons.{sub}-only]\nrun = \"server\"\nport = 3001\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let registry = HostRegistry::from_dirs(&[repo.join("a"), repo.join("b")]);
+        assert_eq!(
+            registry.projects["shop"].primary.labels(),
+            vec!["a-only", "b-only"]
+        );
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        assert!(
+            registry.errors[0].contains("'shared/web'"),
             "{}",
             registry.errors[0]
         );

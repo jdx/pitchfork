@@ -595,8 +595,10 @@ does not get those hostnames.
 If the checkout root also has a configuration, the root's daemons keep their
 labels. A subdirectory's daemon with the same label as a root daemon has no
 hostname, and `pitchfork proxy status` lists it under **Conflicts**. Set its
-`proxy` label to give it a hostname. If two subdirectories use the same label,
-neither daemon gets that hostname.
+`proxy` label to give it a hostname. A label that more than one subdirectory
+daemon claims goes to none of them. If two subdirectories declare the same daemon
+ID, for example by setting the same `namespace`, neither copy gets a hostname,
+because only one of them can run at a time.
 
 ### Rename or Disable a Hostname
 
