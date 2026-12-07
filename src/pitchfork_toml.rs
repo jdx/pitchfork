@@ -1981,7 +1981,21 @@ impl PitchforkToml {
                 .unwrap_or_default();
             let worktrees = crate::proxy::worktree::discover_worktrees(&project_root);
             for wt in &worktrees {
-                match Self::all_merged_from(&wt.path.join(&subdir)) {
+                let from_subdir = Self::all_merged_from(&wt.path.join(&subdir));
+                let merged = match from_subdir {
+                    // A broken `app/` config in one worktree must not hide the
+                    // daemons its root config declares.
+                    Err(e) if !subdir.as_os_str().is_empty() => {
+                        log::warn!(
+                            "Failed to load worktree '{}' config from {}: {e}",
+                            wt.branch,
+                            wt.path.join(&subdir).display()
+                        );
+                        Self::all_merged_from(&wt.path)
+                    }
+                    result => result,
+                };
+                match merged {
                     Ok(wt_config) => {
                         for (daemon_id, daemon_config) in wt_config.daemons {
                             if !pt.daemons.contains_key(&daemon_id) {
@@ -5020,6 +5034,32 @@ dir = "~/projects/web"
         // Resolving from the main checkout must also see the worktree daemon.
         let pt_from_main = PitchforkToml::all_merged_all_namespaces_from_blocking(&repo).unwrap();
         assert!(pt_from_main.daemons.contains_key(&wt_id));
+
+        // From a project in a subdirectory, the same subdirectory of the other
+        // worktree is read, along with everything above it.
+        for checkout in [&repo, &wt] {
+            std::fs::create_dir_all(checkout.join("app")).unwrap();
+            std::fs::write(
+                checkout.join("app/pitchfork.toml"),
+                "[daemons.web]\nrun = \"echo web\"\n",
+            )
+            .unwrap();
+        }
+        super::invalidate_config_cache();
+        let wt_app_id = DaemonId::new("my-repo-feature-app", "web");
+        let pt_from_app =
+            PitchforkToml::all_merged_all_namespaces_from_blocking(&repo.join("app")).unwrap();
+        assert!(pt_from_app.daemons.contains_key(&wt_app_id));
+        assert!(pt_from_app.daemons.contains_key(&wt_id));
+
+        // A broken subdirectory config in the worktree still leaves the
+        // daemons its root declares.
+        std::fs::write(wt.join("app/pitchfork.toml"), "this is not toml = [\n").unwrap();
+        super::invalidate_config_cache();
+        let pt_broken =
+            PitchforkToml::all_merged_all_namespaces_from_blocking(&repo.join("app")).unwrap();
+        assert!(pt_broken.daemons.contains_key(&wt_id));
+        assert!(!pt_broken.daemons.contains_key(&wt_app_id));
 
         // Clean up.
         let _ = std::process::Command::new("git")
