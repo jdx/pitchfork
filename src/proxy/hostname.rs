@@ -197,11 +197,13 @@ pub fn checkout_root_of(dir: &Path) -> PathBuf {
 ///
 /// - In the route's checkout, a declaring directory must also be the route's
 ///   project directory, since two subdirectories can declare one ID.
-/// - In another checkout, the record is refused when the ID is shared, or when
-///   that checkout belongs to the same project: its config may be unreadable,
+/// - A declaring directory in any other checkout, of this project or another,
+///   refuses the record. That checkout's config may have become unreadable,
 ///   and so no longer count as declaring the ID, while its copy still runs.
-/// - A daemon whose explicit `dir` lies outside the project belongs to no
-///   checkout and is served when the ID is not shared.
+/// - Placed by its working directory, a record in another checkout is refused
+///   when the ID is shared or that checkout belongs to the same project. A
+///   daemon whose explicit `dir` lies outside the project is served when the
+///   ID is not shared.
 pub fn record_serves_route(
     declaring_dir: Option<&Path>,
     working_dir: Option<&Path>,
@@ -227,7 +229,62 @@ pub fn record_serves_route(
         }
         return true;
     }
+    if declaring.is_some() {
+        return false;
+    }
     !shared && running.primary != detect_checkout(checkout).primary
+}
+
+/// Why a running record that [`record_serves_route`] refused cannot answer
+/// `host`, for the proxy's error page.
+///
+/// Names the directory the record was placed by: the config that declared it
+/// when that is inside a git checkout, otherwise its working directory.
+pub fn other_copy_message(
+    host: &str,
+    declaring_dir: Option<&Path>,
+    working_dir: Option<&Path>,
+    checkout: &Path,
+    config_dir: &Path,
+    namespace: &str,
+    daemon: &str,
+) -> String {
+    let id = format!("{namespace}/{daemon}");
+    let Some(declaring) = declaring_dir.filter(|d| is_in_git_checkout(d)) else {
+        let running = working_dir.map_or_else(
+            || "an unknown directory".to_string(),
+            |p| p.display().to_string(),
+        );
+        return format!(
+            "'{host}' belongs to the checkout at {}, but daemon '{id}' is running from \
+             {running}.\n\
+             These checkouts share the namespace '{namespace}', so pitchfork cannot run both \
+             copies at once.\n\
+             Give each checkout its own top-level `namespace`, or stop the other one first.",
+            checkout.display(),
+        );
+    };
+    if checkout_root_of(declaring) == checkout {
+        return format!(
+            "'{host}' routes to '{id}' as declared in {}, but the running copy was declared in \
+             {}.\n\
+             Both directories of this checkout declare '{id}', so pitchfork cannot run both \
+             copies at once.\n\
+             Rename one of the daemons or give one directory its own `namespace`, or stop the \
+             running one first.",
+            config_dir.display(),
+            declaring.display(),
+        );
+    }
+    format!(
+        "'{host}' belongs to the checkout at {}, but the running daemon '{id}' was declared in \
+         {}.\n\
+         These checkouts share the namespace '{namespace}', so pitchfork cannot run both copies \
+         at once.\n\
+         Give each checkout its own top-level `namespace`, or stop the other one first.",
+        checkout.display(),
+        declaring.display(),
+    )
 }
 
 /// Whether `dir` is inside a git checkout, rather than outside every one.
@@ -608,6 +665,21 @@ fn load_project_dir(dir: &Path) -> Option<ProjectDirHosts> {
 
 /// Whether `dir` is a project directory of its own: the nearest configuration
 /// to it lives in it, rather than in a parent.
+/// The project directory whose configuration a checkout root takes, when it
+/// is the checkout's own.
+///
+/// A linked worktree can sit inside its primary checkout (`.worktrees/feature`).
+/// Without a config of its own, the nearest one above it is the primary's,
+/// which describes the primary checkout rather than this one. A config above
+/// every checkout (outside any git repository) still applies.
+fn checkout_project_dir(root: &Path) -> Option<PathBuf> {
+    let found = PitchforkToml::project_dir_for(root)?;
+    if is_in_git_checkout(&found) && checkout_root_of(&found) != checkout_root_of(root) {
+        return None;
+    }
+    Some(found)
+}
+
 fn is_project_dir(dir: &Path) -> bool {
     PitchforkToml::project_dir_for(dir)
         .is_some_and(|found| canonicalize_best_effort(&found) == canonicalize_best_effort(dir))
@@ -679,7 +751,7 @@ impl CheckoutHosts {
         let mut failed_any = false;
         // With no project configuration at or above the root, the root's
         // namespace is the global one, and global daemons belong to no project.
-        if PitchforkToml::project_dir_for(root).is_some() {
+        if checkout_project_dir(root).is_some() {
             // A checkout whose root config cannot be read is left out, so it
             // cannot collide with a healthy checkout's label.
             let found = load_project_dir(root)?;
@@ -1167,7 +1239,7 @@ fn build_project_hosts(
         // root config either (a branch without the project) would only take
         // its label from a worktree that does.
         if !nested.is_empty()
-            && PitchforkToml::project_dir_for(wt_dir).is_none()
+            && checkout_project_dir(wt_dir).is_none()
             && !nested.iter().any(|rel| is_project_dir(&wt_dir.join(rel)))
         {
             continue;
@@ -2174,6 +2246,12 @@ mod tests {
             &other_sub,
             false
         ));
+        // Declared by an unrelated checkout, shared or not: that checkout's
+        // config may just have become unreadable.
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        assert!(!serves(Some(&other), Some(&wt.join("a")), false));
+        assert!(!serves(Some(&other), None, true));
         // An older record: the working directory decides.
         assert!(serves(None, Some(&wt.join("a")), true));
         assert!(!serves(None, Some(&repo.join("a")), false));
@@ -2183,6 +2261,55 @@ mod tests {
         assert!(serves(Some(temp.path()), Some(&wt.join("a")), true));
         assert!(serves(None, None, false));
         assert!(!serves(None, None, true));
+    }
+
+    /// The refusal names the declaring directories, and blames a shared
+    /// namespace only when two checkouts are involved.
+    #[test]
+    fn test_other_copy_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
+        for dir in [repo.join("a"), repo.join("b"), wt.join("a")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let repo_root = canonical(&repo);
+        let message = |declaring: Option<&Path>, checkout: &Path, config_dir: &Path| {
+            other_copy_message(
+                "web.shop.localhost",
+                declaring,
+                Some(&repo.join("a")),
+                checkout,
+                config_dir,
+                "shared",
+                "web",
+            )
+        };
+
+        let same = message(Some(&repo.join("b")), &repo_root, &repo.join("a"));
+        assert!(
+            same.contains(&repo.join("a").display().to_string()),
+            "{same}"
+        );
+        assert!(
+            same.contains(&repo.join("b").display().to_string()),
+            "{same}"
+        );
+        assert!(same.contains("Both directories of this checkout"), "{same}");
+        assert!(!same.contains("share the namespace"), "{same}");
+
+        let other = message(Some(&wt.join("a")), &repo_root, &repo.join("a"));
+        assert!(
+            other.contains(&wt.join("a").display().to_string()),
+            "{other}"
+        );
+        assert!(other.contains("share the namespace 'shared'"), "{other}");
+
+        // An older record has only its working directory to name.
+        let older = message(None, &canonical(&wt), &wt.join("a"));
+        assert!(
+            older.contains(&format!("running from {}", repo.join("a").display())),
+            "{older}"
+        );
     }
 
     /// A worktree with no project config at all does not take its label away
@@ -2210,6 +2337,60 @@ mod tests {
             registry.resolve("web.fix-1.shop", true)
         );
         let _ = repo;
+    }
+
+    /// A worktree nested inside its primary checkout sees the primary's
+    /// config above it, but that config is not its own: it gets none of the
+    /// primary's daemons and does not take a configured worktree's label.
+    #[test]
+    fn test_worktree_inside_the_primary_does_not_inherit_its_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, good) = git_project(temp.path(), "shop", "fix-1");
+        write_config(&repo, &[("api", "")]);
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        write_config(&repo.join("app"), &[("web", "")]);
+        std::fs::create_dir_all(good.join("app")).unwrap();
+        write_config(&good.join("app"), &[("web", "")]);
+        // `shop/.worktrees/fix.1`, labelled `fix-1` too, with no config.
+        let admin = repo.join(".git/worktrees/fix.1");
+        std::fs::create_dir_all(&admin).unwrap();
+        let nested = repo.join(".worktrees/fix.1");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", nested.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+
+        let registry = HostRegistry::from_dirs(&[repo.join("app")]);
+        assert_eq!(
+            registry.projects["shop"].worktree_labels(),
+            vec!["fix-1".to_string()]
+        );
+        assert!(registry.errors.is_empty(), "{:?}", registry.errors);
+        assert!(
+            matches!(
+                registry.resolve("web.fix-1.shop", true),
+                HostTarget::Daemon { ref dir, .. } if *dir == canonical(&good)
+            ),
+            "{:?}",
+            registry.resolve("web.fix-1.shop", true)
+        );
+
+        // With no subdirectory known, the nested worktree is listed but routes
+        // none of the primary's daemons.
+        std::fs::remove_dir_all(&good).unwrap();
+        std::fs::remove_dir_all(repo.join(".git/worktrees/fix-1")).unwrap();
+        let (project, errors) =
+            build_project_hosts(&repo, "shop", std::slice::from_ref(&nested), &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(project.worktrees["fix-1"].daemons.is_empty());
     }
 
     /// A worktree whose config cannot be read is left out, rather than

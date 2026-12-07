@@ -638,6 +638,12 @@ daemon is already running in another checkout with the same identity, the
 proxy returns an error identifying the conflicting checkouts. See
 [namespaces](/concepts/namespaces#git-worktrees).
 
+The proxy places a running daemon by the directory whose configuration declared
+it. A daemon declared in another checkout, of this project or of another git
+repository, never answers this checkout's hostname, even after that checkout's
+configuration becomes unreadable. A daemon whose `dir` points elsewhere is
+still served by the checkout that declares it.
+
 ### Reserved Addresses and Conflicts
 
 `<project>.<tld>` opens the project page, and `<worktree>.<project>.<tld>`

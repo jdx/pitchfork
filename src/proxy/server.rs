@@ -4371,19 +4371,18 @@ async fn resolve_registry_daemon(
     if let Some(d) = matches.first() {
         // A running daemon from another checkout would serve that checkout's
         // content under this one's hostname, so say what is wrong instead.
-        if serves_other_checkout(d.clone(), dir, config_dir, per_checkout).await {
-            return ResolveResult::Error(format!(
-                "'{host}' belongs to the checkout at {}, but daemon '{namespace}/{daemon}' is \
-                 running from {}.\n\
-                 These checkouts share the namespace '{namespace}', so pitchfork cannot run \
-                 both copies at once.\n\
-                 Give each checkout its own top-level `namespace`, or stop the other one first.",
-                dir.display(),
-                d.dir
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "an unknown directory".to_string()),
-            ));
+        if let Some(message) = other_checkout_error(
+            host,
+            d.clone(),
+            dir,
+            config_dir,
+            namespace,
+            daemon,
+            per_checkout,
+        )
+        .await
+        {
+            return ResolveResult::Error(message);
         }
         let Some(port) = select_daemon_port(route, d) else {
             return ResolveResult::NotFound;
@@ -4430,20 +4429,11 @@ async fn resolve_registry_daemon(
                 .map(|(_, d)| d.clone())
         };
         if let Some(d) = started
-            && serves_other_checkout(d.clone(), dir, config_dir, per_checkout).await
+            && let Some(message) =
+                other_checkout_error(host, d, dir, config_dir, namespace, daemon, per_checkout)
+                    .await
         {
-            return ResolveResult::Error(format!(
-                "'{host}' belongs to the checkout at {}, but daemon '{namespace}/{daemon}' is \
-                 running from {}.\n\
-                 These checkouts share the namespace '{namespace}', so pitchfork cannot run \
-                 both copies at once.\n\
-                 Give each checkout its own top-level `namespace`, or stop the other one first.",
-                dir.display(),
-                d.dir
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "an unknown directory".to_string()),
-            ));
+            return ResolveResult::Error(message);
         }
     }
 
@@ -4464,30 +4454,53 @@ fn is_local_client(req: &Request) -> bool {
         .is_some_and(|ci| ci.0.ip().is_loopback())
 }
 
-/// Whether answering this route with `daemon` would serve another copy of it.
+/// The error to show when answering this route with `daemon` would serve
+/// another copy of it, or `None` when the record may answer.
 ///
 /// See [`crate::proxy::hostname::record_serves_route`], which `pitchfork proxy
 /// status` uses too, so both agree on which checkout a running daemon is.
-async fn serves_other_checkout(
+async fn other_checkout_error(
+    host: &str,
     daemon: crate::daemon::Daemon,
     checkout: &std::path::Path,
     config_dir: &std::path::Path,
+    namespace: &str,
+    name: &str,
     per_checkout: bool,
-) -> bool {
+) -> Option<String> {
+    use crate::proxy::hostname::{other_copy_message, record_serves_route};
+    let host = host.to_string();
     let checkout = checkout.to_path_buf();
     let config_dir = config_dir.to_path_buf();
+    let namespace = namespace.to_string();
+    let name = name.to_string();
+    let fallback = per_checkout.then(|| {
+        format!(
+            "'{host}' belongs to the checkout at {}, but pitchfork could not tell which \
+             checkout the running daemon '{namespace}/{name}' belongs to.",
+            checkout.display(),
+        )
+    });
     tokio::task::spawn_blocking(move || {
-        !crate::proxy::hostname::record_serves_route(
-            daemon.watch_base_dir.as_deref(),
-            daemon.dir.as_deref(),
-            &checkout,
-            &config_dir,
-            per_checkout,
+        let declaring = daemon.watch_base_dir.as_deref();
+        let working = daemon.dir.as_deref();
+        (!record_serves_route(declaring, working, &checkout, &config_dir, per_checkout)).then(
+            || {
+                other_copy_message(
+                    &host,
+                    declaring,
+                    working,
+                    &checkout,
+                    &config_dir,
+                    &namespace,
+                    &name,
+                )
+            },
         )
     })
     .await
     // Unable to tell, a shared ID is refused rather than risk the wrong copy.
-    .unwrap_or(per_checkout)
+    .unwrap_or(fallback)
 }
 
 /// Order the candidates so that daemons running in this checkout come first.

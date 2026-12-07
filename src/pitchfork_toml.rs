@@ -1998,14 +1998,27 @@ impl PitchforkToml {
                 match merged {
                     Ok(wt_config) => {
                         let read_from = wt.path.join(&subdir);
+                        // Each declaring chain is loaded once per worktree.
+                        let mut chain_envs: HashMap<PathBuf, Option<IndexMap<String, String>>> =
+                            HashMap::new();
                         for (daemon_id, daemon_config) in wt_config.daemons {
                             if !pt.daemons.contains_key(&daemon_id) {
                                 // It renders against the `[env]` of the config
                                 // chain that declares it: not the requesting
                                 // checkout's, and not `app/`'s for a daemon
                                 // declared at the worktree root.
-                                let env = Self::env_of_declaring_chain(&daemon_config, &read_from)
-                                    .unwrap_or_else(|| wt_config.env.clone());
+                                let env =
+                                    match Self::declaring_chain_dir(&daemon_config, &read_from) {
+                                        Some(declaring) => chain_envs
+                                            .entry(declaring)
+                                            .or_insert_with_key(|declaring| {
+                                                Self::all_merged_from(declaring)
+                                                    .map(|pt| pt.env)
+                                                    .unwrap_or_else(|_| wt_config.env.clone())
+                                            })
+                                            .clone(),
+                                        None => wt_config.env.clone(),
+                                    };
                                 pt.foreign_env.insert(daemon_id.clone(), env);
                                 pt.daemons.insert(daemon_id, daemon_config);
                             }
@@ -2026,22 +2039,16 @@ impl PitchforkToml {
         Ok(pt)
     }
 
-    /// The top-level `[env]` of the config chain that declares `daemon`, when
-    /// that is not the chain read from `read_from` (whose `[env]` the caller
-    /// already has). `None` means the caller's `[env]` applies.
-    fn env_of_declaring_chain(
-        daemon: &PitchforkTomlDaemon,
-        read_from: &Path,
-    ) -> Option<Option<IndexMap<String, String>>> {
+    /// The project directory whose config chain declares `daemon`, when that
+    /// is not the chain read from `read_from` (whose `[env]` the caller already
+    /// has). `None` means the caller's `[env]` applies.
+    fn declaring_chain_dir(daemon: &PitchforkTomlDaemon, read_from: &Path) -> Option<PathBuf> {
         let declaring = project_dir_for_config(daemon.path.as_deref()?)?;
         let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
             (Ok(a), Ok(b)) => a == b,
             _ => a == b,
         };
-        if same(&declaring, read_from) {
-            return None;
-        }
-        Self::all_merged_from(&declaring).ok().map(|pt| pt.env)
+        (!same(&declaring, read_from)).then_some(declaring)
     }
 
     /// Merge all configuration files starting from a given directory.
