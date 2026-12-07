@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.38.0](https://github.com/jdx/pitchfork/compare/v2.37.0...v2.38.0) - 2026-12-07
+
+### Added
+
+- *(proxy)* give daemons in a subdirectory config proxy hostnames ([#1203](https://github.com/jdx/pitchfork/pull/1203))
+- *(proxy)* let a committed worktree_label template name each worktree ([#1190](https://github.com/jdx/pitchfork/pull/1190))
+
+### Fixed
+
+- *(deps)* update rust crates to 0.101 ([#1207](https://github.com/jdx/pitchfork/pull/1207))
+- *(proxy)* stop advertising a daemon hostname that a worktree label takes ([#1204](https://github.com/jdx/pitchfork/pull/1204))
+- *(boot)* stop a crash from leaving a truncated launchd plist on macOS ([#1201](https://github.com/jdx/pitchfork/pull/1201))
+- *(proxy)* accept dotted slugs in proxy add ([#1196](https://github.com/jdx/pitchfork/pull/1196))
+- *(supervisor)* report why a ready_cmd keeps failing ([#1194](https://github.com/jdx/pitchfork/pull/1194))
+- *(supervisor)* stop launchd from throttling the supervisor and its daemons ([#1193](https://github.com/jdx/pitchfork/pull/1193))
+
+### Other
+
+- *(deps)* lock file maintenance ([#1206](https://github.com/jdx/pitchfork/pull/1206))
+- *(deps)* keep the ring TLS provider building with rustls 0.23.48 ([#1208](https://github.com/jdx/pitchfork/pull/1208))
+- *(deps)* update rust crate xx to v2.7.0 ([#1185](https://github.com/jdx/pitchfork/pull/1185))
+- *(deps)* lock file maintenance ([#1184](https://github.com/jdx/pitchfork/pull/1184))
+
 ## [2.37.0](https://github.com/jdx/pitchfork/compare/v2.36.0...v2.37.0) - 2026-11-30
 
 ### Added
