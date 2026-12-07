@@ -590,7 +590,8 @@ The proxy finds the subdirectory through a known project: a registered
 namespace or a daemon in the state file. After one daemon in a checkout's
 `app/` is started or registered, pitchfork checks `app/` in the primary checkout
 and in every linked worktree. A worktree whose branch has no `app/` configuration
-does not get those hostnames.
+does not get those hostnames. `worktree_label` may be set in `app/pitchfork.toml`;
+a value set at the worktree root takes precedence.
 
 If the checkout root also has a configuration, the root's daemons keep their
 labels. A subdirectory's daemon with the same label as a root daemon has no

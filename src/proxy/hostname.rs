@@ -310,8 +310,17 @@ fn pick_project_label(
 /// `{{ worktree.parent }}` gives every worktree its own label. A template
 /// that fails to render leaves the worktree without a label (and unrouted)
 /// rather than quietly falling back to a hostname the user did not ask for.
-pub fn worktree_label(worktree: &Path) -> Option<String> {
-    if let Some(label) = PitchforkToml::project_worktree_label(worktree) {
+///
+/// A project configured in a subdirectory keeps the key in that
+/// subdirectory's config, so the known subdirectories in `nested` (relative to
+/// the worktree root, in order) are read after the root's own configuration.
+pub fn worktree_label(worktree: &Path, nested: &[PathBuf]) -> Option<String> {
+    let configured = PitchforkToml::project_worktree_label(worktree).or_else(|| {
+        nested
+            .iter()
+            .find_map(|rel| PitchforkToml::project_worktree_label(&worktree.join(rel)))
+    });
+    if let Some(label) = configured {
         return match crate::template::render_worktree_label(&label, worktree) {
             Ok(rendered) => sanitize_label(&rendered),
             Err(e) => {
@@ -379,7 +388,7 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
         Some(dir) => {
             // A worktree missing from the project either collided with another
             // worktree's label or failed to load; either way it is not routed.
-            let label = worktree_label(dir)?;
+            let label = worktree_label(dir, &nested)?;
             (project.worktrees.get(&label)?, Some(label))
         }
         None => (&project.primary, None),
@@ -1047,7 +1056,7 @@ fn build_project_hosts(
 
     let mut found: Vec<(String, CheckoutHosts)> = Vec::new();
     for wt_dir in worktrees {
-        let Some(wt_label) = worktree_label(wt_dir) else {
+        let Some(wt_label) = worktree_label(wt_dir, nested) else {
             continue;
         };
         let (hosts, wt_errors) = CheckoutHosts::load(wt_dir, nested);
@@ -1919,6 +1928,59 @@ mod tests {
         );
     }
 
+    /// A label two of the root's daemons contest routes nowhere, and a
+    /// subdirectory's daemon does not take it over.
+    #[test]
+    fn test_label_contested_at_the_root_is_not_taken_by_a_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        write_config(&repo, &[("foo_bar", ""), ("foo-bar", ""), ("api", "")]);
+        write_config(&repo.join("app"), &[("foo-bar", ""), ("web", "")]);
+
+        let registry = HostRegistry::from_dirs(&[repo.clone(), repo.join("app")]);
+        assert_eq!(
+            registry.projects["shop"].primary.labels(),
+            vec!["api", "web"]
+        );
+        assert!(
+            registry.errors.iter().any(|e| e.contains("'app/foo-bar'")),
+            "{:?}",
+            registry.errors
+        );
+    }
+
+    /// `worktree_label` set in a subdirectory's config names the worktree,
+    /// as it does at the worktree root.
+    #[test]
+    fn test_worktree_label_from_a_subdirectory_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "sub", "sleepy-kapitsa-9f02fc");
+        for checkout in [&repo, &wt] {
+            std::fs::create_dir_all(checkout.join("app")).unwrap();
+        }
+        write_config(&repo.join("app"), &[("web", "")]);
+        std::fs::write(
+            wt.join("app/pitchfork.toml"),
+            "worktree_label = \"fix-1\"\n[daemons.web]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+
+        let nested = [PathBuf::from("app")];
+        assert_eq!(worktree_label(&wt, &nested).as_deref(), Some("fix-1"));
+        let (id, config) = daemon_config(&wt.join("app"), "web");
+        assert_eq!(
+            auto_host_for_daemon(&id, &config).as_deref(),
+            Some("web.fix-1.sub")
+        );
+        let registry = HostRegistry::from_dirs(&[repo.join("app")]);
+        assert_eq!(
+            registry.projects["sub"].worktree_labels(),
+            vec!["fix-1".to_string()]
+        );
+    }
+
     /// Two subdirectories that declare one daemon ID under different labels
     /// get neither hostname: the state file runs only one of them, and either
     /// hostname would reach whichever copy that is.
@@ -1958,12 +2020,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (_repo, wt) = git_project(temp.path(), "my-repo", "sleepy-kapitsa-9f02fc");
         assert_eq!(
-            worktree_label(&wt).as_deref(),
+            worktree_label(&wt, &[]).as_deref(),
             Some("sleepy-kapitsa-9f02fc")
         );
 
         std::fs::write(wt.join("pitchfork.toml"), "worktree_label = \"Fix 1\"\n").unwrap();
-        assert_eq!(worktree_label(&wt).as_deref(), Some("fix-1"));
+        assert_eq!(worktree_label(&wt, &[]).as_deref(), Some("fix-1"));
     }
 
     /// A committed template gives worktrees with the same directory name (the
@@ -1977,7 +2039,7 @@ mod tests {
             let wt = temp.path().join(id).join("my-app");
             std::fs::create_dir_all(&wt).unwrap();
             std::fs::write(wt.join("pitchfork.toml"), config).unwrap();
-            labels.push(worktree_label(&wt));
+            labels.push(worktree_label(&wt, &[]));
         }
         assert_eq!(labels, [Some("abc1".into()), Some("def2".into())]);
 
@@ -1988,7 +2050,7 @@ mod tests {
         )
         .unwrap();
         let depth = wt.to_string_lossy().split('/').count();
-        assert_eq!(worktree_label(&wt), Some(format!("w-my-app-{depth}")));
+        assert_eq!(worktree_label(&wt, &[]), Some(format!("w-my-app-{depth}")));
 
         // A template that does not render leaves the worktree unrouted.
         std::fs::write(
@@ -1996,7 +2058,7 @@ mod tests {
             "worktree_label = \"{{ nope }}\"\n",
         )
         .unwrap();
-        assert_eq!(worktree_label(&wt), None);
+        assert_eq!(worktree_label(&wt, &[]), None);
     }
 
     /// A daemon opts out with `proxy = false` and gets no hostname; one without
