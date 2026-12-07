@@ -689,6 +689,50 @@ EOF
   refute_output --partial "api.wt-raw.labelproj.localhost"
 }
 
+@test "a worktree label equal to a primary daemon label takes the hostname and is reported" {
+  local project="$TEST_TEMP_DIR/clashproj"
+  local generated="$TEST_TEMP_DIR/generated-clash"
+  mkdir -p "$project" "$generated"
+  cd "$project"
+  git init -q .
+  git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+  create_pitchfork_toml <<'EOF'
+[daemons.api]
+run = "sleep 60"
+port = 3998
+
+[daemons.web]
+run = "sleep 60"
+port = 3997
+EOF
+  git worktree add -q ../wt-clash -b wt-clash
+  cp pitchfork.toml ../wt-clash/
+
+  # The worktree takes the label `api` from a registered config.
+  cat > "$generated/pitchfork.toml" <<'EOF'
+worktree_label = "api"
+
+[daemons.api]
+run = "sleep 60"
+port = 3998
+EOF
+  cd "$TEST_TEMP_DIR/wt-clash"
+  run pitchfork config add "$generated/pitchfork.toml" --dir "$TEST_TEMP_DIR/wt-clash"
+  assert_success
+
+  run env PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=7789 pitchfork proxy status
+  assert_success
+  # The worktree page owns api.clashproj, so the primary checkout's api daemon
+  # is not listed under it, and the clash is reported with what to change.
+  assert_output --partial "Conflicts:"
+  assert_output --partial "'api.clashproj' opens that worktree's page"
+  assert_output --partial "api — http://api.clashproj.localhost:7789"
+  refute_output --partial "http://api.clashproj.localhost:7789 ["
+  assert_output --partial "web — http://web.clashproj.localhost:7789 ["
+  assert_output --partial "api — http://api.api.clashproj.localhost:7789 ["
+}
+
 @test "a slug with a public URL forwards that URL's host, scheme and port" {
   local proj="$TEST_TEMP_DIR/slug-public"
   mkdir -p "$proj"
