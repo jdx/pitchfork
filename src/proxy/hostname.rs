@@ -29,6 +29,10 @@ const MAX_LABEL_LEN: usize = 63;
 /// the configured TLD.
 pub(crate) const MAX_HOSTNAME_LEN: usize = 253;
 
+/// The `proxy` value that serves a daemon at its checkout's own address. It is
+/// also its key in [`CheckoutHosts::daemons`]; no sanitized label can be `@`.
+pub const APEX_LABEL: &str = "@";
+
 /// Whether a hostname's labels still leave room for the configured TLD.
 ///
 /// Three maximum-length labels plus a long `proxy.tld` can exceed what DNS
@@ -422,21 +426,39 @@ fn pick_project_label(
 /// subdirectory's config, so the known subdirectories in `nested` (relative to
 /// the worktree root, in order) are read after the root's own configuration.
 pub fn worktree_label(worktree: &Path, nested: &[PathBuf]) -> Option<String> {
-    let configured = PitchforkToml::project_worktree_label(worktree).or_else(|| {
-        nested
-            .iter()
-            .find_map(|rel| PitchforkToml::project_worktree_label(&worktree.join(rel)))
-    });
+    let configured = configured_label(worktree, nested, PitchforkToml::project_worktree_label);
     if let Some(label) = configured {
-        return match crate::template::render_worktree_label(&label, worktree) {
-            Ok(rendered) => sanitize_label(&rendered),
-            Err(e) => {
-                log::warn!("{}: cannot render worktree_label: {e}", worktree.display());
-                None
-            }
-        };
+        return render_label("worktree_label", &label, worktree);
     }
     sanitize_label(&worktree.file_name()?.to_string_lossy())
+}
+
+/// The label the primary checkout takes, when its config sets `primary_label`.
+///
+/// Read and rendered like [`worktree_label`], but opt-in: without the key, or
+/// when it yields no usable label, the primary checkout has none.
+pub fn primary_label(primary: &Path, nested: &[PathBuf]) -> Option<String> {
+    let label = configured_label(primary, nested, PitchforkToml::project_primary_label)?;
+    render_label("primary_label", &label, primary)
+}
+
+/// A label key as the checkout root sets it, else the first known subdirectory.
+fn configured_label(
+    root: &Path,
+    nested: &[PathBuf],
+    read: fn(&Path) -> Option<String>,
+) -> Option<String> {
+    read(root).or_else(|| nested.iter().find_map(|rel| read(&root.join(rel))))
+}
+
+fn render_label(key: &str, template: &str, checkout: &Path) -> Option<String> {
+    match crate::template::render_worktree_label(template, checkout) {
+        Ok(rendered) => sanitize_label(&rendered),
+        Err(e) => {
+            log::warn!("{}: cannot render {key}: {e}", checkout.display());
+            None
+        }
+    }
 }
 
 /// The daemon label for a daemon config: its name, or the `proxy` override.
@@ -445,16 +467,22 @@ pub fn daemon_label(name: &str, proxy: Option<&ProxyConfig>) -> Option<String> {
         return None;
     }
     match proxy.and_then(ProxyConfig::label) {
+        Some(label) if label.trim() == APEX_LABEL => Some(APEX_LABEL.to_string()),
         Some(label) => sanitize_label(label),
         None => sanitize_label(name),
     }
 }
 
 /// Join hostname labels left to right, omitting the worktree when absent.
-fn join_labels(daemon: &str, worktree: Option<&str>, project: &str) -> String {
-    match worktree {
-        Some(wt) => format!("{daemon}.{wt}.{project}"),
-        None => format!("{daemon}.{project}"),
+fn join_labels(daemon: &str, checkout: Option<&str>, project: &str) -> String {
+    let suffix = match checkout {
+        Some(label) => format!("{label}.{project}"),
+        None => project.to_string(),
+    };
+    if daemon == APEX_LABEL {
+        suffix
+    } else {
+        format!("{daemon}.{suffix}")
     }
 }
 
@@ -498,7 +526,7 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
             let label = worktree_label(dir, &nested)?;
             (project.worktrees.get(&label)?, Some(label))
         }
-        None => (&project.primary, None),
+        None => (&project.primary, project.primary_label.clone()),
     };
     if !routes_label_to(hosts, &daemon, id) {
         return None;
@@ -880,6 +908,9 @@ impl CheckoutHosts {
 pub struct ProjectHosts {
     pub label: String,
     pub primary: CheckoutHosts,
+    /// The primary checkout's `primary_label`, when set and not taken by a
+    /// worktree.
+    pub primary_label: Option<String>,
     /// Worktree label → checkout.
     pub worktrees: HashMap<String, CheckoutHosts>,
 }
@@ -888,6 +919,24 @@ impl ProjectHosts {
     /// Every checkout of this project: its primary and each linked worktree.
     pub fn checkouts(&self) -> impl Iterator<Item = &CheckoutHosts> {
         std::iter::once(&self.primary).chain(self.worktrees.values())
+    }
+
+    /// The hostname (without TLD) of the daemon `label` in a worktree, or in
+    /// the primary checkout when `worktree` is `None`.
+    pub fn host(&self, worktree: Option<&str>, label: &str) -> String {
+        join_labels(
+            label,
+            worktree.or(self.primary_label.as_deref()),
+            &self.label,
+        )
+    }
+
+    /// The hostnames (without TLD) of a checkout's daemons, leaving out the
+    /// ones too long to route.
+    pub fn daemon_hosts(&self, worktree: Option<&str>, checkout: &CheckoutHosts) -> Vec<String> {
+        let labels = checkout.labels();
+        let hosts = labels.iter().map(|l| self.host(worktree, l));
+        hosts.filter(|h| hostname_fits(h)).collect()
     }
 
     /// Sorted worktree labels.
@@ -1236,6 +1285,7 @@ fn build_project_hosts(
     let mut project = ProjectHosts {
         label: label.to_string(),
         primary: primary_hosts,
+        primary_label: primary_label(primary, nested),
         worktrees: HashMap::new(),
     };
 
@@ -1262,6 +1312,18 @@ fn build_project_hosts(
     let (worktrees, wt_errors) = group_worktrees(label, found);
     project.worktrees = worktrees;
     errors.extend(wt_errors);
+    // A worktree keeps a label that the primary checkout also asks for.
+    if let Some(taken) = &project.primary_label
+        && let Some(worktree) = project.worktrees.get(taken)
+    {
+        errors.push(format!(
+            "`primary_label` '{taken}' of project '{label}' is also the label of the worktree \
+             at {}, so the primary checkout has no label. Set a different `primary_label`, or \
+             a different `worktree_label` for the worktree.",
+            worktree.dir.display(),
+        ));
+        project.primary_label = None;
+    }
     errors.extend(shadow_primary_daemons(&mut project));
 
     (project, errors)
@@ -1275,6 +1337,11 @@ fn build_project_hosts(
 /// checkout has an `api` daemon. Leaving that daemon in the checkout would
 /// advertise a URL that never reaches it.
 fn shadow_primary_daemons(project: &mut ProjectHosts) -> Vec<String> {
+    // A labeled primary checkout advertises `<daemon>.<label>.<project>`, which
+    // no worktree label can take.
+    if project.primary_label.is_some() {
+        return Vec::new();
+    }
     let mut clashing: Vec<String> = project
         .primary
         .daemons
@@ -1430,36 +1497,51 @@ impl HostRegistry {
                 known: self.project_labels(),
             };
         };
-        if rest.is_empty() {
-            return HostTarget::ProjectPage {
-                project: project.label.clone(),
-            };
-        }
+        // A checkout's label directly left of the project consumes one label.
+        // Without one, the primary checkout's own address is the project's.
+        let (checkout, worktree, rest, named) = match rest.split_last() {
+            Some((label, head)) if project.worktrees.contains_key(label) => {
+                (&project.worktrees[label], Some(label.clone()), head, true)
+            }
+            Some((label, head)) if project.primary_label.as_ref() == Some(label) => {
+                (&project.primary, None, head, true)
+            }
+            _ => (
+                &project.primary,
+                None,
+                rest,
+                project.primary_label.is_none(),
+            ),
+        };
+        // The `proxy = "@"` daemon, when this is the checkout's own address.
+        let apex = checkout.daemons.get(APEX_LABEL).filter(|_| named);
 
-        // A worktree label directly left of the project consumes one label.
-        let (checkout, worktree, rest) = match rest.split_last() {
-            Some((maybe_worktree, head)) => match project.worktrees.get(maybe_worktree) {
-                Some(checkout) => (checkout, Some(maybe_worktree.clone()), head),
-                None => (&project.primary, None, rest),
+        let found = match rest.split_last() {
+            None => match apex {
+                Some(daemon) => Some(daemon),
+                None => {
+                    return match worktree {
+                        Some(worktree) => HostTarget::WorktreePage {
+                            project: project.label.clone(),
+                            worktree,
+                        },
+                        None => HostTarget::ProjectPage {
+                            project: project.label.clone(),
+                        },
+                    };
+                }
             },
-            None => (&project.primary, None, rest),
+            Some((daemon_label, extra)) => match checkout.daemons.get(daemon_label) {
+                // `@` is a key, not a label a request can ask for.
+                Some(daemon) if daemon_label != APEX_LABEL => {
+                    (extra.is_empty() || wildcard).then_some(daemon)
+                }
+                // An unclaimed name is a subdomain of the apex daemon.
+                _ => apex.filter(|_| wildcard),
+            },
         };
 
-        let Some((daemon_label, extra)) = rest.split_last() else {
-            return HostTarget::WorktreePage {
-                project: project.label.clone(),
-                worktree: worktree.unwrap_or_default(),
-            };
-        };
-        if !extra.is_empty() && !wildcard {
-            return HostTarget::UnknownDaemon {
-                project: project.label.clone(),
-                worktree,
-                known: checkout.labels(),
-            };
-        }
-
-        match checkout.daemons.get(daemon_label) {
+        match found {
             Some(daemon) => HostTarget::Daemon {
                 project: project.label.clone(),
                 worktree,
@@ -1472,9 +1554,13 @@ impl HostRegistry {
                 proxy_tls_port: daemon.proxy_tls_port,
             },
             None => HostTarget::UnknownDaemon {
+                known: checkout
+                    .labels()
+                    .into_iter()
+                    .filter(|l| l != APEX_LABEL)
+                    .collect(),
                 project: project.label.clone(),
                 worktree,
-                known: checkout.labels(),
             },
         }
     }
@@ -1483,6 +1569,110 @@ impl HostRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apex_project(primary_label: Option<&str>) -> HostRegistry {
+        let mut registry = HostRegistry::default();
+        registry.projects.insert(
+            "shop".to_string(),
+            ProjectHosts {
+                label: "shop".to_string(),
+                primary: checkout("/shop", "shop", &[(APEX_LABEL, "app"), ("api", "api")]),
+                primary_label: primary_label.map(str::to_string),
+                worktrees: HashMap::from([(
+                    "w1".to_string(),
+                    checkout("/w1", "w1", &[(APEX_LABEL, "app"), ("api", "api")]),
+                )]),
+            },
+        );
+        registry
+    }
+
+    fn served(registry: &HostRegistry, host: &str, wildcard: bool) -> Option<(PathBuf, String)> {
+        match registry.resolve(host, wildcard) {
+            HostTarget::Daemon { dir, daemon, .. } => Some((dir, daemon)),
+            _ => None,
+        }
+    }
+
+    fn at(dir: &str, daemon: &str) -> Option<(PathBuf, String)> {
+        Some((PathBuf::from(dir), daemon.to_string()))
+    }
+
+    #[test]
+    fn test_apex_daemon_takes_the_checkout_address() {
+        let registry = apex_project(None);
+        assert_eq!(served(&registry, "shop", false), at("/shop", "app"));
+        assert_eq!(served(&registry, "w1.shop", false), at("/w1", "app"));
+        assert_eq!(served(&registry, "api.w1.shop", false), at("/w1", "api"));
+        // `@` is a key, not a name a request can spell.
+        assert_eq!(served(&registry, "@.shop", false), None);
+        // Unclaimed subdomains belong to the apex daemon only with wildcards.
+        assert_eq!(served(&registry, "acme.w1.shop", true), at("/w1", "app"));
+        assert_eq!(served(&registry, "acme.shop", true), at("/shop", "app"));
+        assert_eq!(served(&registry, "acme.w1.shop", false), None);
+        assert!(matches!(
+            registry.resolve("acme.shop", false),
+            HostTarget::UnknownDaemon { known, .. } if known == ["api"]
+        ));
+        let project = &registry.projects["shop"];
+        assert_eq!(project.host(None, APEX_LABEL), "shop");
+        assert_eq!(project.host(Some("w1"), APEX_LABEL), "w1.shop");
+    }
+
+    #[test]
+    fn test_primary_label_names_the_primary_checkout() {
+        let registry = apex_project(Some("main"));
+        assert_eq!(served(&registry, "main.shop", false), at("/shop", "app"));
+        assert_eq!(
+            served(&registry, "api.main.shop", false),
+            at("/shop", "api")
+        );
+        // The unlabeled daemon address keeps working.
+        assert_eq!(served(&registry, "api.shop", false), at("/shop", "api"));
+        // The project's own address goes back to the project page, and names
+        // under it are not the labeled checkout's subdomains.
+        assert!(matches!(
+            registry.resolve("shop", true),
+            HostTarget::ProjectPage { .. }
+        ));
+        assert_eq!(served(&registry, "acme.shop", true), None);
+        assert_eq!(
+            served(&registry, "acme.main.shop", true),
+            at("/shop", "app")
+        );
+        let project = &registry.projects["shop"];
+        assert_eq!(project.host(None, APEX_LABEL), "main.shop");
+        assert_eq!(project.host(None, "api"), "api.main.shop");
+    }
+
+    /// Both keys read from a real project, through to the advertised URL.
+    #[test]
+    fn test_apex_and_primary_label_from_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("shop");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join("pitchfork.toml"),
+            "primary_label = \"{{ worktree.name }}-main\"\n\
+             [daemons.web]\nrun = \"server\"\nport = 3000\nproxy = \"@\"\n",
+        )
+        .unwrap();
+        assert_eq!(primary_label(&root, &[]).as_deref(), Some("shop-main"));
+        let registry = HostRegistry::from_dirs(std::slice::from_ref(&root));
+        assert_eq!(
+            registry.projects["shop"].primary_label.as_deref(),
+            Some("shop-main")
+        );
+        assert_eq!(served(&registry, "shop-main.shop", false).unwrap().1, "web");
+        let pt = PitchforkToml::all_merged_from(&root).unwrap();
+        // The merge includes any global daemons, so ask for this project's ID.
+        let id = DaemonId::new("shop", "web");
+        let config = &pt.daemons[&id];
+        assert_eq!(
+            auto_host_for_daemon(&id, config).as_deref(),
+            Some("shop-main.shop")
+        );
+    }
 
     /// The path as `detect_checkout` reports it: canonical, and without the
     /// `\\?\` verbatim prefix Windows canonicalization adds.
@@ -1737,6 +1927,7 @@ mod tests {
         projects.insert(
             "myproj".to_string(),
             ProjectHosts {
+                primary_label: None,
                 label: "myproj".to_string(),
                 primary: checkout("/repos/myproj", "myproj", &[("api", "api")]),
                 worktrees,
@@ -2837,6 +3028,7 @@ mod tests {
         ];
         let (worktrees, _) = group_worktrees("myproj", found);
         let mut project = ProjectHosts {
+            primary_label: None,
             label: "myproj".into(),
             primary: checkout("/repos/myproj", "myproj", &[("api", "api")]),
             worktrees,
@@ -2856,6 +3048,7 @@ mod tests {
             projects: HashMap::from([(
                 "myproj".to_string(),
                 ProjectHosts {
+                    primary_label: None,
                     label: "myproj".into(),
                     primary,
                     worktrees: HashMap::from([(
@@ -2878,6 +3071,7 @@ mod tests {
             (
                 label.to_string(),
                 ProjectHosts {
+                    primary_label: None,
                     label: label.to_string(),
                     primary,
                     worktrees: wts.into_iter().map(|(l, c)| (l.to_string(), c)).collect(),

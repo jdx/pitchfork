@@ -786,13 +786,14 @@ fn collect_projects(
     };
     let hosts = |registry: &crate::proxy::hostname::HostRegistry,
                  checkout: &crate::proxy::hostname::CheckoutHosts,
-                 suffix: &str| {
+                 project: &crate::proxy::hostname::ProjectHosts,
+                 worktree: Option<&str>| {
         checkout
             .labels()
             .into_iter()
             .filter(|label| {
                 // The listing shows only what the proxy will route.
-                crate::proxy::hostname::hostname_fits(&format!("{label}.{suffix}"))
+                crate::proxy::hostname::hostname_fits(&project.host(worktree, label))
             })
             .map(|label| {
                 let (namespace, name, config_dir) = checkout
@@ -827,7 +828,7 @@ fn collect_projects(
                     Some(d) => (d.status.to_string(), None),
                     None => ("available".to_string(), None),
                 };
-                let host = format!("{label}.{suffix}");
+                let host = project.host(worktree, &label);
                 JsonProxyHost {
                     daemon: name,
                     url: url(&host),
@@ -854,7 +855,7 @@ fn collect_projects(
                     let suffix = format!("{wt_label}.{label}");
                     Some(JsonProxyWorktree {
                         url: url(&suffix),
-                        daemons: hosts(&registry, checkout, &suffix),
+                        daemons: hosts(&registry, checkout, project, Some(&wt_label)),
                         worktree: wt_label,
                         dir: checkout.dir.display().to_string(),
                     })
@@ -862,7 +863,7 @@ fn collect_projects(
                 .collect();
             Some(JsonProxyProject {
                 url: url(&label),
-                daemons: hosts(&registry, &project.primary, &label),
+                daemons: hosts(&registry, &project.primary, project, None),
                 shadowed: project
                     .primary
                     .shadowed
