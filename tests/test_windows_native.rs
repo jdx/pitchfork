@@ -447,9 +447,37 @@ mise = true
             shell = toml::Value::String(shell.to_string()),
         ));
         test.success(&["start", "demo", "--quiet"]);
-        let logs = text(&test.success(&["logs", "demo", "-n", "20"]));
-        assert!(logs.contains("first=[\"a b & c\"]"), "{shell}: {logs}");
-        assert!(logs.contains("second=[]"), "{shell}: {logs}");
+        // A successful oneshot may return before its separate log sink has
+        // committed the output. Wait for the two lines, not just the process.
+        let deadline = Instant::now() + DEADLINE;
+        let poll_interval = Duration::from_millis(100);
+        let mut last_logs = String::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "{shell}: expected quoted first argument and empty second argument, got:\n{last_logs}\n{}",
+                test.supervisor_log()
+            );
+            let output =
+                output_with_deadline(test.command(&["logs", "demo", "-n", "20"]), remaining)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{shell}: {error}\nLast captured logs:\n{last_logs}\n{}",
+                            test.supervisor_log()
+                        )
+                    });
+            last_logs = text(&output);
+            assert!(output.status.success(), "{shell}: {last_logs}");
+            if last_logs.contains("first=[\"a b & c\"]") && last_logs.contains("second=[]") {
+                break;
+            }
+            // If there is less than a full interval left, make the final
+            // read now rather than waking up after the deadline.
+            if deadline.saturating_duration_since(Instant::now()) > poll_interval {
+                std::thread::sleep(poll_interval);
+            }
+        }
         assert_eq!(test.status("demo")["status"], "completed");
     }
 }
