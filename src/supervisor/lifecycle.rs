@@ -1919,6 +1919,8 @@ impl Supervisor {
             )
             .await?;
 
+        output_relay.mark_state_published();
+
         // Registered while the stop lock is still held, so a start that finds
         // this process running also finds the start it has to wait for.
         let (attempt_tx, attempt_rx) = tokio::sync::watch::channel(None);
