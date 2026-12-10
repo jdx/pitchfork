@@ -1215,17 +1215,28 @@ fn derived_namespace_for_dir(
     };
     let rendered = crate::template::render_worktree_namespace(&template, &root).map_err(|e| {
         ConfigParseError::InvalidNamespace {
-            path: source,
+            path: source.clone(),
             namespace: template.clone(),
             reason: format!("cannot render worktree_namespace: {e}"),
         }
     })?;
-    // An empty result must not leave a subdirectory with a bare `-app`.
-    if is_root || rendered.trim().is_empty() {
-        Ok(Some(rendered))
+    // The rule must stand on its own: cleaning up `----web` would give `web`,
+    // the same namespace in every worktree.
+    let Some(rule) = sanitize_derived_namespace(&rendered)
+        .filter(|rule| DaemonId::try_new(rule, "probe").is_ok())
+    else {
+        return Err(ConfigParseError::InvalidNamespace {
+            path: source,
+            namespace: rendered,
+            reason: "worktree_namespace rendered no usable namespace".to_string(),
+        }
+        .into());
+    };
+    Ok(Some(if is_root {
+        rule
     } else {
-        Ok(Some(format!("{rendered}-{name}")))
-    }
+        format!("{rule}-{name}")
+    }))
 }
 
 /// The `worktree_namespace` rule for the project in `dir`, with the file that
@@ -5126,9 +5137,15 @@ dir = "~/projects/web"
         std::fs::write(&local, "worktree_namespace = \"{{ nope }}\"\n").unwrap();
         let err = namespace_from_path(&path).unwrap_err();
         assert!(format!("{err:?}").contains("worktree_namespace"), "{err:?}");
-        std::fs::write(&local, "worktree_namespace = \"\"\n").unwrap();
-        assert!(namespace_from_path(&path).is_err());
-        assert!(namespace_from_path(&worktrees[0].join("web/pitchfork.toml")).is_err());
+        // So is a rule with nothing usable in it, including for a subdirectory
+        // project, whose own name must not stand in for it.
+        for rule in ["", "---", " . ", "中文"] {
+            std::fs::write(&local, format!("worktree_namespace = \"{rule}\"\n")).unwrap();
+            for dir in [worktrees[0].clone(), worktrees[0].join("web")] {
+                let result = namespace_from_path(&dir.join("pitchfork.toml"));
+                assert!(result.is_err(), "{rule:?} in {}: {result:?}", dir.display());
+            }
+        }
 
         // An explicit namespace wins.
         std::fs::write(&local, "namespace = \"custom\"\n").unwrap();
