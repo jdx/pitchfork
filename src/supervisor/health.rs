@@ -16,7 +16,7 @@ use crate::daemon_status::DaemonStatus;
 use crate::env;
 use crate::procs::PROCS;
 use crate::settings::settings;
-use crate::supervisor::lifecycle::spawn_cmd_probe;
+use crate::supervisor::lifecycle::{MiseWrap, spawn_cmd_probe};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -428,6 +428,13 @@ async fn health_cmd_probe(id: &DaemonId, daemon: &Daemon, cmd: &HealthCmd) -> bo
         daemon.env.as_ref(),
         &daemon.resolved_port,
         false,
+        MiseWrap::resolve(
+            id,
+            daemon.mise,
+            daemon.mise_bin.as_deref(),
+            daemon.user.as_deref(),
+        )
+        .as_ref(),
     );
     let timeout = effective_cmd_timeout(cmd);
     match tokio::time::timeout(timeout, probe.result_rx).await {

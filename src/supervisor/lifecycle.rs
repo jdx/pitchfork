@@ -195,6 +195,83 @@ fn apply_runtime_env(
     }
 }
 
+/// The `mise x` wrapping of a daemon's `run`, which its `ready_cmd`,
+/// `health_cmd` and hooks get too, so they find the same tools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MiseWrap {
+    bin: std::path::PathBuf,
+    /// The user the daemon runs as. mise reads the project's configuration and
+    /// installs its tools, so a wrapped command runs as that user too.
+    #[cfg(unix)]
+    identity: RunIdentity,
+}
+
+impl MiseWrap {
+    /// The wrapping for a daemon acted on from its settings, or `None` when it
+    /// does not use mise, mise is not found, or its user cannot be resolved.
+    pub(crate) fn resolve(
+        id: &DaemonId,
+        mise: Option<bool>,
+        project_mise_bin: Option<&std::path::Path>,
+        user: Option<&str>,
+    ) -> Option<Self> {
+        if !mise.unwrap_or(settings().general.mise) {
+            return None;
+        }
+        let bin = settings().resolve_daemon_mise_bin(project_mise_bin)?;
+        #[cfg(unix)]
+        let identity = match resolve_effective_run_identity(user) {
+            Ok(identity) => identity,
+            Err(e) => {
+                warn!("daemon {id}: {e}; running without mise");
+                return None;
+            }
+        };
+        #[cfg(not(unix))]
+        let _ = (id, user);
+        Some(Self {
+            bin,
+            #[cfg(unix)]
+            identity,
+        })
+    }
+}
+
+/// The command for one of a daemon's `ready_cmd`, `health_cmd` or hooks:
+/// `words` are its program and arguments, or those of the shell that runs
+/// `script`. Environment set on the result afterwards wins.
+pub(crate) fn companion_command(
+    words: Vec<String>,
+    script: Option<&str>,
+    mise: Option<&MiseWrap>,
+) -> tokio::process::Command {
+    let Some(mise) = mise else {
+        let (program, args) = launch_command(words, None);
+        let mut command = tokio::process::Command::new(&program);
+        match script {
+            Some(script) => command.shell_script(&program, &args, script),
+            None => command.args(&args),
+        };
+        return command;
+    };
+    let words = match script {
+        Some(script) => mise_shell_words(words, script.to_string(), false),
+        None => words,
+    };
+    let (program, args) = launch_command(words, Some(&mise.bin));
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    #[cfg(unix)]
+    if mise.identity != RunIdentity::Inherit {
+        apply_identity_env(&mut command, &mise.identity);
+        let identity = mise.identity.clone();
+        unsafe {
+            command.pre_exec(move || apply_run_identity(&identity));
+        }
+    }
+    command
+}
+
 /// A probe whose result channel is already closed. The caller treats it the
 /// same as a probe that exited non-zero and respawns it after the
 /// ready_check_interval, preserving the existing retry behaviour.
@@ -217,6 +294,7 @@ fn closed_cmd_probe(error: String) -> CmdProbe {
 /// The probe is started with `kill_on_drop(true)` as a cancellation fallback. The
 /// spawned task waits for the process to exit; if cancellation is requested, it
 /// kills the child and waits for it to reap before reporting the result.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_cmd_probe(
     id: &DaemonId,
     cmd: &RunCommand,
@@ -225,18 +303,17 @@ pub(crate) fn spawn_cmd_probe(
     daemon_env: Option<&IndexMap<String, String>>,
     resolved_ports: &[u16],
     capture_output: bool,
+    mise: Option<&MiseWrap>,
 ) -> CmdProbe {
     let mut command = match cmd {
         // The argv form: the program and its arguments as written, with no
         // shell to reinterpret them, as for a `run` array.
         RunCommand::Argv(argv) => {
-            let Some((program, args)) = argv.split_first().filter(|(p, _)| !p.is_empty()) else {
+            if argv.first().is_none_or(|p| p.is_empty()) {
                 warn!("daemon {id}: ready_cmd array has no program to run");
                 return closed_cmd_probe("the array has no program to run".to_string());
-            };
-            let mut c = tokio::process::Command::new(program);
-            c.args(args);
-            c
+            }
+            companion_command(argv.clone(), None, mise)
         }
         // Use the same shell as daemon run and hooks. A probe is not worth
         // failing the daemon over, so an unparseable setting degrades to the
@@ -244,15 +321,13 @@ pub(crate) fn spawn_cmd_probe(
         // already rejected the start by then, so this only fires for a daemon
         // whose settings changed under it.
         RunCommand::Shell(cmd) => match resolve_shell() {
-            Ok(parts) => {
-                let (program, args) = parts.split_first().unwrap();
-                let mut c = tokio::process::Command::new(program);
-                c.shell_script(program, args, cmd);
-                c
-            }
+            Ok(parts) => companion_command(parts, Some(cmd), mise),
             Err(e) => {
                 warn!("daemon {id}: {e}; using the platform shell for this probe");
-                Shell::default_for_platform().command(cmd)
+                let shell = Shell::default_for_platform();
+                let mut words = vec![shell.program().to_string()];
+                words.extend(shell.exec_options());
+                companion_command(words, Some(cmd), mise)
             }
         },
     };
@@ -997,7 +1072,13 @@ impl Supervisor {
                                 super::hooks::HookDirs::new(
                                     opts.dir.0.clone(),
                                     opts.watch_base_dir.clone(),
-                                ),
+                                )
+                                .with_mise(MiseWrap::resolve(
+                                    &opts.id,
+                                    opts.mise,
+                                    opts.mise_bin.as_deref(),
+                                    opts.user.as_deref(),
+                                )),
                                 attempt + 1,
                                 opts.env.clone(),
                                 resolved_ports,
@@ -1637,6 +1718,11 @@ impl Supervisor {
                 });
             }
         };
+        let mise_wrap = mise_bin.map(|bin| MiseWrap {
+            bin,
+            #[cfg(unix)]
+            identity: run_identity.clone(),
+        });
         info!("run: spawning daemon {id} with {program} {args:?} {script:?}");
 
         // Allocate PTY if configured
@@ -1956,7 +2042,9 @@ impl Supervisor {
         let ready_cmd = (!opts.oneshot).then(|| opts.ready_cmd.clone()).flatten();
         let daemon_dir = opts.dir.0.clone();
         let hook_dirs =
-            super::hooks::HookDirs::new(daemon_dir.clone(), opts.watch_base_dir.clone());
+            super::hooks::HookDirs::new(daemon_dir.clone(), opts.watch_base_dir.clone())
+                .with_mise(mise_wrap.clone());
+        let probe_mise = mise_wrap;
         let hook_retry_count = opts.retry_count;
         let hook_retry = opts.retry;
         let hook_daemon_env = opts.env.clone();
@@ -2209,6 +2297,7 @@ impl Supervisor {
                     readiness_daemon_env.as_ref(),
                     &readiness_resolved_ports,
                     true,
+                    probe_mise.as_ref(),
                 ));
             }
             // How the latest finished probe failed.
@@ -2686,6 +2775,7 @@ impl Supervisor {
                                 readiness_daemon_env.as_ref(),
                                 &readiness_resolved_ports,
                                 true,
+                                probe_mise.as_ref(),
                             ));
                         }
                         cmd_respawn_delay = None;
@@ -5094,6 +5184,7 @@ mod ready_check_tests {
             None,
             &[],
             false,
+            None,
         );
         let status = probe.result_rx.await.unwrap().unwrap();
         assert!(status.success());
@@ -5121,6 +5212,7 @@ mod ready_check_tests {
             None,
             &[],
             false,
+            None,
         );
         assert!(probe.result_rx.await.unwrap().unwrap().success());
         // Through a shell, the unquoted string would split and expand, and fail.
@@ -5132,6 +5224,7 @@ mod ready_check_tests {
             None,
             &[],
             false,
+            None,
         );
         assert!(!probe.result_rx.await.unwrap().unwrap().success());
         let probe = spawn_cmd_probe(
@@ -5142,6 +5235,7 @@ mod ready_check_tests {
             None,
             &[],
             false,
+            None,
         );
         assert!(!probe.result_rx.await.unwrap().unwrap().success());
     }
@@ -5157,6 +5251,7 @@ mod ready_check_tests {
             None,
             &[],
             true,
+            None,
         );
         let result = (&mut probe.result_rx).await;
         let report = probe.describe_failed(result);
@@ -5179,6 +5274,7 @@ mod ready_check_tests {
             None,
             &[],
             true,
+            None,
         );
         let result = tokio::time::timeout(Duration::from_secs(10), &mut probe.result_rx)
             .await
@@ -5199,6 +5295,7 @@ mod ready_check_tests {
             None,
             &[],
             false,
+            None,
         );
         let CmdProbe {
             cancel_tx,
@@ -5229,6 +5326,7 @@ mod ready_check_tests {
             Some(&daemon_env),
             &[4100, 5100],
             false,
+            None,
         );
         let status = probe.result_rx.await.unwrap().unwrap();
         assert!(status.success());

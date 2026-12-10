@@ -21,6 +21,19 @@ If you configure `general.shell` (or `general.windows_shell` on Windows), that
 shell is used inside `mise x --`.
 Shell expansion, pipes, and compound commands retain their normal behavior.
 
+The daemon's `ready_cmd`, `health_cmd` and [hooks](/guides/lifecycle-hooks) run
+through `mise x --` too, so they find the same tools and environment:
+
+```toml
+[daemons.api]
+run = "node server.js"
+ready_cmd = "node healthcheck.js"
+mise = true
+```
+
+If the supervisor runs as root and the daemon runs as another user, these
+commands run as the daemon's user, as `run` does.
+
 ## Make it the default
 
 In `~/.config/pitchfork/config.toml`:

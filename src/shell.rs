@@ -80,13 +80,6 @@ impl Shell {
         }
     }
 
-    /// Creates a tokio Command configured to run the given command string
-    pub fn command(&self, cmd: &str) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(self.program());
-        command.shell_script(self.program(), &self.exec_options(), cmd);
-        command
-    }
-
     /// Creates a std Command configured to run the given command string
     #[allow(dead_code)] // Available for future use (e.g., spawn commands)
     pub fn std_command(&self, cmd: &str) -> std::process::Command {
@@ -96,7 +89,7 @@ impl Shell {
     }
 
     /// The options that come before the command string: `exec_args` without it.
-    fn exec_options(&self) -> Vec<String> {
+    pub(crate) fn exec_options(&self) -> Vec<String> {
         let mut args = self.exec_args("");
         args.pop();
         args
