@@ -836,6 +836,8 @@ mod tests {
     use crate::daemon::Daemon;
     use crate::daemon_list::NamespaceFilter;
     use crate::daemon_status::DaemonStatus;
+    use crate::tui::ui;
+    use ratatui::{Terminal, backend::TestBackend};
 
     fn daemon(id: DaemonId, status: DaemonStatus, pid: Option<u32>) -> Daemon {
         Daemon {
@@ -843,6 +845,52 @@ mod tests {
             status,
             pid,
             ..Daemon::default()
+        }
+    }
+
+    /// Draw the TUI into a pane and return its lines.
+    fn render(app: &mut App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn click_selects_the_daemon_under_the_pointer() {
+        let theme = crate::tui::theme::resolve("auto", &Default::default()).unwrap();
+        crate::tui::theme::init(theme);
+
+        for (compact, search) in [(false, ""), (false, "d"), (true, ""), (true, "d")] {
+            let mut app = App::new(NamespaceFilter::default());
+            app.compact = compact;
+            app.search_query = search.to_string();
+            app.daemons = (0..30)
+                .map(|i| {
+                    let id = DaemonId::new("proj", &format!("d{i:02}"));
+                    daemon(id, DaemonStatus::Stopped, None)
+                })
+                .collect();
+            app.selected = 29;
+            render(&mut app);
+            assert!(app.table_offset > 0, "the table should be scrolled");
+
+            let rows = app.table_rows_area;
+            for row in [rows.top(), rows.bottom() - 1] {
+                // A draw can move the offset, so read the screen right before clicking
+                let line = render(&mut app)[usize::from(row)].clone();
+                handle_dashboard_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), row)
+                    .unwrap();
+                let name = app.selected_daemon().unwrap().id.name().to_string();
+                assert!(
+                    line.contains(&name),
+                    "compact={compact} search={search:?} clicked {line:?}, selected {name}"
+                );
+            }
         }
     }
 
