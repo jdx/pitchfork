@@ -19,7 +19,8 @@ Example:
     pitchfork tui
     pitchfork tui --namespace frontend
                                     Show only daemons in the 'frontend' namespace
-    pitchfork tui --project         Show only the current project's daemons"
+    pitchfork tui --project         Show only the current project's daemons
+    pitchfork tui --compact         Fit more daemons into a short terminal pane"
 )]
 pub struct Tui {
     /// Only show daemons in this namespace (repeatable for OR logic)
@@ -33,11 +34,19 @@ pub struct Tui {
     /// back to 'global' when no config file is found.
     #[usage(long)]
     project: bool,
+
+    /// Start the table on the first row, for short terminal panes
+    ///
+    /// Drops the title and totals above the table and the key hints below the
+    /// dashboard. The totals move into the table's border title, and `?` lists
+    /// the keys. Set `tui.compact` to make this the default.
+    #[usage(long)]
+    compact: bool,
 }
 
 impl Tui {
     pub async fn run(&self) -> Result<()> {
         let filter = NamespaceFilter::from_flags(&self.namespace, self.project)?;
-        crate::tui::run(filter).await
+        crate::tui::run(filter, self.compact).await
     }
 }

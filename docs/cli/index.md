@@ -58,7 +58,7 @@
 - [`pitchfork supervisor start [-f --force]`](/cli/supervisor/start.md)
 - [`pitchfork supervisor status [--json]`](/cli/supervisor/status.md)
 - [`pitchfork supervisor stop`](/cli/supervisor/stop.md)
-- [`pitchfork tui [--namespace <NAMESPACE>] [--project]`](/cli/tui.md)
+- [`pitchfork tui [FLAGS]`](/cli/tui.md)
 - [`pitchfork wait [FLAGS] [ID]…`](/cli/wait.md)
 
 ## Configuration

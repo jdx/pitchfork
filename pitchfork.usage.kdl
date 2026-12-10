@@ -1343,6 +1343,7 @@ Example:
     pitchfork tui --namespace frontend
                                     Show only daemons in the 'frontend' namespace
     pitchfork tui --project         Show only the current project's daemons
+    pitchfork tui --compact         Fit more daemons into a short terminal pane
 """#
     flag --namespace help="Only show daemons in this namespace (repeatable for OR logic)" var=#true {
         arg <NAMESPACE>
@@ -1352,6 +1353,13 @@ Example:
 Only show daemons in the current project's namespace
 
 The namespace is resolved from the current directory the same way short daemon IDs are: the nearest config file's namespace, falling back to 'global' when no config file is found.
+"""#
+    }
+    flag --compact help="Start the table on the first row, for short terminal panes" {
+        long_help #"""
+Start the table on the first row, for short terminal panes
+
+Drops the title and totals above the table and the key hints below the dashboard. The totals move into the table's border title, and `?` lists the keys. Set `tui.compact` to make this the default.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -1632,6 +1640,9 @@ config {
     }
     prop "tui.message_duration" type="duration" default="3s" help="Status message display duration" long_help="Status message display duration\n\nHow long status messages (like \"Daemon started\") remain visible in the TUI before automatically clearing." {
         env "PITCHFORK_TUI_MESSAGE_DURATION"
+    }
+    prop "tui.compact" type="bool" default=#false help="Compact layout for short terminal panes" long_help="Compact layout for short terminal panes\n\nDrops the title and totals above the daemon table and the key hints below the dashboard. The totals move into the table's border title, and `?` lists the keys. Same as `pitchfork tui --compact`." {
+        env "PITCHFORK_TUI_COMPACT"
     }
     prop "tui.refresh_rate" type="duration" default="2s" help="Daemon list refresh interval" long_help="Daemon list refresh interval\n\nHow often the TUI refreshes the daemon list and status information.\n\nLower values provide more responsive updates but may increase CPU usage, especially with many daemons.\n\n**Recommended values:** - `\"1s\"` - More responsive - `\"2s\"` - Default, balanced - `\"5s\"` - Lower resource usage" {
         env "PITCHFORK_TUI_REFRESH_RATE"

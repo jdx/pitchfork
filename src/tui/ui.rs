@@ -37,6 +37,29 @@ fn truncate_path_end(s: &str, max_chars: usize) -> String {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(Block::default().style(theme().background), f.area());
+    if app.compact {
+        draw_compact(f, app);
+    } else {
+        draw_full(f, app);
+    }
+
+    // Draw overlays
+    match app.view {
+        View::Help => draw_help_overlay(f, app),
+        View::Confirm => draw_confirm_overlay(f, app),
+        View::Details => draw_details_overlay(f, app),
+        View::ConfigEditor => draw_config_editor_overlay(f, app),
+        View::ConfigFileSelect => draw_file_select_overlay(f, app),
+        _ => {}
+    }
+
+    // Draw loading indicator on top of everything (non-blocking)
+    if app.loading_text.is_some() {
+        draw_loading_overlay(f, app);
+    }
+}
+
+fn draw_full(f: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -53,21 +76,57 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_main(f, chunks[2], app);
     draw_message_bar(f, chunks[3], app);
     draw_footer(f, chunks[4], app);
+}
 
-    // Draw overlays
-    match app.view {
-        View::Help => draw_help_overlay(f),
-        View::Confirm => draw_confirm_overlay(f, app),
-        View::Details => draw_details_overlay(f, app),
-        View::ConfigEditor => draw_config_editor_overlay(f, app),
-        View::ConfigFileSelect => draw_file_select_overlay(f, app),
-        _ => {}
-    }
+/// Layout for short panes: the main content starts on the first row.
+fn draw_compact(f: &mut Frame, app: &mut App) {
+    // The dashboard lists its keys under `?`. Other views have no help key, so
+    // they keep their one-line hints.
+    let footer_height = match app.view {
+        View::Dashboard | View::Help | View::Confirm => 0,
+        _ => 1,
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(footer_height)])
+        .split(f.area());
 
-    // Draw loading indicator on top of everything (non-blocking)
-    if app.loading_text.is_some() {
-        draw_loading_overlay(f, app);
+    draw_main(f, chunks[0], app);
+    draw_footer(f, chunks[1], app);
+
+    // Draw messages over the bottom border so they never take a table row
+    if let Some(msg) = &app.message {
+        let area = chunks[0];
+        let text = format!(" {msg} ");
+        let width = u16::try_from(Line::from(text.as_str()).width())
+            .unwrap_or(u16::MAX)
+            .min(area.width.saturating_sub(2));
+        let message_area = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.bottom().saturating_sub(1),
+            width,
+            height: area.height.min(1),
+        };
+        f.render_widget(
+            Paragraph::new(text).style(Style::default().fg(theme().green)),
+            message_area,
+        );
     }
+}
+
+/// Daemon totals for the compact layout's table title, skipping zero counts.
+fn compact_totals(app: &App) -> String {
+    let (_, running, stopped, errored, available) = app.stats();
+    [
+        (running, "running"),
+        (errored, "errored"),
+        (stopped, "stopped"),
+        (available, "available"),
+    ]
+    .iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!(" · {count} {label}"))
+    .collect()
 }
 
 fn draw_header(f: &mut Frame, area: Rect) {
@@ -139,7 +198,7 @@ fn draw_main(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn draw_daemon_table(f: &mut Frame, area: Rect, app: &App) {
+fn draw_daemon_table(f: &mut Frame, area: Rect, app: &mut App) {
     // Split area for search bar (if active or has query) and table
     let (search_area, table_area) = if app.search_active || !app.search_query.is_empty() {
         let chunks = Layout::default()
@@ -156,6 +215,7 @@ fn draw_daemon_table(f: &mut Frame, area: Rect, app: &App) {
         draw_search_bar(f, search_area, app);
     }
 
+    app.table_rows_area = Rect::default();
     let filtered = app.filtered_daemons();
 
     if filtered.is_empty() {
@@ -360,6 +420,9 @@ fn draw_daemon_table(f: &mut Frame, area: Rect, app: &App) {
     if let Some(ns) = shared_namespace {
         title = format!("{} — {ns} ", title.trim_end());
     }
+    if app.compact {
+        title = format!("{}{} ", title.trim_end(), compact_totals(app));
+    }
 
     let table = Table::new(rows, widths).header(header).block(
         Block::default()
@@ -396,6 +459,15 @@ fn draw_daemon_table(f: &mut Frame, area: Rect, app: &App) {
             &mut scrollbar_state,
         );
     }
+
+    // Rows sit inside the borders, below the column header
+    app.table_rows_area = Rect {
+        x: table_area.x,
+        y: table_area.y.saturating_add(2),
+        width: table_area.width,
+        height: table_area.height.saturating_sub(3),
+    };
+    app.table_offset = table_state.offset();
 }
 
 fn draw_search_bar(f: &mut Frame, area: Rect, app: &App) {
@@ -1332,8 +1404,13 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(footer, area);
 }
 
-fn draw_help_overlay(f: &mut Frame) {
-    let area = centered_rect(60, 70, f.area());
+fn draw_help_overlay(f: &mut Frame, app: &mut App) {
+    // A short pane has no room for margins around the help
+    let area = if app.compact {
+        f.area()
+    } else {
+        centered_rect(60, 70, f.area())
+    };
 
     // Clear the background
     f.render_widget(Clear, area);
@@ -1417,10 +1494,21 @@ fn draw_help_overlay(f: &mut Frame) {
         Line::from("  q / Esc     Return to dashboard"),
     ];
 
+    let max_scroll = u16::try_from(help_text.len())
+        .unwrap_or(u16::MAX)
+        .saturating_sub(area.height.saturating_sub(2));
+    app.help_scroll = app.help_scroll.min(max_scroll);
+    let title = if max_scroll > 0 {
+        " Help — j/k:scroll  q:close "
+    } else {
+        " Help "
+    };
+
     let help = Paragraph::new(help_text)
+        .scroll((app.help_scroll, 0))
         .block(
             Block::default()
-                .title(" Help ")
+                .title(title)
                 .title_style(Style::default().fg(theme().orange).bold())
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme().red)),
@@ -1431,14 +1519,18 @@ fn draw_help_overlay(f: &mut Frame) {
 }
 
 fn draw_loading_overlay(f: &mut Frame, app: &App) {
-    let area = centered_rect(40, 20, f.area());
+    let mut area = centered_rect(40, 20, f.area());
+    if app.compact {
+        area.height = f.area().height.min(3);
+        area.y = f.area().y + (f.area().height - area.height) / 2;
+    }
 
     // Clear the background
     f.render_widget(Clear, area);
 
     let text = app.loading_text.as_deref().unwrap_or("Loading...");
 
-    let content = vec![
+    let mut content = vec![
         Line::from(""),
         Line::from(vec![Span::styled(
             text,
@@ -1446,6 +1538,10 @@ fn draw_loading_overlay(f: &mut Frame, app: &App) {
         )]),
         Line::from(""),
     ];
+
+    if app.compact {
+        content.remove(0);
+    }
 
     let loading = Paragraph::new(content)
         .alignment(Alignment::Center)
@@ -1460,7 +1556,12 @@ fn draw_loading_overlay(f: &mut Frame, app: &App) {
 }
 
 fn draw_confirm_overlay(f: &mut Frame, app: &App) {
-    let area = centered_rect(50, 30, f.area());
+    let mut area = centered_rect(50, 30, f.area());
+    if app.compact {
+        // A percentage of a short pane would cut off the y/n hint
+        area.height = f.area().height.min(5);
+        area.y = f.area().y + (f.area().height - area.height) / 2;
+    }
 
     // Clear the background
     f.render_widget(Clear, area);
@@ -1483,7 +1584,7 @@ fn draw_confirm_overlay(f: &mut Frame, app: &App) {
         None => ("Unknown", "unknown".to_string()),
     };
 
-    let text = vec![
+    let mut text = vec![
         Line::from(""),
         Line::from(vec![
             Span::styled(action_text, Style::default().fg(theme().orange).bold()),
@@ -1504,6 +1605,12 @@ fn draw_confirm_overlay(f: &mut Frame, app: &App) {
             Span::raw(" to cancel"),
         ]),
     ];
+
+    if app.compact {
+        // Keep just the question, a spacer and the keys
+        text.remove(3);
+        text.remove(0);
+    }
 
     let confirm = Paragraph::new(text)
         .alignment(Alignment::Center)
@@ -2130,4 +2237,102 @@ fn draw_file_select_overlay(f: &mut Frame, app: &App) {
         .style(theme().overlay);
 
     f.render_widget(popup, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::Daemon;
+    use crate::daemon_list::NamespaceFilter;
+    use ratatui::backend::TestBackend;
+
+    /// A compact app with `count` running daemons in one namespace.
+    fn compact_app(count: usize) -> App {
+        theme_init();
+        let mut app = App::new(NamespaceFilter::default());
+        app.compact = true;
+        app.daemons = (0..count)
+            .map(|i| Daemon {
+                id: DaemonId::parse(&format!("proj/d{i:02}")).unwrap(),
+                status: DaemonStatus::Running,
+                ..Default::default()
+            })
+            .collect();
+        app
+    }
+
+    fn theme_init() {
+        let theme = crate::tui::theme::resolve("auto", &Default::default()).unwrap();
+        crate::tui::theme::init(theme);
+    }
+
+    /// Draw into a pane of the given height and return its lines.
+    fn render(app: &mut App, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn compact_fits_eight_daemons_in_a_fifteen_row_pane() {
+        let mut app = compact_app(8);
+        let lines = render(&mut app, 15);
+        assert!(
+            lines[0].contains("Daemons — proj · 8 running"),
+            "{lines:#?}"
+        );
+        assert!(lines[2].contains("d00"), "{lines:#?}");
+        assert!(lines[9].contains("d07"), "{lines:#?}");
+        let screen = lines.join("\n");
+        assert!(!screen.contains("pitchfork"), "{screen}");
+        assert!(!screen.contains("?:help"), "{screen}");
+        assert_eq!(app.table_rows_area.y, 2);
+    }
+
+    #[test]
+    fn compact_message_does_not_take_a_row() {
+        let mut app = compact_app(1);
+        app.message = Some("Stopped proj/d00".to_string());
+        let lines = render(&mut app, 8);
+        assert!(lines[7].contains("└"), "{lines:#?}");
+        assert!(lines[7].contains(" Stopped proj/d00 "), "{lines:#?}");
+    }
+
+    #[test]
+    fn compact_confirm_overlay_keeps_its_keys_in_a_short_pane() {
+        let mut app = compact_app(1);
+        let id = app.daemons[0].id.clone();
+        app.confirm_action(PendingAction::Stop(id));
+        let screen = render(&mut app, 8).join("\n");
+        assert!(screen.contains("Stop daemon 'proj/d00'?"), "{screen}");
+        assert!(screen.contains("to confirm"), "{screen}");
+    }
+
+    #[test]
+    fn compact_help_scrolls_to_the_end() {
+        let mut app = compact_app(1);
+        app.show_help();
+        let top = render(&mut app, 15).join("\n");
+        assert!(top.contains("Keyboard Shortcuts"), "{top}");
+        app.help_scroll = u16::MAX;
+        let bottom = render(&mut app, 15).join("\n");
+        assert!(bottom.contains("Return to dashboard"), "{bottom}");
+        assert!(app.help_scroll < u16::MAX);
+    }
+
+    #[test]
+    fn clicked_rows_follow_the_scroll_offset() {
+        let mut app = compact_app(20);
+        app.selected = 19;
+        let lines = render(&mut app, 10);
+        let first = format!("d{:02}", app.table_offset);
+        assert!(app.table_offset > 0);
+        let row = usize::from(app.table_rows_area.y);
+        assert!(lines[row].contains(&first), "{lines:#?}");
+    }
 }

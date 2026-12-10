@@ -48,6 +48,14 @@ pub fn handle_event(app: &mut App) -> Result<Option<Action>> {
             match app.view {
                 View::Dashboard => handle_dashboard_mouse(app, mouse.kind, mouse.row),
                 View::Logs => handle_logs_mouse(app, mouse.kind),
+                View::Help if mouse.kind == MouseEventKind::ScrollDown => {
+                    app.help_scroll = app.help_scroll.saturating_add(1);
+                    Ok(None)
+                }
+                View::Help if mouse.kind == MouseEventKind::ScrollUp => {
+                    app.help_scroll = app.help_scroll.saturating_sub(1);
+                    Ok(None)
+                }
                 View::Help | View::Details => {
                     // Click anywhere to close overlays
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -605,6 +613,14 @@ fn handle_help_event(app: &mut App, key: KeyCode) -> Result<Option<Action>> {
             app.back_to_dashboard();
             Ok(None)
         }
+        KeyCode::Char('j') | KeyCode::Down => {
+            app.help_scroll = app.help_scroll.saturating_add(1);
+            Ok(None)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.help_scroll = app.help_scroll.saturating_sub(1);
+            Ok(None)
+        }
         _ => Ok(None),
     }
 }
@@ -633,10 +649,9 @@ fn handle_dashboard_mouse(app: &mut App, kind: MouseEventKind, row: u16) -> Resu
     match kind {
         MouseEventKind::Down(MouseButton::Left) => {
             // Calculate which daemon was clicked
-            // Table starts at row 6 (header=3, stats=3) + 2 for table header/border
-            let table_start = 8_u16;
-            if row >= table_start {
-                let clicked_index = (row - table_start) as usize;
+            let rows = app.table_rows_area;
+            if row >= rows.top() && row < rows.bottom() {
+                let clicked_index = app.table_offset + (row - rows.top()) as usize;
                 let filtered_count = app.filtered_daemons().len();
                 if clicked_index < filtered_count {
                     app.selected = clicked_index;

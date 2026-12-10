@@ -1079,6 +1079,14 @@ pub struct SettingsTui {
     )]
     pub message_duration: String,
 
+    /// Compact layout for short terminal panes
+    ///
+    /// Drops the title and totals above the daemon table and the key hints below
+    /// the dashboard. The totals move into the table's border title, and `?` lists
+    /// the keys. Same as `pitchfork tui --compact`.
+    #[usage(env = "PITCHFORK_TUI_COMPACT", default = false)]
+    pub compact: bool,
+
     /// Daemon list refresh interval
     ///
     /// How often the TUI refreshes the daemon list and status information.
@@ -2154,6 +2162,8 @@ settings_partial! {
     SettingsTuiPartial {
         /// Status message display duration
         message_duration: String,
+        /// Compact layout for short terminal panes
+        compact: bool,
         /// Daemon list refresh interval
         refresh_rate: String,
         /// Number of stat samples to keep for graphs
@@ -2524,8 +2534,8 @@ mod tests {
             .collect();
         // 75 before either change, plus `supervisor.oneshot_timeout` from main,
         // `proxy.dns` / `proxy.dns_port`, `proxy.idle_timeout`, `boot.executable`, `tui.theme`, `tui.light_theme`, `tui.dark_theme`,
-        // and `web.tls_cert` / `web.tls_key`.
-        assert_eq!(keys.len(), 85, "{keys:?}");
+        // `web.tls_cert` / `web.tls_key`, and `tui.compact`.
+        assert_eq!(keys.len(), 86, "{keys:?}");
         assert!(keys.contains(&"web.tls_cert"));
         assert!(keys.contains(&"web.tls_key"));
         assert!(keys.contains(&"boot.executable"));
