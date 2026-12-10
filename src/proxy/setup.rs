@@ -454,6 +454,12 @@ fn resolved_dropin(tld: &str, dns_port: u16) -> String {
 /// `target` is the address the proxy answers on. Its family decides the rule's:
 /// with `proxy.host = "::1"` the resolver answers AAAA only, so clients connect
 /// over IPv6 and an `inet` rule would never see them.
+///
+/// The `no rdr` line exempts the proxy's own packets. Without it, XNU pf also
+/// matches the `rdr pass` in reverse on the replies to a connection made
+/// straight to `proxy_port`, rewriting their source to `standard_port` so the
+/// client never completes the handshake. Translation rules are first match, so
+/// it has to come before the `rdr`.
 fn pf_anchor_rules(standard_port: u16, proxy_port: u16, target: &str) -> String {
     let family = if target.contains(':') {
         "inet6"
@@ -462,6 +468,7 @@ fn pf_anchor_rules(standard_port: u16, proxy_port: u16, target: &str) -> String 
     };
     format!(
         "{OWNED_HEADER}\n\
+         no rdr on lo0 {family} proto tcp from {target} port {proxy_port} to any\n\
          rdr pass on lo0 {family} proto tcp from any to any port {standard_port} -> {target} port {proxy_port}\n"
     )
 }
@@ -3219,6 +3226,20 @@ mod tests {
         let mut plain = c.clone();
         plain.https = false;
         assert!(!plan(&plain).needs_sudo());
+    }
+
+    #[test]
+    fn the_pf_anchor_exempts_the_proxys_replies_from_the_redirect() {
+        for (target, family) in [("127.0.0.1", "inet"), ("::1", "inet6")] {
+            assert_eq!(
+                pf_anchor_rules(443, 8443, target),
+                format!(
+                    "{OWNED_HEADER}\n\
+                     no rdr on lo0 {family} proto tcp from {target} port 8443 to any\n\
+                     rdr pass on lo0 {family} proto tcp from any to any port 443 -> {target} port 8443\n"
+                )
+            );
+        }
     }
 
     #[test]
