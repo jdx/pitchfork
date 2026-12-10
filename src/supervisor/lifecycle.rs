@@ -1863,6 +1863,9 @@ impl Supervisor {
             (Some(p), Some(guard)) => (p, guard),
             _ => {
                 warn!("Daemon {id} exited before PID could be captured");
+                // Startup will never publish a record. Let the sink finish
+                // handling any pending status update before waiting for logs.
+                drop(output_relay);
                 // Unlike a daemon that never started, this one ran and may have
                 // said why it gave up, and its output is the only diagnosis
                 // available. Its write end is already closed, so the sink is on

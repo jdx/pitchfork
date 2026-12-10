@@ -34,10 +34,12 @@ use crate::daemon_status::DaemonStatus;
 use crate::inherited_fds::CloseInheritedFds;
 use crate::log_store::LogStore;
 use crate::shell::HideConsoleWindow;
+use crate::state_file::StateFile;
 use crate::supervisor::SUPERVISOR;
 use miette::IntoDiagnostic;
+use std::collections::HashMap;
 use std::io::PipeReader;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 
 /// Whether `opts` describes a daemon whose output can be captured by a sink.
 ///
@@ -126,10 +128,6 @@ struct Attempt {
     state_published: watch::Receiver<bool>,
 }
 
-async fn wait_for_state_published(mut published: watch::Receiver<bool>) -> bool {
-    published.wait_for(|ready| *ready).await.is_ok()
-}
-
 /// Whether `token` belongs to the newest start attempt of `id`.
 ///
 /// A daemon this supervisor never started — one adopted after a supervisor
@@ -153,6 +151,15 @@ pub(crate) async fn deliver_program_status(
     token: u64,
     status: Option<crate::program_status::ProgramStatus>,
 ) {
+    deliver_program_status_to(&SUPERVISOR.state_file, id, token, status).await;
+}
+
+async fn deliver_program_status_to(
+    state_file: &Mutex<StateFile>,
+    id: &DaemonId,
+    token: u64,
+    status: Option<crate::program_status::ProgramStatus>,
+) {
     let state_published = {
         let attempts = CURRENT_ATTEMPT
             .lock()
@@ -168,12 +175,12 @@ pub(crate) async fn deliver_program_status(
     // A child can report before its own Running record is written. Do not
     // apply its update to the previous record or discard it if none exists.
     // If the start fails before the upsert, the sender drops and we stop.
-    if let Some(published) = state_published
-        && !wait_for_state_published(published).await
+    if let Some(mut published) = state_published
+        && published.wait_for(|ready| *ready).await.is_err()
     {
         return;
     }
-    let mut state_file = SUPERVISOR.state_file.lock().await;
+    let mut state_file = state_file.lock().await;
     if !is_current_attempt(id, token) {
         debug!("dropping program status reported for {id} by a sink from an earlier start attempt");
         return;
@@ -209,19 +216,30 @@ pub(crate) struct Relay {
 /// nothing waiting on readiness, and a sink that outlives it — one still
 /// draining a daemon's last output — must not be able to deliver into a channel
 /// belonging to a later run of the same daemon.
-pub(crate) struct OutputRelay {
+pub(crate) struct OutputRelay<'a> {
     id: DaemonId,
     token: u64,
     state_published: watch::Sender<bool>,
+    sink_output: &'a std::sync::Mutex<HashMap<DaemonId, Relay>>,
 }
 
-impl OutputRelay {
+impl OutputRelay<'static> {
     /// Route lines reported for `id` under the returned token into `tx`, until
     /// this guard is dropped.
     ///
     /// Registered before the sink is started, so a match found in the daemon's
     /// very first line still has somewhere to go.
     pub(crate) fn register(
+        id: &DaemonId,
+        tx: tokio::sync::mpsc::Sender<super::OutputLine>,
+    ) -> Self {
+        Self::register_in(&SUPERVISOR.sink_output, id, tx)
+    }
+}
+
+impl<'a> OutputRelay<'a> {
+    fn register_in(
+        sink_output: &'a std::sync::Mutex<HashMap<DaemonId, Relay>>,
         id: &DaemonId,
         tx: tokio::sync::mpsc::Sender<super::OutputLine>,
     ) -> Self {
@@ -237,8 +255,7 @@ impl OutputRelay {
                     state_published: receiver,
                 },
             );
-        SUPERVISOR
-            .sink_output
+        sink_output
             .lock()
             .expect("sink_output lock poisoned")
             .insert(id.clone(), Relay { token, tx });
@@ -246,6 +263,7 @@ impl OutputRelay {
             id: id.clone(),
             token,
             state_published,
+            sink_output,
         }
     }
 
@@ -260,12 +278,9 @@ impl OutputRelay {
     }
 }
 
-impl Drop for OutputRelay {
+impl Drop for OutputRelay<'_> {
     fn drop(&mut self) {
-        let mut relays = SUPERVISOR
-            .sink_output
-            .lock()
-            .expect("sink_output lock poisoned");
+        let mut relays = self.sink_output.lock().expect("sink_output lock poisoned");
         // Only withdraw this registration, never a successor's. A retry
         // registers the next attempt's channel as soon as the previous attempt
         // reports failure, which can be before that attempt's monitoring task
@@ -581,31 +596,111 @@ impl SinkPipe {
 
 #[cfg(test)]
 mod tests {
-    use super::wait_for_state_published;
+    use super::{OutputRelay, deliver_program_status_to};
+    use crate::daemon::Daemon;
+    use crate::daemon_id::DaemonId;
+    use crate::daemon_status::DaemonStatus;
+    use crate::program_status::{ProgramState, ProgramStatus};
+    use crate::state_file::StateFile;
+    use std::collections::HashMap;
     use std::time::Duration;
-    use tokio::sync::watch;
+    use tokio::sync::{Mutex, mpsc};
 
-    #[tokio::test]
-    async fn early_status_waits_until_daemon_state_is_published() {
-        let (publisher, receiver) = watch::channel(false);
-        let status = wait_for_state_published(receiver.clone());
-        tokio::pin!(status);
-        assert!(
-            tokio::time::timeout(Duration::ZERO, &mut status)
-                .await
-                .is_err()
-        );
-        publisher.send_replace(true);
-        assert!(status.await);
-        drop(publisher);
-        // The sink may still be draining a finished daemon's output.
-        assert!(wait_for_state_published(receiver).await);
+    fn report(state: ProgramState) -> ProgramStatus {
+        ProgramStatus {
+            state,
+            progress: None,
+            msg: None,
+        }
     }
 
     #[tokio::test]
-    async fn early_status_drops_when_start_never_publishes_state() {
-        let (publisher, receiver) = watch::channel(false);
-        drop(publisher);
-        assert!(!wait_for_state_published(receiver).await);
+    async fn early_status_reaches_the_published_record() {
+        let id = DaemonId::new("status-test", "published");
+        let dir = tempfile::tempdir().unwrap();
+        let state = Mutex::new(StateFile::new(dir.path().join("state.toml")));
+        let sink = std::sync::Mutex::new(HashMap::new());
+        let (tx, _rx) = mpsc::channel(1);
+        let relay = OutputRelay::register_in(&sink, &id, tx);
+        let token = relay.token();
+        let expected = report(ProgramState::Done);
+        let delivery = deliver_program_status_to(&state, &id, token, Some(expected.clone()));
+        tokio::pin!(delivery);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut delivery)
+                .await
+                .is_err()
+        );
+        assert!(!state.lock().await.daemons.contains_key(&id));
+
+        state.lock().await.daemons.insert(
+            id.clone(),
+            Daemon {
+                id: id.clone(),
+                status: DaemonStatus::Running,
+                ..Daemon::default()
+            },
+        );
+        relay.mark_state_published();
+        tokio::time::timeout(Duration::from_secs(1), delivery)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().await.daemons[&id].program_status,
+            Some(expected)
+        );
+
+        // The same sink can still publish its final report while draining
+        // after successful startup and after the relay has been dropped.
+        drop(relay);
+        state.lock().await.daemons.get_mut(&id).unwrap().status = DaemonStatus::Stopped;
+        let terminal = report(ProgramState::Error);
+        deliver_program_status_to(&state, &id, token, Some(terminal.clone())).await;
+        assert_eq!(
+            state.lock().await.daemons[&id].program_status,
+            Some(terminal)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_start_leaves_the_previous_record_unchanged() {
+        let id = DaemonId::new("status-test", "unpublished");
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = StateFile::new(dir.path().join("state.toml"));
+        let previous = report(ProgramState::Done);
+        state.daemons.insert(
+            id.clone(),
+            Daemon {
+                id: id.clone(),
+                status: DaemonStatus::Stopped,
+                program_status: Some(previous.clone()),
+                ..Daemon::default()
+            },
+        );
+        let state = Mutex::new(state);
+        let sink = std::sync::Mutex::new(HashMap::new());
+        let (tx, _rx) = mpsc::channel(1);
+        let relay = OutputRelay::register_in(&sink, &id, tx);
+        let delivery = deliver_program_status_to(
+            &state,
+            &id,
+            relay.token(),
+            Some(report(ProgramState::Error)),
+        );
+        tokio::pin!(delivery);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut delivery)
+                .await
+                .is_err()
+        );
+
+        drop(relay);
+        tokio::time::timeout(Duration::from_secs(1), delivery)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().await.daemons[&id].program_status,
+            Some(previous)
+        );
     }
 }
