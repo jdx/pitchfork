@@ -1657,7 +1657,12 @@ mod tests {
         );
         assert_eq!(served(&registry, "shop-main.shop", false).unwrap().1, "web");
         let pt = PitchforkToml::all_merged_from(&root).unwrap();
-        let (id, config) = pt.daemons.iter().next().unwrap();
+        // The merge includes any global daemons, so pick this project's by name.
+        let (id, config) = pt
+            .daemons
+            .iter()
+            .find(|(id, _)| id.name() == "web")
+            .unwrap();
         assert_eq!(
             auto_host_for_daemon(id, config).as_deref(),
             Some("shop-main.shop")
