@@ -87,7 +87,7 @@ Qualified IDs are parsed directly even without a local `pitchfork.toml`. A name 
 
 Pitchfork supports Git worktrees out of the box — no extra configuration required.
 
-Namespaces are derived from the directory a project config lives in, and every worktree is a separate directory. Worktrees with distinct directory names therefore get distinct namespaces. Worktrees with the same final directory name need explicit namespace overrides to avoid collisions.
+Namespaces are derived from the directory a project config lives in, and every worktree is a separate directory. Worktrees with distinct directory names therefore get distinct namespaces. Worktrees with the same final directory name need a `worktree_namespace` rule or explicit namespace overrides to avoid collisions.
 
 When the config lives in a subdirectory of the repository, that subdirectory has the same name in every worktree. In a linked worktree, pitchfork prefixes its derived namespace with the worktree's directory name, so each worktree still gets its own namespace without any extra file:
 
@@ -108,6 +108,16 @@ pitchfork status api          # myapp/api, unaffected by the worktree
 Daemons started in a worktree run with the worktree directory as their working directory, and supervisor background tasks (cron scheduling, boot_start, file watching) automatically discover daemons defined in every worktree of a repository.
 
 This automatic discovery (and worktree-aware proxy slug routing) is controlled by the `general.worktree` setting, which is enabled by default. Set it to `false` to disable all worktree/workspace discovery; only the main project directory is then used.
+
+Worktrees that share a directory name, as Codex creates them
+(`~/.codex/worktrees/abc1/my-app`, `~/.codex/worktrees/def2/my-app`), can be told
+apart by one committed
+[`worktree_namespace`](/reference/configuration#top-level-worktree-namespace-optional)
+rule:
+
+```toml
+worktree_namespace = "{{ worktree.name }}-{{ worktree.parent }}"
+```
 
 With the proxy enabled, project daemons with a `port` also get a hostname:
 `<daemon>.<project>.<tld>` in the primary checkout and

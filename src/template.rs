@@ -716,6 +716,23 @@ pub fn render_worktree_label(
     template: &str,
     worktree: &std::path::Path,
 ) -> tera::TeraResult<String> {
+    render_worktree_template("worktree_label", template, worktree)
+}
+
+/// Render a `worktree_namespace`, which sees the same variables as
+/// `worktree_label` for the same reason.
+pub fn render_worktree_namespace(
+    template: &str,
+    worktree: &std::path::Path,
+) -> tera::TeraResult<String> {
+    render_worktree_template("worktree_namespace", template, worktree)
+}
+
+fn render_worktree_template(
+    key: &str,
+    template: &str,
+    worktree: &std::path::Path,
+) -> tera::TeraResult<String> {
     let name = |p: &std::path::Path| {
         p.file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -728,8 +745,8 @@ pub fn render_worktree_label(
     let mut ctx = tera::Context::new();
     ctx.insert("worktree", &wt);
     let mut tera = new_tera();
-    tera.add_raw_template("worktree_label", template)?;
-    tera.render("worktree_label", &ctx)
+    tera.add_raw_template(key, template)?;
+    tera.render(key, &ctx)
 }
 
 fn contains_template_syntax(template: &str) -> bool {
