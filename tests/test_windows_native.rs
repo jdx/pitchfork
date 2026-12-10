@@ -447,10 +447,28 @@ mise = true
             shell = toml::Value::String(shell.to_string()),
         ));
         test.success(&["start", "demo", "--quiet"]);
-        let logs = text(&test.success(&["logs", "demo", "-n", "20"]));
-        assert!(logs.contains("first=[\"a b & c\"]"), "{shell}: {logs}");
-        assert!(logs.contains("second=[]"), "{shell}: {logs}");
         assert_eq!(test.status("demo")["status"], "completed");
+        // A successful oneshot may return before its separate log sink has
+        // committed the output. Wait for the two lines, not just the process.
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let output = output_with_deadline(
+                test.command(&["logs", "demo", "-n", "20"]),
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .unwrap_or_else(|error| panic!("{shell}: {error}\n{}", test.supervisor_log()));
+            let logs = text(&output);
+            assert!(output.status.success(), "{shell}: {logs}");
+            if logs.contains("first=[\"a b & c\"]") && logs.contains("second=[]") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{shell}: expected quoted first argument and empty second argument, got:\n{logs}\n{}",
+                test.supervisor_log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
