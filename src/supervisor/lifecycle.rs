@@ -272,6 +272,17 @@ pub(crate) fn companion_command(
     command
 }
 
+/// Put a probe that runs through `mise x` in a job of its own. On Windows mise
+/// starts the command as a child rather than replacing itself with it, so
+/// killing the process pitchfork spawned would leave the command running.
+#[cfg(windows)]
+fn contain_mise_probe(child: &tokio::process::Child) -> Option<crate::win_job::DaemonJob> {
+    let pid = child.id()?;
+    let process = child.raw_handle()? as windows_sys::Win32::Foundation::HANDLE;
+    crate::win_job::contain_spawned(process, pid);
+    crate::win_job::DaemonJob::open(pid, process)
+}
+
 /// A probe whose result channel is already closed. The caller treats it the
 /// same as a probe that exited non-zero and respawns it after the
 /// ready_check_interval, preserving the existing retry behaviour.
@@ -352,6 +363,9 @@ pub(crate) fn spawn_cmd_probe(
         }
     };
 
+    #[cfg(windows)]
+    let job = mise.and_then(|_| contain_mise_probe(&child));
+
     let (output, drain) = capture.map(|capture| capture.drain(&mut child)).unzip();
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -360,6 +374,10 @@ pub(crate) fn spawn_cmd_probe(
         let status = tokio::select! {
             status = child.wait() => status,
             _ = &mut cancel_rx => {
+                #[cfg(windows)]
+                if let Some(job) = &job {
+                    job.terminate();
+                }
                 let mut child = child;
                 let _ = child.kill().await;
                 child.wait().await
@@ -5282,6 +5300,48 @@ mod ready_check_tests {
         let report = probe.describe_failed(result);
         assert!(report.ends_with("last words"), "{report}");
         assert!(report.len() < 600, "{report}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_a_mise_probe_stops_the_command_mise_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let started = temp.path().join("started");
+        let survived = temp.path().join("survived");
+        // Stands in for mise: it runs the command in a child process of its own.
+        let bin = temp.path().join("mise.cmd");
+        std::fs::write(
+            &bin,
+            format!(
+                "@powershell -NoProfile -Command \"New-Item '{}'; Start-Sleep 5; New-Item '{}'\"\r\n",
+                started.display(),
+                survived.display()
+            ),
+        )
+        .unwrap();
+        let probe = spawn_cmd_probe(
+            &DaemonId::new("test", "mise-probe"),
+            &RunCommand::Argv(vec!["unused".to_string()]),
+            temp.path(),
+            0,
+            None,
+            &[],
+            false,
+            Some(&MiseWrap { bin }),
+        );
+
+        time::timeout(Duration::from_secs(30), async {
+            while !started.exists() {
+                time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the command did not start");
+        probe.cancel_tx.send(()).unwrap();
+        let _ = probe.result_rx.await;
+
+        time::sleep(Duration::from_secs(7)).await;
+        assert!(!survived.exists(), "the command outlived its probe");
     }
 
     #[tokio::test]
