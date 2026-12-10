@@ -423,8 +423,12 @@ pub(crate) fn spawn_cmd_probe(
                 status
             }
             _ = &mut cancel_rx => {
+                // `taskkill` is waited for off the async workers, with
+                // `child` held so that the PID it walks from is not reused.
                 #[cfg(windows)]
-                drop(tree.take());
+                if let Some(tree) = tree.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(tree)).await;
+                }
                 let mut child = child;
                 let _ = child.kill().await;
                 child.wait().await
