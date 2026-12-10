@@ -4654,7 +4654,7 @@ fn page_placeholder_response(
         None => escape_html(project),
     };
     let list = if daemons.is_empty() {
-        "<p>No daemon in this checkout has a port configured.</p>".to_string()
+        "<p>No daemon in this checkout has a hostname to list.</p>".to_string()
     } else {
         let items: String = daemons
             .iter()
