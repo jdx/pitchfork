@@ -4299,19 +4299,28 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
         crate::proxy::hostname::HostTarget::ProjectPage { project } => {
             let entry = registry.projects.get(&project);
             ResolveResult::Page {
-                daemons: entry.map(|p| p.primary.labels()).unwrap_or_default(),
+                daemons: entry
+                    .map(|p| {
+                        let labels = p.primary.labels();
+                        labels.iter().map(|l| p.host(None, l)).collect()
+                    })
+                    .unwrap_or_default(),
                 dir: entry.map(|p| p.primary.dir.clone()),
                 project,
                 worktree: None,
             }
         }
         crate::proxy::hostname::HostTarget::WorktreePage { project, worktree } => {
-            let checkout = registry
-                .projects
-                .get(&project)
-                .and_then(|p| p.worktrees.get(&worktree));
+            let entry = registry.projects.get(&project);
+            let checkout = entry.and_then(|p| p.worktrees.get(&worktree));
             ResolveResult::Page {
-                daemons: checkout.map(|c| c.labels()).unwrap_or_default(),
+                daemons: entry
+                    .zip(checkout)
+                    .map(|(p, c)| {
+                        let labels = c.labels();
+                        labels.iter().map(|l| p.host(Some(&worktree), l)).collect()
+                    })
+                    .unwrap_or_default(),
                 dir: checkout.map(|c| c.dir.clone()),
                 project,
                 worktree: Some(worktree),
@@ -4650,23 +4659,14 @@ fn page_placeholder_response(
         Some(wt) => format!("{} · {}", escape_html(project), escape_html(wt)),
         None => escape_html(project),
     };
-    let suffix = match worktree {
-        Some(wt) => format!(
-            "{}.{}.{}",
-            escape_html(wt),
-            escape_html(project),
-            escape_html(tld)
-        ),
-        None => format!("{}.{}", escape_html(project), escape_html(tld)),
-    };
     let list = if daemons.is_empty() {
         "<p>No daemon in this checkout has a port configured.</p>".to_string()
     } else {
         let items: String = daemons
             .iter()
-            .map(|d| {
-                let d = escape_html(d);
-                format!("<li><a href=\"//{d}.{suffix}{port_suffix}\">{d}.{suffix}</a></li>")
+            .map(|host| {
+                let host = format!("{}.{}", escape_html(host), escape_html(tld));
+                format!("<li><a href=\"//{host}{port_suffix}\">{host}</a></li>")
             })
             .collect();
         format!("<p>Daemons here:</p><ul>{items}</ul>")

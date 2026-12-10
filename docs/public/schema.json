@@ -55,6 +55,14 @@
         "$ref": "#/$defs/NamespaceEntryRaw"
       }
     },
+    "primary_label": {
+      "description": "Label the primary git checkout takes in proxy hostnames, as a linked\nworktree takes `worktree_label`: `<daemon>.<label>.<project>.<tld>`.\nUnset by default, and ignored in a linked worktree. A Tera template\nwith the same `worktree.*` variables, naming the primary checkout.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
     "settings": {
       "description": "Settings configuration (merged from all config files).\n\n**Note:** This field exists for serialization round-trips and for\n`PitchforkToml::merge()` to collect per-file overrides.  It is **not**\nconsumed by the global `settings()` singleton, which is populated\nindependently by `Settings::load()` to avoid a circular dependency\nbetween `PitchforkToml` and `Settings`.  Do not rely on mutations to\nthis field being reflected in `settings()`.",
       "$ref": "#/$defs/SettingsPartial",
@@ -981,7 +989,7 @@
       ]
     },
     "ProxyConfig": {
-      "description": "Proxy routing: false = no hostname, true = default hostname, string = daemon label override",
+      "description": "Proxy routing: false = no hostname, true = default hostname, string = daemon label override, \"@\" = the checkout's own address",
       "oneOf": [
         {
           "type": "boolean"
