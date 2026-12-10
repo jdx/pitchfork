@@ -9,8 +9,9 @@ use crate::daemon_id::DaemonId;
 use crate::inherited_fds::CloseInheritedFds;
 use crate::pitchfork_toml::PitchforkToml;
 use crate::settings::resolve_shell;
-use crate::shell::{HideConsoleWindow, ShellScript};
+use crate::shell::HideConsoleWindow;
 use crate::supervisor::SUPERVISOR;
+use crate::supervisor::lifecycle::{MiseWrap, companion_command};
 use crate::{env, pitchfork_toml, template};
 use indexmap::IndexMap;
 use std::collections::HashMap;
@@ -62,6 +63,7 @@ fn get_hook_cmd(
 pub(crate) struct HookDirs {
     run_dir: PathBuf,
     config_root: PathBuf,
+    mise: Option<MiseWrap>,
 }
 
 impl HookDirs {
@@ -73,7 +75,14 @@ impl HookDirs {
         Self {
             run_dir,
             config_root,
+            mise: None,
         }
+    }
+
+    /// The `mise x` wrapping of this run, which its hooks get too.
+    pub(crate) fn with_mise(mut self, mise: Option<MiseWrap>) -> Self {
+        self.mise = mise;
+        self
     }
 
     /// For a daemon acted on from its record rather than from a run's
@@ -98,7 +107,13 @@ impl HookDirs {
                 .flatten()
             }
         };
-        Self::new(run_dir, project_dir)
+        let mise = MiseWrap::resolve(
+            &daemon.id,
+            daemon.mise,
+            daemon.mise_bin.as_deref(),
+            daemon.user.as_deref(),
+        );
+        Self::new(run_dir, project_dir).with_mise(mise)
     }
 }
 
@@ -116,11 +131,9 @@ async fn load_hook_config(daemon_dir: PathBuf) -> Result<PitchforkToml> {
 /// (the same shell used for daemon `run` commands). Returns an error if the
 /// configured shell cannot be parsed, matching daemon startup validation —
 /// callers should log and skip the hook.
-fn hook_command(cmd: &str) -> Result<tokio::process::Command> {
+fn hook_command(cmd: &str, mise: Option<&MiseWrap>) -> Result<tokio::process::Command> {
     let parts = resolve_shell().map_err(|e| miette::miette!(e))?;
-    let (program, args) = parts.split_first().unwrap();
-    let mut command = tokio::process::Command::new(program);
-    command.shell_script(program, args, cmd);
+    let mut command = companion_command(parts, Some(cmd), mise);
     command.hide_console_window().close_inherited_fds();
     Ok(command)
 }
@@ -184,7 +197,7 @@ pub(crate) async fn fire_hook(
 
         info!("firing {hook_type} hook for daemon {daemon_id}: {cmd}");
 
-        let mut command = match hook_command(&cmd) {
+        let mut command = match hook_command(&cmd, dirs.mise.as_ref()) {
             Ok(c) => c,
             Err(e) => {
                 warn!("{hook_type} hook for daemon {daemon_id}: {e}");
@@ -269,7 +282,7 @@ pub(crate) async fn fire_output_hook(
 
         info!("firing on_output hook for daemon {daemon_id}: {cmd}");
 
-        let mut command = match hook_command(&cmd) {
+        let mut command = match hook_command(&cmd, dirs.mise.as_ref()) {
             Ok(c) => c,
             Err(e) => {
                 warn!("on_output hook for daemon {daemon_id}: {e}");
