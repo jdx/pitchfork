@@ -931,6 +931,14 @@ impl ProjectHosts {
         )
     }
 
+    /// The hostnames (without TLD) of a checkout's daemons, leaving out the
+    /// ones too long to route.
+    pub fn daemon_hosts(&self, worktree: Option<&str>, checkout: &CheckoutHosts) -> Vec<String> {
+        let labels = checkout.labels();
+        let hosts = labels.iter().map(|l| self.host(worktree, l));
+        hosts.filter(|h| hostname_fits(h)).collect()
+    }
+
     /// Sorted worktree labels.
     pub fn worktree_labels(&self) -> Vec<String> {
         let mut labels: Vec<String> = self.worktrees.keys().cloned().collect();
@@ -1657,14 +1665,11 @@ mod tests {
         );
         assert_eq!(served(&registry, "shop-main.shop", false).unwrap().1, "web");
         let pt = PitchforkToml::all_merged_from(&root).unwrap();
-        // The merge includes any global daemons, so pick this project's by name.
-        let (id, config) = pt
-            .daemons
-            .iter()
-            .find(|(id, _)| id.name() == "web")
-            .unwrap();
+        // The merge includes any global daemons, so ask for this project's ID.
+        let id = DaemonId::new("shop", "web");
+        let config = &pt.daemons[&id];
         assert_eq!(
-            auto_host_for_daemon(id, config).as_deref(),
+            auto_host_for_daemon(&id, config).as_deref(),
             Some("shop-main.shop")
         );
     }

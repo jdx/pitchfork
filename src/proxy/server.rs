@@ -4300,10 +4300,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
             let entry = registry.projects.get(&project);
             ResolveResult::Page {
                 daemons: entry
-                    .map(|p| {
-                        let labels = p.primary.labels();
-                        labels.iter().map(|l| p.host(None, l)).collect()
-                    })
+                    .map(|p| p.daemon_hosts(None, &p.primary))
                     .unwrap_or_default(),
                 dir: entry.map(|p| p.primary.dir.clone()),
                 project,
@@ -4316,10 +4313,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
             ResolveResult::Page {
                 daemons: entry
                     .zip(checkout)
-                    .map(|(p, c)| {
-                        let labels = c.labels();
-                        labels.iter().map(|l| p.host(Some(&worktree), l)).collect()
-                    })
+                    .map(|(p, c)| p.daemon_hosts(Some(&worktree), c))
                     .unwrap_or_default(),
                 dir: checkout.map(|c| c.dir.clone()),
                 project,
