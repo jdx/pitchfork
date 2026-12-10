@@ -132,6 +132,34 @@ worktree_label = "{{ worktree.parent }}"
 
 See [hostnames](/guides/port-management#hostnames).
 
+### Top-level `worktree_namespace` (optional)
+
+Names the [namespace](/concepts/namespaces#git-worktrees) of this project's
+daemons in linked git worktrees. Use it when worktrees share a directory name,
+such as `~/.codex/worktrees/abc1/my-app` and `~/.codex/worktrees/def2/my-app`.
+
+```toml
+worktree_namespace = "{{ worktree.name }}-{{ worktree.parent }}"
+```
+
+The daemon `api` is then `my-app-abc1/api` in the first worktree and
+`my-app-def2/api` in the second. The primary checkout keeps its namespace.
+
+The value is a Tera template with the same variables as `worktree_label`:
+`worktree.name`, `worktree.parent`, and `worktree.path`, all describing the
+worktree's root. The result takes the place of the worktree directory's name,
+so a project in the subdirectory `web` gets `my-app-abc1-web`. A rule at the
+repository root applies to subdirectory projects unless one of them, or a
+directory in between, sets its own.
+
+Spaces and punctuation in the result become `-`, as in directory-derived
+namespaces. A template that fails to render, or that leaves no usable namespace,
+is a configuration error.
+
+An explicit `namespace` takes precedence, as does the name of a registered
+[external config](/concepts/namespaces). The key has no effect in global config
+files.
+
 ## Shared environment
 
 Top-level `[env]` values supply defaults for daemons in the project. A daemon's own `env`
