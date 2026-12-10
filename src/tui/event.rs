@@ -871,7 +871,7 @@ mod tests {
             app.search_query = search.to_string();
             app.daemons = (0..30)
                 .map(|i| {
-                    let id = DaemonId::new("proj", &format!("d{i:02}"));
+                    let id = DaemonId::new("proj", format!("d{i:02}"));
                     daemon(id, DaemonStatus::Stopped, None)
                 })
                 .collect();
