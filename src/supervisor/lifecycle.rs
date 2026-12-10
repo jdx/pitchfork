@@ -272,15 +272,53 @@ pub(crate) fn companion_command(
     command
 }
 
-/// Put a probe that runs through `mise x` in a job of its own. On Windows mise
-/// starts the command as a child rather than replacing itself with it, so
-/// killing the process pitchfork spawned would leave the command running.
+/// The processes of a probe that runs through `mise x`, ended when this is
+/// dropped before the probe has finished. On Windows mise starts the command as
+/// a child rather than replacing itself with it, so killing the process
+/// pitchfork spawned would leave the command running.
+///
+/// Drop it before that process is killed, as the tree is walked from it.
 #[cfg(windows)]
-fn contain_mise_probe(child: &tokio::process::Child) -> Option<crate::win_job::DaemonJob> {
-    let pid = child.id()?;
-    let process = child.raw_handle()? as windows_sys::Win32::Foundation::HANDLE;
-    crate::win_job::contain_spawned(process, pid);
-    crate::win_job::DaemonJob::open(pid, process)
+struct MiseProbeTree {
+    pid: u32,
+    job: Option<crate::win_job::DaemonJob>,
+    finished: bool,
+}
+
+#[cfg(windows)]
+impl MiseProbeTree {
+    fn contain(child: &tokio::process::Child) -> Option<Self> {
+        let pid = child.id()?;
+        let process = child.raw_handle()? as windows_sys::Win32::Foundation::HANDLE;
+        crate::win_job::contain_spawned(process, pid);
+        Some(Self {
+            pid,
+            job: crate::win_job::DaemonJob::open(pid, process),
+            finished: false,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MiseProbeTree {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // The walk reaches what is outside the job: a command mise started
+        // before the job was assigned, or one that broke away from it.
+        if let Err(e) = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &self.pid.to_string()])
+            .hide_console_window()
+            .output()
+        {
+            debug!("failed to spawn taskkill for probe {}: {e}", self.pid);
+        }
+        // The job reaches what the walk cannot: a process whose parent exited.
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
 }
 
 /// A probe whose result channel is already closed. The caller treats it the
@@ -364,20 +402,29 @@ pub(crate) fn spawn_cmd_probe(
     };
 
     #[cfg(windows)]
-    let job = mise.and_then(|_| contain_mise_probe(&child));
+    let tree = mise.and_then(|_| MiseProbeTree::contain(&child));
 
     let (output, drain) = capture.map(|capture| capture.drain(&mut child)).unzip();
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
     tokio::spawn(async move {
+        // Declared after `child`, so that a dropped task drops the tree first.
+        #[cfg(windows)]
+        let mut child = child;
+        #[cfg(windows)]
+        let mut tree = tree;
         let status = tokio::select! {
-            status = child.wait() => status,
+            status = child.wait() => {
+                #[cfg(windows)]
+                if let Some(tree) = &mut tree {
+                    tree.finished = true;
+                }
+                status
+            }
             _ = &mut cancel_rx => {
                 #[cfg(windows)]
-                if let Some(job) = &job {
-                    job.terminate();
-                }
+                drop(tree.take());
                 let mut child = child;
                 let _ = child.kill().await;
                 child.wait().await
@@ -5302,14 +5349,14 @@ mod ready_check_tests {
         assert!(report.len() < 600, "{report}");
     }
 
+    /// A probe through a stand-in for mise that, like mise on Windows, runs the
+    /// command in a child process of its own. Returns once that child is
+    /// running, with the file it writes if it is left to finish.
     #[cfg(windows)]
-    #[tokio::test]
-    async fn cancelling_a_mise_probe_stops_the_command_mise_started() {
-        let temp = tempfile::tempdir().unwrap();
-        let started = temp.path().join("started");
-        let survived = temp.path().join("survived");
-        // Stands in for mise: it runs the command in a child process of its own.
-        let bin = temp.path().join("mise.cmd");
+    async fn start_mise_probe(dir: &std::path::Path) -> (CmdProbe, std::path::PathBuf) {
+        let started = dir.join("started");
+        let survived = dir.join("survived");
+        let bin = dir.join("mise.cmd");
         std::fs::write(
             &bin,
             format!(
@@ -5322,14 +5369,13 @@ mod ready_check_tests {
         let probe = spawn_cmd_probe(
             &DaemonId::new("test", "mise-probe"),
             &RunCommand::Argv(vec!["unused".to_string()]),
-            temp.path(),
+            dir,
             0,
             None,
             &[],
             false,
             Some(&MiseWrap { bin }),
         );
-
         time::timeout(Duration::from_secs(30), async {
             while !started.exists() {
                 time::sleep(Duration::from_millis(50)).await;
@@ -5337,10 +5383,34 @@ mod ready_check_tests {
         })
         .await
         .expect("the command did not start");
+        (probe, survived)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_a_mise_probe_stops_the_command_mise_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let (probe, survived) = start_mise_probe(temp.path()).await;
         probe.cancel_tx.send(()).unwrap();
         let _ = probe.result_rx.await;
 
         time::sleep(Duration::from_secs(7)).await;
+        assert!(!survived.exists(), "the command outlived its probe");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_a_mise_probe_task_stops_the_command_mise_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Held past the runtime, so that only the task being dropped ends it.
+        let (_probe, survived) = runtime.block_on(start_mise_probe(temp.path()));
+        drop(runtime);
+
+        std::thread::sleep(Duration::from_secs(7));
         assert!(!survived.exists(), "the command outlived its probe");
     }
 
