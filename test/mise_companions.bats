@@ -22,6 +22,7 @@ create_fake_mise() {
 }
 
 @test "mise = true wraps ready_cmd, health_cmd and hooks" {
+  skip_on_windows "the stand-in for mise is a shell script"
   create_fake_mise
   create_pitchfork_toml <<EOF
 [daemons.api]
