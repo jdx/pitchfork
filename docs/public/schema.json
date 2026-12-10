@@ -82,6 +82,14 @@
         "null"
       ],
       "default": null
+    },
+    "worktree_namespace": {
+      "description": "Namespace rule for linked git worktrees.\n\nReplaces the worktree directory's name in derived namespaces. A Tera\ntemplate rendered with `worktree.name`, `worktree.parent`, and\n`worktree.path`, e.g. `{{ worktree.name }}-{{ worktree.parent }}`.\nAn explicit `namespace` takes precedence.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
     }
   },
   "$defs": {

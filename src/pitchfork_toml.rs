@@ -340,6 +340,9 @@ struct PitchforkTomlRaw {
     /// Hostname label for this checkout when it is a linked git worktree.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub worktree_label: Option<String>,
+    /// Namespace template for linked git worktrees.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub worktree_namespace: Option<String>,
     #[serde(default)]
     pub daemons: IndexMap<String, PitchforkTomlDaemonRaw>,
     /// Top-level environment variables applied to all daemons as defaults.
@@ -564,6 +567,14 @@ pub struct PitchforkToml {
     /// `worktree.path`, e.g. `{{ worktree.parent }}`.
     #[schemars(default, with = "Option<String>")]
     pub worktree_label: Option<String>,
+    /// Namespace rule for linked git worktrees.
+    ///
+    /// Replaces the worktree directory's name in derived namespaces. A Tera
+    /// template rendered with `worktree.name`, `worktree.parent`, and
+    /// `worktree.path`, e.g. `{{ worktree.name }}-{{ worktree.parent }}`.
+    /// An explicit `namespace` takes precedence.
+    #[schemars(default, with = "Option<String>")]
+    pub worktree_namespace: Option<String>,
     /// Settings configuration (merged from all config files).
     ///
     /// **Note:** This field exists for serialization round-trips and for
@@ -1054,12 +1065,12 @@ pub(crate) fn is_dot_config_pitchfork(path: &Path) -> bool {
     path.ends_with(".config/pitchfork.toml") || path.ends_with(".config/pitchfork.local.toml")
 }
 
-fn parse_namespace_override_from_content(path: &Path, content: &str) -> Result<Option<String>> {
+fn parse_string_key(path: &Path, content: &str, key: &str) -> Result<Option<String>> {
     use toml::Value;
 
     let doc: Value = toml::from_str(content)
         .map_err(|e| ConfigParseError::from_toml_error(path, content.to_string(), e))?;
-    let Some(value) = doc.get("namespace") else {
+    let Some(value) = doc.get(key) else {
         return Ok(None);
     };
 
@@ -1068,13 +1079,13 @@ fn parse_namespace_override_from_content(path: &Path, content: &str) -> Result<O
         _ => Err(ConfigParseError::InvalidNamespace {
             path: path.to_path_buf(),
             namespace: value.to_string(),
-            reason: "top-level 'namespace' must be a string".to_string(),
+            reason: format!("top-level '{key}' must be a string"),
         }
         .into()),
     }
 }
 
-fn read_namespace_override_from_file(path: &Path) -> Result<Option<String>> {
+fn read_string_key(path: &Path, key: &str) -> Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -1082,7 +1093,15 @@ fn read_namespace_override_from_file(path: &Path) -> Result<Option<String>> {
         path: path.to_path_buf(),
         source: e,
     })?;
-    parse_namespace_override_from_content(path, &content)
+    parse_string_key(path, &content, key)
+}
+
+fn parse_namespace_override_from_content(path: &Path, content: &str) -> Result<Option<String>> {
+    parse_string_key(path, content, "namespace")
+}
+
+fn read_namespace_override_from_file(path: &Path) -> Result<Option<String>> {
+    read_string_key(path, "namespace")
 }
 
 pub fn project_dir_for_config(path: &Path) -> Option<PathBuf> {
@@ -1169,19 +1188,93 @@ fn validate_namespace(path: &Path, namespace: &str) -> Result<String> {
 /// because the same subdirectory exists in every worktree of the repository and
 /// would otherwise give them all one namespace. The primary checkout and a
 /// worktree's root directory keep the plain directory name.
-fn derived_namespace_for_dir(dir: &Path) -> Option<String> {
-    let name = dir.file_name()?.to_str()?;
-    if dir.join(".git").exists() {
-        return Some(name.to_string());
+///
+/// In a linked worktree, a `worktree_namespace` template replaces the
+/// worktree's directory name in both cases. `content` is the unsaved content of
+/// the config file at `path`, if it is being validated before a save.
+fn derived_namespace_for_dir(
+    path: &Path,
+    dir: &Path,
+    content: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let Some(root) = linked_worktree_root(dir) else {
+        return Ok(Some(name.to_string()));
+    };
+    let canonical = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let is_root = canonical == root;
+    let Some((template, source)) = worktree_namespace_template(path, &canonical, &root, content)?
+    else {
+        let wt_name = root.file_name().and_then(|n| n.to_str());
+        return Ok(Some(match wt_name {
+            Some(wt_name) if !is_root => format!("{wt_name}-{name}"),
+            _ => name.to_string(),
+        }));
+    };
+    let rendered = crate::template::render_worktree_namespace(&template, &root).map_err(|e| {
+        ConfigParseError::InvalidNamespace {
+            path: source,
+            namespace: template.clone(),
+            reason: format!("cannot render worktree_namespace: {e}"),
+        }
+    })?;
+    // An empty result must not leave a subdirectory with a bare `-app`.
+    if is_root || rendered.trim().is_empty() {
+        Ok(Some(rendered))
+    } else {
+        Ok(Some(format!("{rendered}-{name}")))
     }
-    match linked_worktree_root(dir)
-        .as_deref()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-    {
-        Some(wt_name) => Some(format!("{wt_name}-{name}")),
-        None => Some(name.to_string()),
+}
+
+/// The `worktree_namespace` rule for the project in `dir`, with the file that
+/// declares it.
+///
+/// The nearest directory between `dir` and the worktree's `root` that declares
+/// one wins, so a rule at the repository root also names the projects in its
+/// subdirectories. Within a directory later files win, and files registered
+/// with `pitchfork config add --dir` come last, as for `worktree_label`.
+///
+/// Files are read as plain TOML: [`PitchforkToml::read`] derives a namespace,
+/// which is what is being resolved here.
+fn worktree_namespace_template(
+    path: &Path,
+    dir: &Path,
+    root: &Path,
+    content: Option<&str>,
+) -> Result<Option<(String, PathBuf)>> {
+    for current in dir.ancestors().take_while(|d| d.starts_with(root)) {
+        let candidates = project_config_family(&current.join("pitchfork.toml"))
+            .into_iter()
+            .chain(crate::extra_configs::configs_for_dir(current));
+        let mut found = None;
+        for candidate in candidates {
+            let unsaved = content.filter(|_| same_file_path(&candidate, path));
+            let value = match unsaved {
+                Some(content) => parse_string_key(&candidate, content, "worktree_namespace")?,
+                None => read_string_key(&candidate, "worktree_namespace")?,
+            };
+            if let Some(value) = value {
+                found = Some((value, candidate));
+            }
+        }
+        if found.is_some() {
+            return Ok(found);
+        }
     }
+    Ok(None)
+}
+
+/// Whether two paths name the same config file, allowing for symlinked parents.
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    let canonical = |p: &Path| match (p.parent(), p.file_name()) {
+        (Some(parent), Some(name)) => dunce::canonicalize(parent)
+            .map(|parent| parent.join(name))
+            .unwrap_or_else(|_| p.to_path_buf()),
+        _ => p.to_path_buf(),
+    };
+    a == b || canonical(a) == canonical(b)
 }
 
 /// The root of the linked git worktree containing `dir`, if any.
@@ -1255,7 +1348,7 @@ fn sanitize_derived_namespace(raw: &str) -> Option<String> {
     (!trimmed.is_empty() && trimmed != ".").then(|| trimmed.to_string())
 }
 
-fn derive_namespace_from_dir(path: &Path) -> Result<String> {
+fn derive_namespace_from_dir(path: &Path, content: Option<&str>) -> Result<String> {
     let dir_for_namespace = project_dir_for_config(path);
     if let Some(namespace) = dir_for_namespace
         .as_deref()
@@ -1266,7 +1359,7 @@ fn derive_namespace_from_dir(path: &Path) -> Result<String> {
     let dir = dir_for_namespace
         .as_deref()
         .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?;
-    let raw_namespace = derived_namespace_for_dir(dir)
+    let raw_namespace = derived_namespace_for_dir(path, dir, content)?
         .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?;
     if let Some(namespace) = sanitize_derived_namespace(&raw_namespace)
         && DaemonId::try_new(&namespace, "probe").is_ok()
@@ -1286,7 +1379,11 @@ fn derive_namespace_from_dir(path: &Path) -> Result<String> {
     })
 }
 
-fn namespace_from_path_with_override(path: &Path, explicit: Option<&str>) -> Result<String> {
+fn namespace_from_path_with_override(
+    path: &Path,
+    explicit: Option<&str>,
+    content: Option<&str>,
+) -> Result<String> {
     if is_global_config(path) {
         if let Some(ns) = explicit
             && ns != "global"
@@ -1305,12 +1402,12 @@ fn namespace_from_path_with_override(path: &Path, explicit: Option<&str>) -> Res
         return validate_namespace(path, ns);
     }
 
-    derive_namespace_from_dir(path)
+    derive_namespace_from_dir(path, content)
 }
 
 fn namespace_from_file(path: &Path) -> Result<String> {
     let explicit = directory_namespace_override(path, None)?;
-    namespace_from_path_with_override(path, explicit.as_deref())
+    namespace_from_path_with_override(path, explicit.as_deref(), None)
 }
 
 /// Extracts a namespace from a config file path.
@@ -2359,6 +2456,7 @@ impl PitchforkToml {
             env: None,
             namespace: None,
             worktree_label: None,
+            worktree_namespace: None,
             settings: SettingsPartial::default(),
             slugs: IndexMap::new(),
             groups: IndexMap::new(),
@@ -2385,10 +2483,12 @@ impl PitchforkToml {
         }
 
         let explicit = directory_namespace_override(path, Some(content))?;
-        let namespace = namespace_from_path_with_override(path, explicit.as_deref())?;
+        let namespace =
+            namespace_from_path_with_override(path, explicit.as_deref(), Some(content))?;
         let mut pt = Self::new(path.to_path_buf());
         pt.namespace = raw_config.namespace.clone();
         pt.worktree_label = raw_config.worktree_label.clone();
+        pt.worktree_namespace = raw_config.worktree_namespace.clone();
 
         let daemon_names: HashSet<String> = raw_config.daemons.keys().cloned().collect();
         for (short_name, raw_daemon) in raw_config.daemons {
@@ -2565,7 +2665,7 @@ impl PitchforkToml {
             let config_namespace = if path.exists() || self.namespace.is_none() {
                 namespace_from_path(path)?
             } else {
-                namespace_from_path_with_override(path, self.namespace.as_deref())?
+                namespace_from_path_with_override(path, self.namespace.as_deref(), None)?
             };
 
             // Convert back to raw format for writing (use short names as keys)
@@ -2574,6 +2674,7 @@ impl PitchforkToml {
             let mut raw = PitchforkTomlRaw {
                 namespace: self.namespace.clone(),
                 worktree_label: self.worktree_label.clone(),
+                worktree_namespace: self.worktree_namespace.clone(),
                 env: self.env.clone(),
                 settings: (!self.settings.is_empty()).then(|| self.settings.clone()),
                 themes: self.themes.clone(),
@@ -2682,6 +2783,9 @@ impl PitchforkToml {
     pub fn merge(&mut self, pt: Self) {
         if pt.worktree_label.is_some() {
             self.worktree_label = pt.worktree_label.clone();
+        }
+        if pt.worktree_namespace.is_some() {
+            self.worktree_namespace = pt.worktree_namespace.clone();
         }
         for (id, d) in pt.daemons {
             self.daemons.insert(id, d);
@@ -4973,6 +5077,62 @@ dir = "~/projects/web"
         )
         .unwrap();
         assert_eq!(ns(&temp.path().join("feature-a/app")), "custom");
+    }
+
+    /// `worktree_namespace` tells apart linked worktrees that share a
+    /// directory name, and leaves the primary checkout alone.
+    #[test]
+    fn test_worktree_namespace_template() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("my-app");
+        std::fs::create_dir_all(primary.join(".git")).unwrap();
+        let rule = "worktree_namespace = \"{{ worktree.name }}-{{ worktree.parent }}\"\n";
+        std::fs::write(primary.join("pitchfork.toml"), rule).unwrap();
+        let mut worktrees = Vec::new();
+        for parent in ["abc1", "def2"] {
+            let admin = primary.join(".git/worktrees").join(parent);
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+            let wt = temp.path().join(parent).join("my-app");
+            std::fs::create_dir_all(wt.join("web")).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+            std::fs::write(wt.join("pitchfork.toml"), rule).unwrap();
+            worktrees.push(wt);
+        }
+        let ns = |dir: &Path| namespace_from_path(&dir.join("pitchfork.toml")).unwrap();
+
+        assert_eq!(ns(&primary), "my-app");
+        assert_eq!(ns(&worktrees[0]), "my-app-abc1");
+        assert_eq!(ns(&worktrees[1]), "my-app-def2");
+        // The rule at the worktree root also names subdirectory projects.
+        assert_eq!(ns(&worktrees[0].join("web")), "my-app-abc1-web");
+
+        // Unsaved content is what gets validated.
+        let path = worktrees[0].join("pitchfork.toml");
+        let edited = "worktree_namespace = \"{{ worktree.parent }}\"\n[daemons.api]\nrun = \"x\"\n";
+        let pt = PitchforkToml::parse_str(edited, &path).unwrap();
+        assert_eq!(pt.daemons.keys().next().unwrap().namespace(), "abc1");
+
+        // Writing a config back keeps the rule.
+        PitchforkToml::read(&path).unwrap().write().unwrap();
+        assert_eq!(ns(&worktrees[0]), "my-app-abc1");
+
+        // A later file in the directory overrides it.
+        let local = worktrees[0].join("pitchfork.local.toml");
+        std::fs::write(&local, "worktree_namespace = \"local\"\n").unwrap();
+        assert_eq!(ns(&worktrees[0]), "local");
+
+        // A broken template is an error, not a silent fallback.
+        std::fs::write(&local, "worktree_namespace = \"{{ nope }}\"\n").unwrap();
+        let err = namespace_from_path(&path).unwrap_err();
+        assert!(format!("{err:?}").contains("worktree_namespace"), "{err:?}");
+        std::fs::write(&local, "worktree_namespace = \"\"\n").unwrap();
+        assert!(namespace_from_path(&path).is_err());
+        assert!(namespace_from_path(&worktrees[0].join("web/pitchfork.toml")).is_err());
+
+        // An explicit namespace wins.
+        std::fs::write(&local, "namespace = \"custom\"\n").unwrap();
+        assert_eq!(ns(&worktrees[0]), "custom");
     }
 
     /// Build a real git repository with a linked worktree and assert that
