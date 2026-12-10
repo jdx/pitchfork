@@ -221,10 +221,14 @@ fn draw_daemon_table(f: &mut Frame, area: Rect, app: &mut App) {
     if filtered.is_empty() {
         // Keep the hoisted single-namespace title even with no rows: when the
         // list is scoped to exactly one namespace, the scope is still known.
-        let title = match app.namespace_filter.single() {
+        let mut title = match app.namespace_filter.single() {
             Some(ns) => format!(" Daemons — {ns} "),
             None => " Daemons ".to_string(),
         };
+        // A search can hide every row, but the totals still apply
+        if app.compact {
+            title = format!("{}{} ", title.trim_end(), compact_totals(app));
+        }
         let msg = if !app.daemons.is_empty() {
             "No daemons match the search query".to_string()
         } else if let Some(ns) = app.namespace_filter.single() {
@@ -1610,6 +1614,10 @@ fn draw_confirm_overlay(f: &mut Frame, app: &App) {
         // Keep just the question, a spacer and the keys
         text.remove(3);
         text.remove(0);
+        // Four rows leave two inside the borders: drop the spacer too
+        if area.height < 5 {
+            text.remove(1);
+        }
     }
 
     let confirm = Paragraph::new(text)
@@ -2308,9 +2316,20 @@ mod tests {
         let mut app = compact_app(1);
         let id = app.daemons[0].id.clone();
         app.confirm_action(PendingAction::Stop(id));
-        let screen = render(&mut app, 8).join("\n");
-        assert!(screen.contains("Stop daemon 'proj/d00'?"), "{screen}");
-        assert!(screen.contains("to confirm"), "{screen}");
+        for height in [4, 8] {
+            let screen = render(&mut app, height).join("\n");
+            assert!(screen.contains("Stop daemon 'proj/d00'?"), "{screen}");
+            assert!(screen.contains("to confirm"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn compact_totals_stay_when_a_search_matches_nothing() {
+        let mut app = compact_app(1);
+        app.search_query = "zzz".to_string();
+        let screen = render(&mut app, 10).join("\n");
+        assert!(screen.contains("No daemons match"), "{screen}");
+        assert!(screen.contains("1 running"), "{screen}");
     }
 
     #[test]
