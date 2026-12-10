@@ -2673,11 +2673,21 @@ impl PitchforkToml {
             // Determine the namespace for this config file
             // A new file without its own `namespace` shares the one its
             // directory's other config files declare, as it will once read.
-            let config_namespace = if path.exists() || self.namespace.is_none() {
-                namespace_from_path(path)?
+            // The `worktree_namespace` being written decides, not the one on disk.
+            let mut unsaved = toml::Table::new();
+            if let Some(rule) = &self.worktree_namespace {
+                unsaved.insert("worktree_namespace".to_string(), rule.clone().into());
+            }
+            let explicit = if path.exists() || self.namespace.is_none() {
+                directory_namespace_override(path, None)?
             } else {
-                namespace_from_path_with_override(path, self.namespace.as_deref(), None)?
+                self.namespace.clone()
             };
+            let config_namespace = namespace_from_path_with_override(
+                path,
+                explicit.as_deref(),
+                Some(&unsaved.to_string()),
+            )?;
 
             // Convert back to raw format for writing (use short names as keys)
             // Preserve settings so read-modify-write (e.g. `settings set`, `proxy add`)
@@ -5127,6 +5137,15 @@ dir = "~/projects/web"
         // Writing a config back keeps the rule.
         PitchforkToml::read(&path).unwrap().write().unwrap();
         assert_eq!(ns(&worktrees[0]), "my-app-abc1");
+
+        // Saving parsed content that changes the rule goes by the new rule.
+        let original = std::fs::read_to_string(&path).unwrap();
+        PitchforkToml::parse_str(edited, &path)
+            .unwrap()
+            .write()
+            .unwrap();
+        assert_eq!(ns(&worktrees[0]), "abc1");
+        std::fs::write(&path, original).unwrap();
 
         // A later file in the directory overrides it.
         let local = worktrees[0].join("pitchfork.local.toml");
