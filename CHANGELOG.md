@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.38.1](https://github.com/jdx/pitchfork/compare/v2.38.0...v2.38.1) - 2026-12-10
+
+### Fixed
+
+- *(supervisor)* find mise tools in ready_cmd, health_cmd and hooks ([#1221](https://github.com/jdx/pitchfork/pull/1221))
+- *(proxy)* keep proxy-port URLs working after macOS proxy setup ([#1218](https://github.com/jdx/pitchfork/pull/1218))
+
+### Other
+
+- *(deps)* update rust crate usage_rs to v7.6.0 ([#1212](https://github.com/jdx/pitchfork/pull/1212))
+
 ## [2.38.0](https://github.com/jdx/pitchfork/compare/v2.37.0...v2.38.0) - 2026-12-07
 
 ### Added
