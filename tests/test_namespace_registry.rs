@@ -91,6 +91,35 @@ fn registrations_leave_the_user_config_alone() {
     assert_eq!(names(), ["hand"]);
     untouched();
 
+    // A stale hand-written entry is pruned without taking the live registry
+    // entry it was hiding, or the slugs of that name.
+    std::fs::write(
+        &config,
+        format!(
+            "{written}[namespaces.both]\ndir = {:?}\n\n[slugs.both]\nnamespace = \"both\"\n",
+            root.join("gone").display().to_string()
+        ),
+    )
+    .unwrap();
+    let live = std::fs::read_to_string(&registry).unwrap();
+    std::fs::write(
+        &registry,
+        format!(
+            "[namespaces.both]\ndir = {:?}\n",
+            root.join("web").display().to_string()
+        ),
+    )
+    .unwrap();
+    let report = PitchforkToml::prune_stale_registrations(&Default::default(), &[]).unwrap();
+    assert!(report.namespaces.is_empty() && report.slugs.is_empty());
+    assert_eq!(names(), ["both", "hand"]);
+    assert_eq!(
+        PitchforkToml::read_global_namespaces()["both"].dir,
+        root.join("web")
+    );
+    std::fs::write(&config, &written).unwrap();
+    std::fs::write(&registry, live).unwrap();
+
     // `proxy add` records the slug in the user config, and the namespace it
     // has to register in the registry.
     PitchforkToml::add_slug_with_namespace("api", Some("fresh"), None, None).unwrap();

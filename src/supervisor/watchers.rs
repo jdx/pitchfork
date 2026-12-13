@@ -854,11 +854,18 @@ impl Supervisor {
         // can see them. Without this, daemons defined in config with `cron`
         // but never started (no `boot_start`, no manual `pitchfork start`)
         // are invisible to the cron checker.
-        self.register_config_cron_daemons().await?;
-
-        // Bring the schedules stored in state in line with config first, so
-        // the checks below fire each daemon by the schedule it has now.
-        self.sync_cron_schedules_with_config().await;
+        match self.register_config_cron_daemons().await {
+            // Bring the schedules stored in state in line with config first, so
+            // the checks below fire each daemon by the schedule it has now.
+            Ok(()) => self.sync_cron_schedules_with_config().await,
+            // An unreadable namespace registry hides some projects, not all of
+            // them. Their stored schedules are left as they are, and the rest
+            // keep firing.
+            Err(e) if crate::namespace_registry::check_registry().is_err() => {
+                warn!("cron: cannot reconcile schedules with config: {e}");
+            }
+            Err(e) => return Err(e),
+        }
 
         let now = chrono::Local::now();
 

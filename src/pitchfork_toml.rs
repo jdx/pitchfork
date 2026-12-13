@@ -3165,13 +3165,14 @@ impl PitchforkToml {
         let mut editor = Editor::open()?;
         let in_scope = |ns: &str| only.is_empty() || only.iter().any(|o| o == ns);
 
-        for (name, entry) in editor.all_mut() {
+        let mut pruned = Vec::new();
+        editor.retain(|name, entry| {
             if keep.contains(name) || !in_scope(name) {
-                continue;
+                return true;
             }
             if crate::extra_configs::path_is_gone(&entry.dir) {
-                report.namespaces.push(name.clone());
-                continue;
+                pruned.push(name.to_string());
+                return false;
             }
             let before = entry.config.len();
             entry
@@ -3185,23 +3186,15 @@ impl PitchforkToml {
                     entry.label = None;
                 }
             }
-        }
-        // A name is dropped only when its effective entry is gone; a stale entry
-        // hidden behind a hand-written one has no effect.
-        let mut gone = Vec::new();
-        for name in report.namespaces.drain(..) {
-            if !gone.contains(&name)
-                && editor
-                    .get(&name)
-                    .is_some_and(|e| crate::extra_configs::path_is_gone(&e.dir))
-            {
-                gone.push(name);
+            true
+        });
+        // A name the other file still registers is not gone, and neither are
+        // the slugs that use it.
+        for name in pruned {
+            if editor.get(&name).is_none() && !report.namespaces.contains(&name) {
+                report.namespaces.push(name);
             }
         }
-        for name in &gone {
-            editor.remove(name);
-        }
-        report.namespaces = gone;
 
         if only.is_empty() || !report.namespaces.is_empty() {
             for (slug, entry) in &editor.config.slugs {

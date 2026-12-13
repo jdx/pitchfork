@@ -91,6 +91,11 @@ pub fn try_merged() -> Result<IndexMap<String, NamespaceEntry>> {
     Ok(all)
 }
 
+/// Whether `registry.toml` can be read, as opposed to some other file.
+pub(crate) fn check_registry() -> Result<()> {
+    read_locked(&env::PITCHFORK_NAMESPACE_REGISTRY).map(drop)
+}
+
 /// Both files, locked for a read-modify-write.
 ///
 /// The user config is always locked before the registry. Nothing called while
@@ -186,6 +191,15 @@ impl Editor {
             .namespaces
             .iter_mut()
             .chain(self.registry.iter_mut())
+    }
+
+    /// Drop the entries of either file that `keep` rejects, judging each on
+    /// its own: a stale entry must not take another of the same name with it.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str, &mut NamespaceEntry) -> bool) {
+        self.config
+            .namespaces
+            .retain(|name, entry| keep(name, entry));
+        self.registry.retain(|name, entry| keep(name, entry));
     }
 
     /// Write whichever files changed.
