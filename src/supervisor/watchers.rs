@@ -26,10 +26,12 @@ use std::time::{Duration, Instant};
 use tokio::time;
 
 /// A daemon's watch: its id, the patterns to match, their base directory, the
-/// watch mode, and the patterns as configured. Matching uses `~` expanded and
-/// resolved against the filesystem, so only the configured ones tell whether
-/// the config changed.
-type WatchConfig = (DaemonId, Vec<String>, PathBuf, WatchMode, Vec<String>);
+/// watch mode, and what was configured. Matching uses `~` expanded and resolved
+/// against the filesystem, so only the configuration tells whether it changed.
+type WatchConfig = (DaemonId, Vec<String>, PathBuf, WatchMode, ConfiguredWatch);
+
+/// The watch patterns as written, and the daemon user whose home `~` is.
+type ConfiguredWatch = (Vec<String>, Option<String>);
 
 /// Expand `~` in a daemon's watch patterns to the daemon user's home, as in `dir`.
 fn expand_config_tilde((mut config, user): (WatchConfig, Option<String>)) -> WatchConfig {
@@ -406,7 +408,7 @@ impl Supervisor {
                         d.watch.clone(),
                         base_dir,
                         d.watch_mode,
-                        d.watch.clone(),
+                        (d.watch.clone(), d.user.clone()),
                     );
                     (config, d.user.clone())
                 })
@@ -1227,7 +1229,7 @@ impl Supervisor {
                     d.watch.clone(),
                     base_dir,
                     d.watch_mode,
-                    d.watch.clone(),
+                    (d.watch.clone(), d.user.clone()),
                 )
             })
             .collect();
@@ -1267,7 +1269,7 @@ impl Supervisor {
             // used to recognize directories created since then.
             let mut prev_expansions: HashMap<
                 DaemonId,
-                (Vec<String>, HashMap<PathBuf, RecursiveMode>),
+                (ConfiguredWatch, HashMap<PathBuf, RecursiveMode>),
             > = HashMap::new();
             // Dirs for which wf.watch() failed, retried with backoff. Also
             // suppresses repeated warn-level logs while the failure persists.
@@ -1316,10 +1318,10 @@ impl Supervisor {
                 let mut new_dir_configs: Vec<WatchConfig> = vec![];
                 for (config, dirs) in watch_configs.iter().zip(&expanded) {
                     let (id, _, _, _, configured) = config;
-                    let Some((prev_patterns, prev_dirs)) = prev_expansions.get(id) else {
+                    let Some((prev_configured, prev_dirs)) = prev_expansions.get(id) else {
                         continue;
                     };
-                    if prev_patterns != configured {
+                    if prev_configured != configured {
                         continue;
                     }
                     let mut has_new = false;
