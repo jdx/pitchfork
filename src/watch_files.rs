@@ -472,6 +472,8 @@ fn is_glob_component(component: &Component) -> bool {
         .as_os_str()
         .to_string_lossy()
         .contains(['*', '?', '[', '{'])
+        // An escape has to be read by a matcher, not taken as part of a name
+        || (!cfg!(windows) && component.as_os_str().to_string_lossy().contains('\\'))
 }
 
 /// Build a matcher for a single path component, with the same glob semantics
@@ -497,8 +499,9 @@ fn matching_subdirs(dir: &Path, matcher: &GlobMatcher) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Normalize a path string to use forward slashes for glob pattern matching.
-/// This ensures consistent behavior across Windows and Unix platforms.
+/// Normalize a path string to use forward slashes for glob pattern matching
+/// on Windows. Elsewhere `\` is not a separator: it escapes the next character
+/// in a pattern and can be part of a file name.
 ///
 /// On Windows, `std::fs::canonicalize()` returns paths with the `\\?\` prefix
 /// (verbatim path). If we don't strip it, canonicalized watcher paths won't
@@ -508,6 +511,9 @@ fn matching_subdirs(dir: &Path, matcher: &GlobMatcher) -> Vec<PathBuf> {
 /// Verbatim UNC paths (`\\?\UNC\server\share`) are converted to the regular
 /// UNC form (`//server/share`) so they match glob patterns consistently.
 fn normalize_path_for_glob(path: &str) -> String {
+    if !cfg!(windows) {
+        return path.to_string();
+    }
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         format!("//{}", rest.replace('\\', "/"))
     } else {
@@ -691,6 +697,30 @@ mod tests {
 
         let patterns = expand_pattern_tilde("~/src/..", &base_dir);
         assert!(path_matches_patterns(&base_dir, &patterns, &root));
+    }
+
+    // `\` is part of a file name outside Windows
+    #[cfg(unix)]
+    #[test]
+    fn test_backslashes_in_directory_names_are_matched() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = canon(temp_dir.path()).join(r"app\1");
+        let base_dir = root.join("project");
+        fs::create_dir_all(base_dir.join("src")).unwrap();
+
+        for (patterns, changed) in [
+            (vec!["..".to_string()], root.clone()),
+            (vec!["*.js".to_string()], base_dir.join("index.js")),
+            (expand_pattern_tilde("~/latest", &root), root.join("latest")),
+            (expand_pattern_tilde("~/project/..", &root), root.clone()),
+        ] {
+            let dirs = expand_watch_patterns(&patterns, &base_dir);
+            assert!(dirs.contains_key(changed.parent().unwrap()), "{patterns:?}");
+            assert!(
+                path_matches_patterns(&changed, &patterns, &base_dir),
+                "{patterns:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
