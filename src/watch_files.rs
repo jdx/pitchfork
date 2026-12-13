@@ -263,8 +263,12 @@ fn resolve_dot_components(pattern: &str, base_dir: &Path) -> (PathBuf, String) {
     };
     let mut dir = base_dir.to_path_buf();
     let mut rest = components.into_iter().peekable();
-    while let Some(part) = rest.next_if(|c| !is_glob_component(c)) {
-        push_component(&mut dir, part);
+    while let Some((part, name)) = rest.peek().and_then(|c| Some((*c, literal_name(c)?))) {
+        rest.next();
+        match part {
+            Component::Normal(_) => dir.push(name),
+            part => push_component(&mut dir, part),
+        }
     }
     // A final `.` or `..` names a directory: resolve it too, then match that
     // directory by name in its parent.
@@ -282,6 +286,30 @@ fn resolve_dot_components(pattern: &str, base_dir: &Path) -> (PathBuf, String) {
         .map(|c| c.as_os_str().to_string_lossy())
         .join("/");
     (dir, rest)
+}
+
+/// The one name a pattern component matches, or `None` if it is a real glob.
+/// Escapes (`\x` outside Windows, and `[x]`) stand for the character itself.
+fn literal_name(component: &Component) -> Option<String> {
+    if !is_glob_component(component) {
+        return Some(component.as_os_str().to_string_lossy().into_owned());
+    }
+    let text = component.as_os_str().to_string_lossy();
+    let mut chars = text.chars();
+    let mut name = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !cfg!(windows) => name.push(chars.next()?),
+            '*' | '?' | '{' => return None,
+            '[' => {
+                let literal = chars.next().filter(|c| !matches!(c, '!' | '^'))?;
+                chars.next().filter(|c| *c == ']')?;
+                name.push(literal);
+            }
+            c => name.push(c),
+        }
+    }
+    Some(name)
 }
 
 /// Append a literal pattern component to `dir`, applying `.` and `..`.
@@ -312,7 +340,7 @@ fn relative_alternatives(pattern: &str) -> Vec<String> {
     }
     expand_braces(pattern)
         .into_iter()
-        .map(|alt| alt.trim_start_matches(['/', '\\']).to_string())
+        .map(|alt| alt.trim_start_matches(std::path::is_separator).to_string())
         // e.g. a drive-prefixed alternative on Windows
         .filter(|alt| !Path::new(alt).is_absolute())
         .collect()
@@ -719,6 +747,30 @@ mod tests {
             assert!(
                 path_matches_patterns(&changed, &patterns, &base_dir),
                 "{patterns:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_escapes_in_patterns_are_kept() {
+        assert_eq!(relative_alternatives(r"\*.js"), [r"\*.js"]);
+
+        let temp_dir = TempDir::new().unwrap();
+        let base_dir = canon(temp_dir.path());
+        fs::create_dir(base_dir.join("a[1]")).unwrap();
+        let changed = base_dir.join("x");
+
+        // `..` out of a directory named with escapes
+        for pattern in [r"a\[1\]/../x", "a[[]1[]]/../x"] {
+            let patterns = [pattern.to_string()];
+            assert!(
+                path_matches_patterns(&changed, &patterns, &base_dir),
+                "{pattern}"
+            );
+            assert!(
+                expand(&[pattern], &base_dir).contains_key(&base_dir),
+                "{pattern}"
             );
         }
     }

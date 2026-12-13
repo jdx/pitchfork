@@ -46,6 +46,24 @@ fn expand_config_tilde((mut config, user): (WatchConfig, Option<String>)) -> Wat
     config
 }
 
+/// The daemons with a watch pattern that matches one of the changed paths.
+fn matching_daemons(changed_paths: &[PathBuf], configs: &[WatchConfig]) -> HashSet<DaemonId> {
+    let mut daemons = HashSet::new();
+    for changed_path in changed_paths {
+        for (id, patterns, base_dir, ..) in configs {
+            if path_matches_patterns(changed_path, patterns, base_dir) {
+                info!(
+                    "File {} matched pattern for daemon {}, scheduling restart",
+                    changed_path.display(),
+                    id
+                );
+                daemons.insert(id.clone());
+            }
+        }
+    }
+    daemons
+}
+
 /// Build an optional archive hook from the configured settings.
 fn build_archive_hook(config: &crate::settings::SettingsLogsArchiveHook) -> Option<ArchiveHook> {
     let command = config.command.trim();
@@ -434,20 +452,15 @@ impl Supervisor {
         changed_paths: Vec<PathBuf>,
         watch_configs: &[WatchConfig],
     ) {
-        let mut daemons_to_restart = HashSet::new();
-
-        for changed_path in &changed_paths {
-            for (id, patterns, base_dir, ..) in watch_configs {
-                if path_matches_patterns(changed_path, patterns, base_dir) {
-                    info!(
-                        "File {} matched pattern for daemon {}, scheduling restart",
-                        changed_path.display(),
-                        id
-                    );
-                    daemons_to_restart.insert(id.clone());
-                }
-            }
-        }
+        // Matching a `..` pattern reads the filesystem, so keep it off the runtime
+        let configs = watch_configs.to_vec();
+        let daemons_to_restart =
+            tokio::task::spawn_blocking(move || matching_daemons(&changed_paths, &configs))
+                .await
+                .unwrap_or_else(|e| {
+                    error!("Failed to match watch patterns: {e}");
+                    HashSet::new()
+                });
 
         for id in daemons_to_restart {
             if let Err(e) = self.restart_watched_daemon(&id).await {
