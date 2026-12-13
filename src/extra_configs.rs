@@ -128,11 +128,13 @@ pub fn entries() -> Vec<Entry> {
     if !cache.initialized || cache.meta != meta {
         let mut namespaces = IndexMap::new();
         let mut unreadable = false;
-        for (path, meta) in paths.into_iter().zip(meta) {
-            if meta.is_none() {
-                continue;
-            }
-            let content = std::fs::read_to_string(path);
+        for path in paths {
+            // Read even when there is no metadata: that also means it could not
+            // be taken, which must not pass for a missing file.
+            let content = match std::fs::read_to_string(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                content => content,
+            };
             // Restoring a file's permissions changes neither its modification
             // time nor its size, so a failed read must not be cached.
             unreadable |= content.is_err();

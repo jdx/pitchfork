@@ -2101,7 +2101,9 @@ impl PitchforkToml {
     pub(crate) fn all_merged_all_namespaces_from_blocking(start_dir: &Path) -> Result<Self> {
         let mut pt = Self::all_merged_from(start_dir)?;
 
-        let namespaces = Self::read_global_namespaces();
+        // Fallible: the cron scan removes daemons missing from this result, so
+        // an unreadable registry must not pass for an empty one.
+        let namespaces = crate::namespace_registry::try_merged()?;
         for (ns_name, entry) in namespaces {
             match Self::all_merged_from(&entry.dir) {
                 Ok(ns_config) => {
@@ -3046,13 +3048,10 @@ impl PitchforkToml {
     /// Every registered namespace: those in `registry.toml`, plus the
     /// `[namespaces]` entries of the user config, which take precedence.
     ///
-    /// Empty when the user config cannot be read: which registry entries it
-    /// overrides is unknown, so none of them can be trusted.
+    /// Unreadable files yield fewer entries; see
+    /// [`crate::namespace_registry::merged`].
     pub fn read_global_namespaces() -> IndexMap<String, NamespaceEntry> {
-        match Self::read(&*env::PITCHFORK_GLOBAL_CONFIG_USER) {
-            Ok(pt) => crate::namespace_registry::merged(pt.namespaces),
-            Err(_) => IndexMap::new(),
-        }
+        crate::namespace_registry::merged()
     }
 
     /// Register `name` at `dir`, or repoint its existing entry.

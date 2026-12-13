@@ -27,14 +27,20 @@ pub(crate) struct Registrations {
 /// Held for as long as the value lives.
 type Lock = Option<xx::fslock::LockFile>;
 
+/// A missing file declares nothing. Any other failure to read it is an error,
+/// including one that leaves its existence unknown.
 fn read_file(path: &Path) -> Result<IndexMap<String, NamespaceEntry>> {
-    if !path.exists() {
-        return Ok(IndexMap::new());
-    }
-    let content = std::fs::read_to_string(path).map_err(|source| FileError::ReadError {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(IndexMap::new()),
+        Err(source) => {
+            return Err(FileError::ReadError {
+                path: path.to_path_buf(),
+                source,
+            }
+            .into());
+        }
+    };
     let raw: Registrations = toml::from_str(&content)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
@@ -51,22 +57,38 @@ fn lock(path: &Path) -> Result<Lock> {
         .wrap_err_with(|| format!("failed to acquire lock on {}", path.display()))
 }
 
+fn read_locked(path: &Path) -> Result<IndexMap<String, NamespaceEntry>> {
+    let _lock = lock(path)?;
+    read_file(path)
+}
+
 /// The registry as it takes effect: every `registry.toml` entry, overridden by
-/// those `config` declares itself. An unreadable registry is warned about and
-/// skipped, leaving the hand-written entries.
-pub fn merged(config: IndexMap<String, NamespaceEntry>) -> IndexMap<String, NamespaceEntry> {
-    let path = &*env::PITCHFORK_NAMESPACE_REGISTRY;
-    let mut all = path
-        .exists()
-        .then(|| lock(path).and_then(|_lock| read_file(path)))
-        .transpose()
-        .unwrap_or_else(|e| {
-            warn!("cannot read namespace registry: {e}");
-            None
-        })
+/// those the user config declares itself.
+///
+/// Unreadable files are warned about. An unreadable registry is skipped, leaving
+/// the hand-written entries; an unreadable user config leaves nothing, since
+/// which registry entries it overrides is unknown.
+pub fn merged() -> IndexMap<String, NamespaceEntry> {
+    let warn = |e| {
+        warn!("cannot read namespace registry: {e}");
+    };
+    let Ok(config) = read_locked(&env::PITCHFORK_GLOBAL_CONFIG_USER).map_err(warn) else {
+        return IndexMap::new();
+    };
+    let mut all = read_locked(&env::PITCHFORK_NAMESPACE_REGISTRY)
+        .map_err(warn)
         .unwrap_or_default();
     all.extend(config);
     all
+}
+
+/// The same registrations, for callers that treat a missing one as deleted: a
+/// file that cannot be read is an error rather than an empty registry.
+pub fn try_merged() -> Result<IndexMap<String, NamespaceEntry>> {
+    let config = read_locked(&env::PITCHFORK_GLOBAL_CONFIG_USER)?;
+    let mut all = read_locked(&env::PITCHFORK_NAMESPACE_REGISTRY)?;
+    all.extend(config);
+    Ok(all)
 }
 
 /// Both files, locked for a read-modify-write.

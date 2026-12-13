@@ -138,4 +138,35 @@ fn registrations_leave_the_user_config_alone() {
         mode(0o600);
         assert_eq!(extra_configs::entries().len(), 1);
     }
+
+    // A registry that cannot be parsed is an error to the scan that deletes
+    // what it does not find, not an empty registry.
+    PitchforkToml::all_merged_all_namespaces_blocking().unwrap();
+    let good = std::fs::read_to_string(&registry).unwrap();
+    std::fs::write(&registry, "[namespaces.fresh\n").unwrap();
+    PitchforkToml::all_merged_all_namespaces_blocking().unwrap_err();
+    std::fs::write(&registry, good).unwrap();
+
+    // A user config behind a directory that denies access has no metadata, but
+    // is not missing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = root.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("config.toml"), "").unwrap();
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(private.join("config.toml"), &config).unwrap();
+        assert_eq!(extra_configs::entries().len(), 1);
+        let mode = |mode| {
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o000);
+        if std::fs::read_to_string(&config).is_err() {
+            assert!(extra_configs::entries().is_empty());
+            assert!(names().is_empty());
+        }
+        mode(0o700);
+        assert_eq!(extra_configs::entries().len(), 1);
+    }
 }
