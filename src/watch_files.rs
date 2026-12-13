@@ -210,12 +210,67 @@ pub fn expand_watch_patterns(
     let mut targets = HashMap::new();
     for pattern in patterns {
         for alt in relative_alternatives(pattern) {
-            for (dir, mode) in watch_targets_for_pattern(&alt, base_dir) {
+            let (base_dir, alt) = resolve_dot_components(&alt, base_dir);
+            for (dir, mode) in watch_targets_for_pattern(&alt, &base_dir) {
                 insert_watch_target(&mut targets, normalize_watch_path(&dir), mode);
             }
         }
     }
     targets
+}
+
+/// Expand a leading `~` in a watch pattern to `home`. The home directory is
+/// escaped, so glob characters in its name are matched literally.
+pub fn expand_pattern_tilde(pattern: &str, home: &Path) -> String {
+    let Some(rest) = pattern.strip_prefix('~') else {
+        return pattern.to_string();
+    };
+    // `~user` and names that merely start with `~` are left alone
+    if !rest.is_empty() && !rest.starts_with(std::path::is_separator) {
+        return pattern.to_string();
+    }
+    let home = normalize_path_for_glob(&home.to_string_lossy());
+    let home = escape_glob_literal(home.trim_end_matches('/'));
+    format!("{home}{rest}")
+}
+
+/// Resolve the `.` and `..` components ahead of a pattern's first glob, which
+/// would otherwise be compared literally and never match a changed path.
+/// Returns the base directory and the pattern that remains relative to it.
+/// Patterns without such components are returned unchanged.
+fn resolve_dot_components(pattern: &str, base_dir: &Path) -> (PathBuf, String) {
+    if !pattern
+        .split(std::path::is_separator)
+        .any(|part| part == "." || part == "..")
+    {
+        return (base_dir.to_path_buf(), pattern.to_string());
+    }
+    let mut components = Path::new(pattern).components().collect_vec();
+    let Some(file_part) = components.pop() else {
+        return (base_dir.to_path_buf(), pattern.to_string());
+    };
+    let mut dir = base_dir.to_path_buf();
+    let mut rest = components.into_iter().peekable();
+    while let Some(part) = rest.next_if(|c| !is_glob_component(c)) {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => dir = parent_dir(&dir),
+            part => dir.push(part),
+        }
+    }
+    let rest = rest
+        .chain([file_part])
+        .map(|c| c.as_os_str().to_string_lossy())
+        .join("/");
+    (dir, rest)
+}
+
+/// The directory `dir/..` refers to. Unix follows a symlinked `dir` before
+/// taking its parent; Windows drops the component from the path as written.
+fn parent_dir(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    let dir = &dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    dir.parent().unwrap_or(dir).to_path_buf()
 }
 
 /// Brace alternatives of `pattern`, kept relative to the base directory when
@@ -455,6 +510,8 @@ pub fn path_matches_patterns(changed_path: &Path, patterns: &[String], base_dir:
     for pattern in patterns.iter().flat_map(|p| relative_alternatives(p)) {
         // Strip leading "./" from patterns to handle relative path prefixes
         let normalized_pattern = pattern.strip_prefix("./").unwrap_or(&pattern);
+        let (base_dir, normalized_pattern) = resolve_dot_components(normalized_pattern, base_dir);
+        let normalized_pattern = normalized_pattern.as_str();
 
         // Build the full pattern and normalize to use forward slashes
         let full_pattern = if Path::new(normalized_pattern).is_absolute() {
@@ -548,6 +605,73 @@ mod tests {
     fn expand(patterns: &[&str], base_dir: &Path) -> HashMap<PathBuf, RecursiveMode> {
         let patterns = patterns.iter().map(|p| p.to_string()).collect_vec();
         expand_watch_patterns(&patterns, base_dir)
+    }
+
+    #[test]
+    fn test_parent_components_are_resolved() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = canon(temp_dir.path());
+        let base_dir = root.join("home/.config");
+        let installs = root.join("home/.local/installs");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(installs.join("tool")).unwrap();
+        let changed = installs.join("tool/latest");
+
+        for pattern in [
+            "../.local/installs/tool/latest",
+            "./../.local/./installs/tool/latest",
+            "../.local/*/tool/latest",
+            "{src,../.local/installs}/tool/latest",
+        ] {
+            assert!(
+                expand(&[pattern], &base_dir).contains_key(&installs.join("tool")),
+                "{pattern}"
+            );
+            assert!(
+                path_matches_patterns(&changed, &[pattern.to_string()], &base_dir),
+                "{pattern}"
+            );
+        }
+
+        let absolute = format!("{}/../.local/installs/tool/latest", base_dir.display());
+        assert!(path_matches_patterns(&changed, &[absolute], &base_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parent_of_symlinked_directory_is_the_targets_parent() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = canon(temp_dir.path());
+        fs::create_dir_all(root.join("real/project")).unwrap();
+        fs::create_dir_all(root.join("links")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/project"), root.join("links/project")).unwrap();
+
+        let changed = root.join("real/shared.toml");
+        assert!(path_matches_patterns(
+            &changed,
+            &["../shared.toml".to_string()],
+            &root.join("links/project")
+        ));
+    }
+
+    #[test]
+    fn test_expand_pattern_tilde() {
+        let temp_dir = TempDir::new().unwrap();
+        let home = canon(temp_dir.path()).join("user[1]");
+        fs::create_dir_all(home.join("app")).unwrap();
+        let base_dir = temp_dir.path().join("project");
+
+        let pattern = expand_pattern_tilde("~/app/latest", &home);
+        assert!(expand(&[&pattern], &base_dir).contains_key(&home.join("app")));
+        assert!(path_matches_patterns(
+            &home.join("app/latest"),
+            &[pattern],
+            &base_dir
+        ));
+
+        for unchanged in ["~other/app", "~app", "src/~/app"] {
+            assert_eq!(expand_pattern_tilde(unchanged, &home), unchanged);
+        }
     }
 
     #[test]

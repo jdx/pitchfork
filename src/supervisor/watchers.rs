@@ -15,8 +15,8 @@ use crate::pitchfork_toml::{PitchforkToml, WatchMode};
 use crate::procs::PROCS;
 use crate::settings::settings;
 use crate::watch_files::{
-    WatchEvents, WatchFiles, expand_watch_patterns, insert_watch_target, path_matches_patterns,
-    watched_entries,
+    WatchEvents, WatchFiles, expand_pattern_tilde, expand_watch_patterns, insert_watch_target,
+    path_matches_patterns, watched_entries,
 };
 use crate::{Result, env};
 use notify::RecursiveMode;
@@ -382,7 +382,14 @@ impl Supervisor {
             .filter(|d| !d.watch.is_empty() && d.pid.is_some() && d.status.is_running())
             .map(|d| {
                 let base_dir = d.watch_base_dir.clone().unwrap_or_else(|| env::CWD.clone());
-                (d.id.clone(), d.watch.clone(), base_dir, d.watch_mode)
+                // `~` is the daemon user's home, as it is in `dir`
+                let home = env::expand_tilde_for_user("~", d.user.as_deref());
+                let patterns = d
+                    .watch
+                    .iter()
+                    .map(|p| expand_pattern_tilde(p, &home))
+                    .collect();
+                (d.id.clone(), patterns, base_dir, d.watch_mode)
             })
             .collect()
     }
