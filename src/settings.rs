@@ -197,6 +197,7 @@ pub struct SettingsGeneral {
     /// - `~/.cargo/bin/mise`
     /// - `/usr/local/bin/mise`
     /// - `/opt/homebrew/bin/mise`
+    /// - `/usr/bin/mise`, where Linux system packages install it
     /// - on Windows, `mise.exe` on `PATH`
     ///
     /// Set this to an absolute path if mise is installed elsewhere.
@@ -1553,6 +1554,7 @@ impl Settings {
     /// - `~/.cargo/bin/mise`
     /// - `/usr/local/bin/mise`
     /// - `/opt/homebrew/bin/mise`
+    /// - `/usr/bin/mise`, where Linux system packages install it
     /// - on Windows, `mise.exe` on `PATH`
     ///
     /// Returns `None` if mise cannot be found.
@@ -1615,6 +1617,7 @@ impl Settings {
             home.join(".cargo/bin/mise"),
             PathBuf::from("/usr/local/bin/mise"),
             PathBuf::from("/opt/homebrew/bin/mise"),
+            PathBuf::from("/usr/bin/mise"),
         ];
 
         candidates.into_iter().find(|p| p.is_file()).or_else(|| {
