@@ -264,17 +264,33 @@ fn resolve_dot_components(pattern: &str, base_dir: &Path) -> (PathBuf, String) {
     let mut dir = base_dir.to_path_buf();
     let mut rest = components.into_iter().peekable();
     while let Some(part) = rest.next_if(|c| !is_glob_component(c)) {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => dir = parent_dir(&dir),
-            part => dir.push(part),
+        push_component(&mut dir, part);
+    }
+    // A final `.` or `..` names a directory: resolve it too, then match that
+    // directory by name in its parent.
+    if rest.peek().is_none() && matches!(file_part, Component::CurDir | Component::ParentDir) {
+        push_component(&mut dir, file_part);
+        if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+            let name = escape_glob_literal(&name.to_string_lossy());
+            return (parent.to_path_buf(), name);
         }
+        // A filesystem root has no parent to watch it from
+        return (dir, String::new());
     }
     let rest = rest
         .chain([file_part])
         .map(|c| c.as_os_str().to_string_lossy())
         .join("/");
     (dir, rest)
+}
+
+/// Append a literal pattern component to `dir`, applying `.` and `..`.
+fn push_component(dir: &mut PathBuf, part: Component) {
+    match part {
+        Component::CurDir => {}
+        Component::ParentDir => *dir = parent_dir(dir),
+        part => dir.push(part),
+    }
 }
 
 /// The directory `dir/..` refers to. Unix follows a symlinked `dir` before
@@ -647,6 +663,34 @@ mod tests {
 
         let absolute = format!("{}/../.local/installs/tool/latest", base_dir.display());
         assert!(path_matches_patterns(&changed, &[absolute], &base_dir));
+    }
+
+    #[test]
+    fn test_trailing_dot_components_are_resolved() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = canon(temp_dir.path()).join("app[1]");
+        let base_dir = root.join("project");
+        fs::create_dir_all(base_dir.join("src")).unwrap();
+
+        for (pattern, changed) in [
+            ("..", root.clone()),
+            (".", base_dir.clone()),
+            ("src/..", base_dir.clone()),
+            ("src/../..", root.clone()),
+        ] {
+            let patterns = [pattern.to_string()];
+            assert!(
+                expand(&[pattern], &base_dir).contains_key(changed.parent().unwrap()),
+                "{pattern}"
+            );
+            assert!(
+                path_matches_patterns(&changed, &patterns, &base_dir),
+                "{pattern}"
+            );
+        }
+
+        let patterns = expand_pattern_tilde("~/src/..", &base_dir);
+        assert!(path_matches_patterns(&base_dir, &patterns, &root));
     }
 
     #[cfg(unix)]
