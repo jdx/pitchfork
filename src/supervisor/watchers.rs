@@ -27,6 +27,19 @@ use tokio::time;
 
 type WatchConfig = (DaemonId, Vec<String>, PathBuf, WatchMode);
 
+/// Expand `~` in a daemon's watch patterns to the daemon user's home, as in `dir`.
+fn expand_config_tilde((mut config, user): (WatchConfig, Option<String>)) -> WatchConfig {
+    if config.1.iter().any(|p| p.contains('~')) {
+        let home = env::expand_tilde_for_user("~", user.as_deref());
+        config.1 = config
+            .1
+            .iter()
+            .flat_map(|p| expand_pattern_tilde(p, &home))
+            .collect();
+    }
+    config
+}
+
 /// Build an optional archive hook from the configured settings.
 fn build_archive_hook(config: &crate::settings::SettingsLogsArchiveHook) -> Option<ArchiveHook> {
     let command = config.command.trim();
@@ -375,23 +388,33 @@ impl Supervisor {
     /// their state records keep the `watch` patterns they were last started
     /// with even after those are removed from the config.
     pub(crate) async fn get_all_watch_configs(&self) -> Vec<WatchConfig> {
-        let state = self.state_file.lock().await;
-        state
-            .daemons
-            .values()
-            .filter(|d| !d.watch.is_empty() && d.pid.is_some() && d.status.is_running())
-            .map(|d| {
-                let base_dir = d.watch_base_dir.clone().unwrap_or_else(|| env::CWD.clone());
-                // `~` is the daemon user's home, as it is in `dir`
-                let home = env::expand_tilde_for_user("~", d.user.as_deref());
-                let patterns = d
-                    .watch
-                    .iter()
-                    .map(|p| expand_pattern_tilde(p, &home))
-                    .collect();
-                (d.id.clone(), patterns, base_dir, d.watch_mode)
+        // Copy what is needed so the state lock is not held during account lookups
+        let daemons: Vec<_> = {
+            let state = self.state_file.lock().await;
+            state
+                .daemons
+                .values()
+                .filter(|d| !d.watch.is_empty() && d.pid.is_some() && d.status.is_running())
+                .map(|d| {
+                    let base_dir = d.watch_base_dir.clone().unwrap_or_else(|| env::CWD.clone());
+                    let config = (d.id.clone(), d.watch.clone(), base_dir, d.watch_mode);
+                    (config, d.user.clone())
+                })
+                .collect()
+        };
+        if !daemons
+            .iter()
+            .any(|((_, patterns, _, _), _)| patterns.iter().any(|p| p.contains('~')))
+        {
+            return daemons.into_iter().map(|(config, _)| config).collect();
+        }
+        // Looking up a user's home can block on the account service
+        tokio::task::spawn_blocking(move || daemons.into_iter().map(expand_config_tilde).collect())
+            .await
+            .unwrap_or_else(|e| {
+                error!("Failed to expand watch patterns: {e}");
+                vec![]
             })
-            .collect()
     }
 
     async fn restart_for_changed_paths(

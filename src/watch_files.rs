@@ -219,19 +219,31 @@ pub fn expand_watch_patterns(
     targets
 }
 
-/// Expand a leading `~` in a watch pattern to `home`. The home directory is
-/// escaped, so glob characters in its name are matched literally.
-pub fn expand_pattern_tilde(pattern: &str, home: &Path) -> String {
-    let Some(rest) = pattern.strip_prefix('~') else {
-        return pattern.to_string();
-    };
-    // `~user` and names that merely start with `~` are left alone
-    if !rest.is_empty() && !rest.starts_with(std::path::is_separator) {
-        return pattern.to_string();
+/// Expand a leading `~/` in a watch pattern to `home`, returning one pattern
+/// per brace alternative. A pattern without `~` is returned unchanged.
+pub fn expand_pattern_tilde(pattern: &str, home: &Path) -> Vec<String> {
+    if !pattern.contains('~') {
+        return vec![pattern.to_string()];
     }
-    let home = normalize_path_for_glob(&home.to_string_lossy());
-    let home = escape_glob_literal(home.trim_end_matches('/'));
-    format!("{home}{rest}")
+    relative_alternatives(pattern)
+        .into_iter()
+        .map(|alt| {
+            // `~user` and names that merely start with `~` are left alone
+            let Some(rest) = alt
+                .strip_prefix('~')
+                .and_then(|rest| rest.strip_prefix(std::path::is_separator))
+            else {
+                return alt;
+            };
+            // `..` is resolved while the home directory is still a path: once
+            // escaped, glob characters in its name would look like a glob.
+            let rest = rest.trim_start_matches(std::path::is_separator);
+            let (dir, rest) = resolve_dot_components(rest, home);
+            let dir = normalize_path_for_glob(&dir.to_string_lossy());
+            let dir = escape_glob_literal(dir.trim_end_matches('/'));
+            format!("{dir}/{rest}")
+        })
+        .collect()
 }
 
 /// Resolve the `.` and `..` components ahead of a pattern's first glob, which
@@ -661,16 +673,27 @@ mod tests {
         fs::create_dir_all(home.join("app")).unwrap();
         let base_dir = temp_dir.path().join("project");
 
-        let pattern = expand_pattern_tilde("~/app/latest", &home);
-        assert!(expand(&[&pattern], &base_dir).contains_key(&home.join("app")));
-        assert!(path_matches_patterns(
-            &home.join("app/latest"),
-            &[pattern],
-            &base_dir
-        ));
+        // `..` out of a home whose name has glob characters
+        let shared = home.parent().unwrap().join("shared");
+        fs::create_dir_all(&shared).unwrap();
+
+        for (pattern, changed) in [
+            ("~/app/latest", home.join("app/latest")),
+            ("~/../shared/latest", shared.join("latest")),
+            ("~/{../shared,missing}/latest", shared.join("latest")),
+            ("{~/app,src}/latest", home.join("app/latest")),
+        ] {
+            let patterns = expand_pattern_tilde(pattern, &home);
+            let dirs = expand_watch_patterns(&patterns, &base_dir);
+            assert!(dirs.contains_key(changed.parent().unwrap()), "{pattern}");
+            assert!(
+                path_matches_patterns(&changed, &patterns, &base_dir),
+                "{pattern}"
+            );
+        }
 
         for unchanged in ["~other/app", "~app", "src/~/app"] {
-            assert_eq!(expand_pattern_tilde(unchanged, &home), unchanged);
+            assert_eq!(expand_pattern_tilde(unchanged, &home), [unchanged]);
         }
     }
 
