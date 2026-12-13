@@ -127,11 +127,16 @@ pub fn entries() -> Vec<Entry> {
     let meta = paths.map(|path| current_meta(path));
     if !cache.initialized || cache.meta != meta {
         let mut namespaces = IndexMap::new();
+        let mut unreadable = false;
         for (path, meta) in paths.into_iter().zip(meta) {
             if meta.is_none() {
                 continue;
             }
-            match std::fs::read_to_string(path)
+            let content = std::fs::read_to_string(path);
+            // Restoring a file's permissions changes neither its modification
+            // time nor its size, so a failed read must not be cached.
+            unreadable |= content.is_err();
+            match content
                 .into_diagnostic()
                 .and_then(|s| parse_registrations(&s))
             {
@@ -151,7 +156,7 @@ pub fn entries() -> Vec<Entry> {
         }
         cache.entries = entries_of(namespaces);
         cache.meta = meta;
-        cache.initialized = true;
+        cache.initialized = !unreadable;
         cache.label_index = None;
     }
     let mut entries = cache.entries.clone();

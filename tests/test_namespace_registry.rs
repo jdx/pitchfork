@@ -120,4 +120,22 @@ fn registrations_leave_the_user_config_alone() {
     std::fs::write(&config, "[namespaces.fresh\n").unwrap();
     assert!(names().is_empty());
     assert!(extra_configs::entries().is_empty());
+
+    // A read that failed is retried: restoring permission changes neither the
+    // modification time nor the size.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        std::fs::write(&config, "").unwrap();
+        mode(0o000);
+        // Root reads the file regardless, leaving nothing to retry.
+        if std::fs::read_to_string(&config).is_err() {
+            assert!(extra_configs::entries().is_empty());
+        }
+        mode(0o600);
+        assert_eq!(extra_configs::entries().len(), 1);
+    }
 }

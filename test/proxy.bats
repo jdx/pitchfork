@@ -1933,7 +1933,7 @@ EOT
   assert_equal "$(jq -r '.[0].label' <<< "$output")" second
   assert_equal "$(jq -r 'length' <<< "$output")" 1
   assert_equal "$(jq -r '.[0].config | length' <<< "$output")" 1
-  run grep -c '^label = "second"$' "$PITCHFORK_CONFIG_DIR/config.toml"
+  run grep -c '^label = "second"$' "$PITCHFORK_CONFIG_DIR/registry.toml"
   assert_output 1
 
   run "${add[@]}"
@@ -1964,7 +1964,7 @@ EOT
   assert_success
   run pitchfork config list --json
   assert_equal "$(jq -r '.[0].label' <<< "$output")" shop
-  run grep -c '^label = "shop"$' "$PITCHFORK_CONFIG_DIR/config.toml"
+  run grep -c '^label = "shop"$' "$PITCHFORK_CONFIG_DIR/registry.toml"
   assert_output 1
 
   # The last removal leaves no registration, and no stale label behind it.
@@ -1972,7 +1972,7 @@ EOT
   assert_success
   run pitchfork config list --json
   assert_output "[]"
-  run grep -c '^label' "$PITCHFORK_CONFIG_DIR/config.toml"
+  run grep -c '^label' "$PITCHFORK_CONFIG_DIR/registry.toml"
   assert_output 0
 
   # Registering again without --label does not revive the old one.
