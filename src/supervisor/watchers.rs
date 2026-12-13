@@ -25,7 +25,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::time;
 
-type WatchConfig = (DaemonId, Vec<String>, PathBuf, WatchMode);
+/// A daemon's watch: its id, the patterns to match, their base directory, the
+/// watch mode, and the patterns as configured. Matching uses `~` expanded and
+/// resolved against the filesystem, so only the configured ones tell whether
+/// the config changed.
+type WatchConfig = (DaemonId, Vec<String>, PathBuf, WatchMode, Vec<String>);
 
 /// Expand `~` in a daemon's watch patterns to the daemon user's home, as in `dir`.
 fn expand_config_tilde((mut config, user): (WatchConfig, Option<String>)) -> WatchConfig {
@@ -397,14 +401,20 @@ impl Supervisor {
                 .filter(|d| !d.watch.is_empty() && d.pid.is_some() && d.status.is_running())
                 .map(|d| {
                     let base_dir = d.watch_base_dir.clone().unwrap_or_else(|| env::CWD.clone());
-                    let config = (d.id.clone(), d.watch.clone(), base_dir, d.watch_mode);
+                    let config = (
+                        d.id.clone(),
+                        d.watch.clone(),
+                        base_dir,
+                        d.watch_mode,
+                        d.watch.clone(),
+                    );
                     (config, d.user.clone())
                 })
                 .collect()
         };
         if !daemons
             .iter()
-            .any(|((_, patterns, _, _), _)| patterns.iter().any(|p| p.contains('~')))
+            .any(|((_, patterns, ..), _)| patterns.iter().any(|p| p.contains('~')))
         {
             return daemons.into_iter().map(|(config, _)| config).collect();
         }
@@ -425,7 +435,7 @@ impl Supervisor {
         let mut daemons_to_restart = HashSet::new();
 
         for changed_path in &changed_paths {
-            for (id, patterns, base_dir, _) in watch_configs {
+            for (id, patterns, base_dir, ..) in watch_configs {
                 if path_matches_patterns(changed_path, patterns, base_dir) {
                     info!(
                         "File {} matched pattern for daemon {}, scheduling restart",
@@ -1212,7 +1222,13 @@ impl Supervisor {
             .filter(|(_, d)| !d.watch.is_empty())
             .map(|(id, d)| {
                 let base_dir = crate::ipc::batch::resolve_config_base_dir(d.path.as_deref());
-                (id.clone(), d.watch.clone(), base_dir, d.watch_mode)
+                (
+                    id.clone(),
+                    d.watch.clone(),
+                    base_dir,
+                    d.watch_mode,
+                    d.watch.clone(),
+                )
             })
             .collect();
 
@@ -1282,7 +1298,9 @@ impl Supervisor {
                 let expanded = tokio::task::spawn_blocking(move || {
                     configs
                         .iter()
-                        .map(|(_, patterns, base_dir, _)| expand_watch_patterns(patterns, base_dir))
+                        .map(|(_, patterns, base_dir, ..)| {
+                            expand_watch_patterns(patterns, base_dir)
+                        })
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -1297,11 +1315,11 @@ impl Supervisor {
                 let mut new_dirs: HashMap<PathBuf, RecursiveMode> = HashMap::new();
                 let mut new_dir_configs: Vec<WatchConfig> = vec![];
                 for (config, dirs) in watch_configs.iter().zip(&expanded) {
-                    let (id, patterns, _, _) = config;
+                    let (id, _, _, _, configured) = config;
                     let Some((prev_patterns, prev_dirs)) = prev_expansions.get(id) else {
                         continue;
                     };
-                    if prev_patterns != patterns {
+                    if prev_patterns != configured {
                         continue;
                     }
                     let mut has_new = false;
@@ -1318,12 +1336,12 @@ impl Supervisor {
                 prev_expansions = watch_configs
                     .iter()
                     .zip(&expanded)
-                    .map(|((id, patterns, _, _), dirs)| {
-                        (id.clone(), (patterns.clone(), dirs.clone()))
+                    .map(|((id, _, _, _, configured), dirs)| {
+                        (id.clone(), (configured.clone(), dirs.clone()))
                     })
                     .collect();
 
-                for ((id, _, _, watch_mode), dirs) in watch_configs.iter().zip(expanded) {
+                for ((id, _, _, watch_mode, _), dirs) in watch_configs.iter().zip(expanded) {
                     for (dir, mode) in dirs {
                         dir_to_daemons
                             .entry(dir.clone())
