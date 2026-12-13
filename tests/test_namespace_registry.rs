@@ -140,6 +140,8 @@ fn registrations_leave_the_user_config_alone() {
         assert_eq!(extra_configs::entries().len(), 1);
     }
 
+    std::fs::write(&config, "").unwrap();
+
     // A registry that cannot be parsed is an error to the scan that deletes
     // what it does not find, not an empty registry.
     namespace_registry::try_merged().unwrap();
