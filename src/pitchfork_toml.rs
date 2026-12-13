@@ -1551,6 +1551,15 @@ pub(crate) fn current_meta(path: &Path) -> Option<(SystemTime, u64)> {
     Some((md.modified().ok()?, md.len()))
 }
 
+/// The files a merge of `paths` depends on: those it reads, plus the namespace
+/// registry. The registry is not merged, but it names the namespace of attached
+/// files, and another process can rewrite it without touching any of them.
+pub(crate) fn cache_sources(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut sources = paths.to_vec();
+    sources.push(env::PITCHFORK_NAMESPACE_REGISTRY.clone());
+    sources
+}
+
 /// Snapshot all (path, (mtime, size)) pairs for a list of paths.
 fn snapshot_meta(paths: &[PathBuf]) -> Vec<(PathBuf, Option<(SystemTime, u64)>)> {
     paths.iter().map(|p| (p.clone(), current_meta(p))).collect()
@@ -2227,6 +2236,7 @@ impl PitchforkToml {
     /// `pitchfork.toml` files in separate directories that share the same directory name).
     pub fn all_merged_from(cwd: &Path) -> Result<PitchforkToml> {
         let paths = Self::list_paths_from(cwd);
+        let sources = cache_sources(&paths);
 
         // Fast path: check the cache under a short-lived lock.
         // We canonicalize cwd for a stable key. If canonicalization fails
@@ -2236,7 +2246,7 @@ impl PitchforkToml {
         {
             let cache = CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get(&cache_key)
-                && meta_matches(&paths, &entry.source_meta)
+                && meta_matches(&sources, &entry.source_meta)
             {
                 return Ok(entry.config.clone());
             }
@@ -2247,7 +2257,7 @@ impl PitchforkToml {
         // match the current values on the next call, forcing a re-read.
         // Taking the snapshot after the read would store old content with new
         // metadata, serving stale data indefinitely.
-        let snapshot = snapshot_meta(&paths);
+        let snapshot = snapshot_meta(&sources);
         let pt = Self::all_merged_from_uncached(&paths)?;
 
         // Store in cache.

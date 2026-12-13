@@ -37,7 +37,7 @@ fn registrations_leave_the_user_config_alone() {
 
     // `config add`
     let generated = root.join("app/generated.toml");
-    std::fs::write(&generated, "").unwrap();
+    std::fs::write(&generated, "[daemons.web]\nrun = \"true\"\n").unwrap();
     assert!(extra_configs::add("app", &root.join("app"), &generated, Some("shop")).unwrap());
     untouched();
     assert_eq!(names(), ["app", "hand"]);
@@ -47,6 +47,26 @@ fn registrations_leave_the_user_config_alone() {
     assert_eq!(listed[0].label.as_deref(), Some("shop"));
     // A conflict with a hand-written entry is still a conflict.
     extra_configs::add("hand", &root.join("app"), &root.join("other.toml"), None).unwrap_err();
+
+    // A long-lived process sees another one rename the registration, though
+    // none of the config files it reads changed.
+    let ids = || -> Vec<String> {
+        PitchforkToml::all_merged_from(&root.join("app"))
+            .unwrap()
+            .daemons
+            .keys()
+            .map(|id| id.qualified())
+            .collect()
+    };
+    assert_eq!(ids(), ["app/web"]);
+    let original = std::fs::read_to_string(&registry).unwrap();
+    std::fs::write(
+        &registry,
+        original.replace("[namespaces.app]", "[namespaces.renamed]"),
+    )
+    .unwrap();
+    assert_eq!(ids(), ["renamed/web"]);
+    std::fs::write(&registry, original).unwrap();
 
     // `config remove`
     assert_eq!(
