@@ -3045,11 +3045,14 @@ impl PitchforkToml {
     }
     /// Every registered namespace: those in `registry.toml`, plus the
     /// `[namespaces]` entries of the user config, which take precedence.
+    ///
+    /// Empty when the user config cannot be read: which registry entries it
+    /// overrides is unknown, so none of them can be trusted.
     pub fn read_global_namespaces() -> IndexMap<String, NamespaceEntry> {
-        let config = Self::read(&*env::PITCHFORK_GLOBAL_CONFIG_USER)
-            .map(|pt| pt.namespaces)
-            .unwrap_or_default();
-        crate::namespace_registry::merged(config)
+        match Self::read(&*env::PITCHFORK_GLOBAL_CONFIG_USER) {
+            Ok(pt) => crate::namespace_registry::merged(pt.namespaces),
+            Err(_) => IndexMap::new(),
+        }
     }
 
     /// Register `name` at `dir`, or repoint its existing entry.

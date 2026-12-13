@@ -136,10 +136,17 @@ pub fn entries() -> Vec<Entry> {
                 .and_then(|s| parse_registrations(&s))
             {
                 Ok(found) => namespaces.extend(found),
-                Err(e) => warn!(
-                    "cannot read external configuration registry {}: {e}",
-                    path.display()
-                ),
+                Err(e) => {
+                    warn!(
+                        "cannot read external configuration registry {}: {e}",
+                        path.display()
+                    );
+                    // Which entries an unreadable user config overrides is
+                    // unknown, so the registry's cannot be trusted either.
+                    if path == &*env::PITCHFORK_GLOBAL_CONFIG_USER {
+                        namespaces.clear();
+                    }
+                }
             }
         }
         cache.entries = entries_of(namespaces);

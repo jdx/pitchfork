@@ -108,4 +108,16 @@ fn registrations_leave_the_user_config_alone() {
     assert_eq!(names(), ["fresh"]);
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(!text.contains("namespaces.hand"), "{text}");
+
+    // An unreadable user config might override any registration, so none
+    // takes effect until it is fixed.
+    std::fs::write(
+        &registry,
+        "[namespaces.fresh]\ndir = \"/fresh\"\nconfig = [\"a.toml\"]\n",
+    )
+    .unwrap();
+    assert_eq!(extra_configs::entries().len(), 1);
+    std::fs::write(&config, "[namespaces.fresh\n").unwrap();
+    assert!(names().is_empty());
+    assert!(extra_configs::entries().is_empty());
 }
