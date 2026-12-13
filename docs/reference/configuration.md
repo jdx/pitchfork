@@ -120,7 +120,8 @@ worktree_label = "fix-login"
 With the proxy enabled, the daemon `api` uses
 `api.fix-login.<project>.<tld>`. Set this in `pitchfork.local.toml` or an external
 config registered for the checkout so other worktrees do not inherit the same
-label. It has no effect in the primary checkout.
+label. It has no effect in the primary checkout; use
+[`primary_label`](#top-level-primary_label-optional) there.
 
 The value is a Tera template rendered for each worktree with `worktree.name`,
 `worktree.parent`, and `worktree.path`, so a committed rule can give every
@@ -131,6 +132,19 @@ worktree_label = "{{ worktree.parent }}"
 ```
 
 See [hostnames](/guides/port-management#hostnames).
+
+### Top-level `primary_label` (optional)
+
+Gives the primary git checkout a label in proxy hostnames, so its URLs have the
+same shape as a linked worktree's.
+
+```toml
+primary_label = "main"
+```
+
+With the proxy enabled, the daemon `api` uses `api.main.<project>.<tld>`. It has
+no effect in a linked worktree, so it can be committed. The value is a template
+with the same variables as `worktree_label`.
 
 ## Shared environment
 

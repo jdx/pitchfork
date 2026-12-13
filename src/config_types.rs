@@ -2708,7 +2708,8 @@ pub enum ProxyConfig {
     Disabled,
     /// `proxy = true` — the default; a hostname is derived from the daemon name.
     Enabled,
-    /// `proxy = "<name>"` — the daemon label to use instead of the daemon name.
+    /// `proxy = "<name>"` — the daemon label to use instead of the daemon name,
+    /// or `"@"` to serve the daemon at its checkout's own address.
     Name(String),
 }
 
@@ -2760,7 +2761,7 @@ impl JsonSchema for ProxyConfig {
 
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "Proxy routing: false = no hostname, true = default hostname, string = daemon label override",
+            "description": "Proxy routing: false = no hostname, true = default hostname, string = daemon label override, \"@\" = the checkout's own address",
             "oneOf": [
                 { "type": "boolean" },
                 { "type": "string" }

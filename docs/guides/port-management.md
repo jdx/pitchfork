@@ -502,7 +502,7 @@ settings; the examples in the quick start use HTTP on port 8088.
 |-------|--------|
 | Project | The `label` of the primary checkout's registration, else its explicit namespace (including a registered one), else its directory name |
 | Worktree | The linked worktree's `worktree_label`, or its directory name |
-| Daemon | The daemon's `proxy` string, or its name |
+| Daemon | The daemon's `proxy` string, or its name; `"@"` for none |
 
 Labels use lowercase ASCII letters, digits, and hyphens. Other characters
 become hyphens, repeated and leading/trailing hyphens are removed, and labels
@@ -625,6 +625,49 @@ that honor `HOST` therefore bind to loopback. This now applies to automatic
 hostnames as well as slugs. A daemon with `proxy = false` and no slug does not
 receive this variable; LAN mode also leaves it unset.
 
+### Serve a Daemon at the Checkout's Address
+
+Set `proxy = "@"` to serve a daemon at its checkout's own address, without a
+daemon label. This suits an app's front door, with other daemons beneath it:
+
+```toml
+[daemons.app]
+run = "caddy run"
+port = 3000
+proxy = "@"            # myproject.localhost, fix-login.myproject.localhost
+
+[daemons.emails]
+run = "npm run emails"
+port = 3001            # emails.myproject.localhost
+```
+
+The daemon replaces the project or worktree page at that address. The page is
+still available from the web UI's own address. With `proxy.wildcard` enabled
+(the default), names under the address that no daemon claims also reach this
+daemon, such as `tenant.myproject.localhost`. In the primary checkout, that
+includes the name of a worktree the proxy does not know.
+
+### Label the Primary Checkout
+
+The primary checkout has no label of its own. To give its URLs the same shape as
+a worktree's, set `primary_label`:
+
+```toml
+primary_label = "main"
+```
+
+| Daemon | Primary checkout | Worktree `fix-login` |
+|--------|------------------|----------------------|
+| `app` with `proxy = "@"` | `main.myproject.localhost` | `fix-login.myproject.localhost` |
+| `emails` | `emails.main.myproject.localhost` | `emails.fix-login.myproject.localhost` |
+
+`myproject.localhost` then opens the project page, and
+`emails.myproject.localhost` still reaches the primary checkout's daemon. The key
+has no effect in a linked worktree, so it can be committed. It accepts the same
+template variables as `worktree_label`. If a worktree has the same label, the
+worktree keeps it and `pitchfork proxy status` reports the clash under
+**Conflicts**.
+
 ### Worktree Namespaces
 
 Hostnames distinguish checkouts, but daemon identity still depends on the
@@ -646,7 +689,7 @@ still served by the checkout that declares it.
 
 ### Reserved Addresses and Conflicts
 
-`<project>.<tld>` opens the project page, and `<worktree>.<project>.<tld>`
+Unless a daemon takes the address with `proxy = "@"`, `<project>.<tld>` opens the project page, and `<worktree>.<project>.<tld>`
 opens that worktree's stack in the [web UI](/guides/web-ui#projects-and-stacks).
 Both redirect to the web UI's address. Opening these pages does not start any
 daemons.

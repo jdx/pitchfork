@@ -340,6 +340,9 @@ struct PitchforkTomlRaw {
     /// Hostname label for this checkout when it is a linked git worktree.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub worktree_label: Option<String>,
+    /// Hostname label for the primary git checkout.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub primary_label: Option<String>,
     #[serde(default)]
     pub daemons: IndexMap<String, PitchforkTomlDaemonRaw>,
     /// Top-level environment variables applied to all daemons as defaults.
@@ -564,6 +567,12 @@ pub struct PitchforkToml {
     /// `worktree.path`, e.g. `{{ worktree.parent }}`.
     #[schemars(default, with = "Option<String>")]
     pub worktree_label: Option<String>,
+    /// Label the primary git checkout takes in proxy hostnames, as a linked
+    /// worktree takes `worktree_label`: `<daemon>.<label>.<project>.<tld>`.
+    /// Unset by default, and ignored in a linked worktree. A Tera template
+    /// with the same `worktree.*` variables, naming the primary checkout.
+    #[schemars(default, with = "Option<String>")]
+    pub primary_label: Option<String>,
     /// Settings configuration (merged from all config files).
     ///
     /// **Note:** This field exists for serialization round-trips and for
@@ -1677,6 +1686,16 @@ impl PitchforkToml {
     /// where a generator such as mise writes its configuration. Later files win,
     /// matching the ordinary configuration precedence.
     pub fn project_worktree_label(dir: &Path) -> Option<String> {
+        Self::project_label_key(dir, |pt| pt.worktree_label)
+    }
+
+    /// Return the `primary_label` declared for this project, read from the
+    /// same files as [`Self::project_worktree_label`].
+    pub fn project_primary_label(dir: &Path) -> Option<String> {
+        Self::project_label_key(dir, |pt| pt.primary_label)
+    }
+
+    fn project_label_key(dir: &Path, key: fn(Self) -> Option<String>) -> Option<String> {
         let mut label = None;
         let candidates = project_config_family(&dir.join("pitchfork.toml"))
             .into_iter()
@@ -1686,7 +1705,7 @@ impl PitchforkToml {
                 continue;
             }
             if let Ok(pt) = Self::read(&candidate)
-                && let Some(found) = pt.worktree_label
+                && let Some(found) = key(pt)
             {
                 label = Some(found);
             }
@@ -2359,6 +2378,7 @@ impl PitchforkToml {
             env: None,
             namespace: None,
             worktree_label: None,
+            primary_label: None,
             settings: SettingsPartial::default(),
             slugs: IndexMap::new(),
             groups: IndexMap::new(),
@@ -2389,6 +2409,7 @@ impl PitchforkToml {
         let mut pt = Self::new(path.to_path_buf());
         pt.namespace = raw_config.namespace.clone();
         pt.worktree_label = raw_config.worktree_label.clone();
+        pt.primary_label = raw_config.primary_label.clone();
 
         let daemon_names: HashSet<String> = raw_config.daemons.keys().cloned().collect();
         for (short_name, raw_daemon) in raw_config.daemons {
@@ -2574,6 +2595,7 @@ impl PitchforkToml {
             let mut raw = PitchforkTomlRaw {
                 namespace: self.namespace.clone(),
                 worktree_label: self.worktree_label.clone(),
+                primary_label: self.primary_label.clone(),
                 env: self.env.clone(),
                 settings: (!self.settings.is_empty()).then(|| self.settings.clone()),
                 themes: self.themes.clone(),
@@ -2682,6 +2704,9 @@ impl PitchforkToml {
     pub fn merge(&mut self, pt: Self) {
         if pt.worktree_label.is_some() {
             self.worktree_label = pt.worktree_label.clone();
+        }
+        if pt.primary_label.is_some() {
+            self.primary_label = pt.primary_label.clone();
         }
         for (id, d) in pt.daemons {
             self.daemons.insert(id, d);
