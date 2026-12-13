@@ -596,3 +596,39 @@ EOF
     [[ "$(get_daemon_status watch_cancel)" == "stopped" ]]
   done
 }
+
+# `..` after a symlink leads elsewhere once the link exists, so the directory a
+# `~` pattern resolves to can change without any config edit.
+@test "a watch under ~ scans the directory a new symlink leads to" {
+  skip_on_windows ".. follows a symlink only on Unix"
+  mkdir -p "$HOME/releases/v1/app" "$HOME/releases/v1/conf"
+  echo "initial" >"$HOME/releases/v1/conf/app.toml"
+  create_pitchfork_toml <<'EOF2'
+[daemons.tilde_link_watch]
+run = "sleep 60"
+watch = ["~/current/../conf/*.toml"]
+watch_mode = "poll"
+EOF2
+
+  run pitchfork start tilde_link_watch
+  assert_success
+  wait_for_status tilde_link_watch running
+  # The first pass has to record what the pattern leads to before it changes
+  wait_for_supervisor_log "Watching .*tilde_link_watch" 30
+  local original_pid current_pid
+  original_pid="$(get_daemon_pid tilde_link_watch)"
+  [[ -n "$original_pid" ]]
+
+  # The file is already there, so only the scan of the new directory sees it
+  ln -s releases/v1/app "$HOME/current"
+
+  current_pid="$original_pid"
+  for _ in $(seq 1 30); do
+    current_pid="$(get_daemon_pid tilde_link_watch)"
+    [[ -n "$current_pid" && "$current_pid" != "$original_pid" ]] && break
+    sleep 1
+  done
+  [[ -n "$current_pid" && "$current_pid" != "$original_pid" ]]
+
+  pitchfork stop tilde_link_watch
+}

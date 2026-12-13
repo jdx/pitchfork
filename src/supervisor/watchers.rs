@@ -11,12 +11,13 @@ use crate::daemon_status::DaemonStatus;
 use crate::ipc::IpcResponse;
 use crate::log_store::sqlite::LOG_STORE;
 use crate::log_store::{ArchiveHook, LogStore, RetentionPolicy};
+use crate::pitchfork_toml::effective_user;
 use crate::pitchfork_toml::{PitchforkToml, WatchMode};
 use crate::procs::PROCS;
 use crate::settings::settings;
 use crate::watch_files::{
-    WatchEvents, WatchFiles, expand_watch_patterns, insert_watch_target, path_matches_patterns,
-    watched_entries,
+    PatternMatchers, WatchEvents, WatchFiles, expand_pattern_tilde, expand_watch_patterns,
+    insert_watch_target, watched_entries,
 };
 use crate::{Result, env};
 use notify::RecursiveMode;
@@ -25,7 +26,45 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::time;
 
-type WatchConfig = (DaemonId, Vec<String>, PathBuf, WatchMode);
+/// A daemon's watch: its id, the patterns to match, their base directory, the
+/// watch mode, and what was configured. Matching uses `~` expanded and resolved
+/// against the filesystem, so only the configuration tells whether it changed.
+type WatchConfig = (DaemonId, Vec<String>, PathBuf, WatchMode, ConfiguredWatch);
+
+/// The watch patterns as written, and the daemon user whose home `~` is.
+type ConfiguredWatch = (Vec<String>, Option<String>);
+
+/// Expand `~` in a daemon's watch patterns to the daemon user's home, as in `dir`.
+fn expand_config_tilde(mut config: WatchConfig) -> WatchConfig {
+    if config.1.iter().any(|p| p.contains('~')) {
+        let home = env::expand_tilde_for_user("~", config.4.1.as_deref());
+        config.1 = config
+            .1
+            .iter()
+            .flat_map(|p| expand_pattern_tilde(p, &home))
+            .collect();
+    }
+    config
+}
+
+/// The daemons with a watch pattern that matches one of the changed paths.
+fn matching_daemons(changed_paths: &[PathBuf], configs: &[WatchConfig]) -> HashSet<DaemonId> {
+    let mut daemons = HashSet::new();
+    for (id, patterns, base_dir, ..) in configs {
+        let matchers = PatternMatchers::new(patterns, base_dir);
+        for changed_path in changed_paths {
+            if matchers.is_match(changed_path) {
+                info!(
+                    "File {} matched pattern for daemon {}, scheduling restart",
+                    changed_path.display(),
+                    id
+                );
+                daemons.insert(id.clone());
+            }
+        }
+    }
+    daemons
+}
 
 /// Build an optional archive hook from the configured settings.
 fn build_archive_hook(config: &crate::settings::SettingsLogsArchiveHook) -> Option<ArchiveHook> {
@@ -375,16 +414,38 @@ impl Supervisor {
     /// their state records keep the `watch` patterns they were last started
     /// with even after those are removed from the config.
     pub(crate) async fn get_all_watch_configs(&self) -> Vec<WatchConfig> {
-        let state = self.state_file.lock().await;
-        state
-            .daemons
-            .values()
-            .filter(|d| !d.watch.is_empty() && d.pid.is_some() && d.status.is_running())
-            .map(|d| {
-                let base_dir = d.watch_base_dir.clone().unwrap_or_else(|| env::CWD.clone());
-                (d.id.clone(), d.watch.clone(), base_dir, d.watch_mode)
+        // Copy what is needed so the state lock is not held during account lookups
+        let daemons: Vec<_> = {
+            let state = self.state_file.lock().await;
+            state
+                .daemons
+                .values()
+                .filter(|d| !d.watch.is_empty() && d.pid.is_some() && d.status.is_running())
+                .map(|d| {
+                    let base_dir = d.watch_base_dir.clone().unwrap_or_else(|| env::CWD.clone());
+                    (
+                        d.id.clone(),
+                        d.watch.clone(),
+                        base_dir,
+                        d.watch_mode,
+                        (d.watch.clone(), effective_user(d.user.as_deref())),
+                    )
+                })
+                .collect()
+        };
+        if !daemons
+            .iter()
+            .any(|(_, patterns, ..)| patterns.iter().any(|p| p.contains('~')))
+        {
+            return daemons;
+        }
+        // Looking up a user's home can block on the account service
+        tokio::task::spawn_blocking(move || daemons.into_iter().map(expand_config_tilde).collect())
+            .await
+            .unwrap_or_else(|e| {
+                error!("Failed to expand watch patterns: {e}");
+                vec![]
             })
-            .collect()
     }
 
     async fn restart_for_changed_paths(
@@ -392,20 +453,15 @@ impl Supervisor {
         changed_paths: Vec<PathBuf>,
         watch_configs: &[WatchConfig],
     ) {
-        let mut daemons_to_restart = HashSet::new();
-
-        for changed_path in &changed_paths {
-            for (id, patterns, base_dir, _) in watch_configs {
-                if path_matches_patterns(changed_path, patterns, base_dir) {
-                    info!(
-                        "File {} matched pattern for daemon {}, scheduling restart",
-                        changed_path.display(),
-                        id
-                    );
-                    daemons_to_restart.insert(id.clone());
-                }
-            }
-        }
+        // Matching a `..` pattern reads the filesystem, so keep it off the runtime
+        let configs = watch_configs.to_vec();
+        let daemons_to_restart =
+            tokio::task::spawn_blocking(move || matching_daemons(&changed_paths, &configs))
+                .await
+                .unwrap_or_else(|e| {
+                    error!("Failed to match watch patterns: {e}");
+                    HashSet::new()
+                });
 
         for id in daemons_to_restart {
             if let Err(e) = self.restart_watched_daemon(&id).await {
@@ -1182,7 +1238,13 @@ impl Supervisor {
             .filter(|(_, d)| !d.watch.is_empty())
             .map(|(id, d)| {
                 let base_dir = crate::ipc::batch::resolve_config_base_dir(d.path.as_deref());
-                (id.clone(), d.watch.clone(), base_dir, d.watch_mode)
+                (
+                    id.clone(),
+                    d.watch.clone(),
+                    base_dir,
+                    d.watch_mode,
+                    (d.watch.clone(), d.user.clone()),
+                )
             })
             .collect();
 
@@ -1221,7 +1283,7 @@ impl Supervisor {
             // used to recognize directories created since then.
             let mut prev_expansions: HashMap<
                 DaemonId,
-                (Vec<String>, HashMap<PathBuf, RecursiveMode>),
+                (ConfiguredWatch, HashMap<PathBuf, RecursiveMode>),
             > = HashMap::new();
             // Dirs for which wf.watch() failed, retried with backoff. Also
             // suppresses repeated warn-level logs while the failure persists.
@@ -1252,7 +1314,9 @@ impl Supervisor {
                 let expanded = tokio::task::spawn_blocking(move || {
                     configs
                         .iter()
-                        .map(|(_, patterns, base_dir, _)| expand_watch_patterns(patterns, base_dir))
+                        .map(|(_, patterns, base_dir, ..)| {
+                            expand_watch_patterns(patterns, base_dir)
+                        })
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -1267,11 +1331,11 @@ impl Supervisor {
                 let mut new_dirs: HashMap<PathBuf, RecursiveMode> = HashMap::new();
                 let mut new_dir_configs: Vec<WatchConfig> = vec![];
                 for (config, dirs) in watch_configs.iter().zip(&expanded) {
-                    let (id, patterns, _, _) = config;
-                    let Some((prev_patterns, prev_dirs)) = prev_expansions.get(id) else {
+                    let (id, _, _, _, configured) = config;
+                    let Some((prev_configured, prev_dirs)) = prev_expansions.get(id) else {
                         continue;
                     };
-                    if prev_patterns != patterns {
+                    if prev_configured != configured {
                         continue;
                     }
                     let mut has_new = false;
@@ -1288,12 +1352,12 @@ impl Supervisor {
                 prev_expansions = watch_configs
                     .iter()
                     .zip(&expanded)
-                    .map(|((id, patterns, _, _), dirs)| {
-                        (id.clone(), (patterns.clone(), dirs.clone()))
+                    .map(|((id, _, _, _, configured), dirs)| {
+                        (id.clone(), (configured.clone(), dirs.clone()))
                     })
                     .collect();
 
-                for ((id, _, _, watch_mode), dirs) in watch_configs.iter().zip(expanded) {
+                for ((id, _, _, watch_mode, _), dirs) in watch_configs.iter().zip(expanded) {
                     for (dir, mode) in dirs {
                         dir_to_daemons
                             .entry(dir.clone())
