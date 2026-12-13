@@ -11,12 +11,13 @@ use crate::daemon_status::DaemonStatus;
 use crate::ipc::IpcResponse;
 use crate::log_store::sqlite::LOG_STORE;
 use crate::log_store::{ArchiveHook, LogStore, RetentionPolicy};
+use crate::pitchfork_toml::effective_user;
 use crate::pitchfork_toml::{PitchforkToml, WatchMode};
 use crate::procs::PROCS;
 use crate::settings::settings;
 use crate::watch_files::{
-    WatchEvents, WatchFiles, expand_pattern_tilde, expand_watch_patterns, insert_watch_target,
-    path_matches_patterns, watched_entries,
+    PatternMatchers, WatchEvents, WatchFiles, expand_pattern_tilde, expand_watch_patterns,
+    insert_watch_target, watched_entries,
 };
 use crate::{Result, env};
 use notify::RecursiveMode;
@@ -34,9 +35,9 @@ type WatchConfig = (DaemonId, Vec<String>, PathBuf, WatchMode, ConfiguredWatch);
 type ConfiguredWatch = (Vec<String>, Option<String>);
 
 /// Expand `~` in a daemon's watch patterns to the daemon user's home, as in `dir`.
-fn expand_config_tilde((mut config, user): (WatchConfig, Option<String>)) -> WatchConfig {
+fn expand_config_tilde(mut config: WatchConfig) -> WatchConfig {
     if config.1.iter().any(|p| p.contains('~')) {
-        let home = env::expand_tilde_for_user("~", user.as_deref());
+        let home = env::expand_tilde_for_user("~", config.4.1.as_deref());
         config.1 = config
             .1
             .iter()
@@ -49,9 +50,10 @@ fn expand_config_tilde((mut config, user): (WatchConfig, Option<String>)) -> Wat
 /// The daemons with a watch pattern that matches one of the changed paths.
 fn matching_daemons(changed_paths: &[PathBuf], configs: &[WatchConfig]) -> HashSet<DaemonId> {
     let mut daemons = HashSet::new();
-    for changed_path in changed_paths {
-        for (id, patterns, base_dir, ..) in configs {
-            if path_matches_patterns(changed_path, patterns, base_dir) {
+    for (id, patterns, base_dir, ..) in configs {
+        let matchers = PatternMatchers::new(patterns, base_dir);
+        for changed_path in changed_paths {
+            if matchers.is_match(changed_path) {
                 info!(
                     "File {} matched pattern for daemon {}, scheduling restart",
                     changed_path.display(),
@@ -421,22 +423,21 @@ impl Supervisor {
                 .filter(|d| !d.watch.is_empty() && d.pid.is_some() && d.status.is_running())
                 .map(|d| {
                     let base_dir = d.watch_base_dir.clone().unwrap_or_else(|| env::CWD.clone());
-                    let config = (
+                    (
                         d.id.clone(),
                         d.watch.clone(),
                         base_dir,
                         d.watch_mode,
-                        (d.watch.clone(), d.user.clone()),
-                    );
-                    (config, d.user.clone())
+                        (d.watch.clone(), effective_user(d.user.as_deref())),
+                    )
                 })
                 .collect()
         };
         if !daemons
             .iter()
-            .any(|((_, patterns, ..), _)| patterns.iter().any(|p| p.contains('~')))
+            .any(|(_, patterns, ..)| patterns.iter().any(|p| p.contains('~')))
         {
-            return daemons.into_iter().map(|(config, _)| config).collect();
+            return daemons;
         }
         // Looking up a user's home can block on the account service
         tokio::task::spawn_blocking(move || daemons.into_iter().map(expand_config_tilde).collect())

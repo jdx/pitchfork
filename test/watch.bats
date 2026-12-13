@@ -613,7 +613,8 @@ EOF2
   run pitchfork start tilde_link_watch
   assert_success
   wait_for_status tilde_link_watch running
-  sleep 2
+  # The first pass has to record what the pattern leads to before it changes
+  wait_for_supervisor_log "Watching .*tilde_link_watch" 30
   local original_pid current_pid
   original_pid="$(get_daemon_pid tilde_link_watch)"
   [[ -n "$original_pid" ]]

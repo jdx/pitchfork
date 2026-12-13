@@ -257,6 +257,12 @@ fn resolve_dot_components(pattern: &str, base_dir: &Path) -> (PathBuf, String) {
     {
         return (base_dir.to_path_buf(), pattern.to_string());
     }
+    split_literal_dirs(pattern, base_dir)
+}
+
+/// Move the directories ahead of a pattern's first glob into the base
+/// directory, applying `.` and `..`.
+fn split_literal_dirs(pattern: &str, base_dir: &Path) -> (PathBuf, String) {
     let mut components = Path::new(pattern).components().collect_vec();
     let Some(file_part) = components.pop() else {
         return (base_dir.to_path_buf(), pattern.to_string());
@@ -562,47 +568,68 @@ fn escape_glob_literal(text: &str) -> String {
     globset::escape(&text)
 }
 
-/// Check if a changed path matches any of the watch patterns.
-/// Uses globset which properly supports ** for recursive directory matching.
-pub fn path_matches_patterns(changed_path: &Path, patterns: &[String], base_dir: &Path) -> bool {
-    // Normalize the changed path to use forward slashes for consistent matching
-    let changed_path_str = normalize_path_for_glob(&changed_path.to_string_lossy());
+pub struct PatternMatchers(Vec<GlobMatcher>);
 
-    // Match the same brace alternatives that are watched
-    for pattern in patterns.iter().flat_map(|p| relative_alternatives(p)) {
-        // Strip leading "./" from patterns to handle relative path prefixes
-        let normalized_pattern = pattern.strip_prefix("./").unwrap_or(&pattern);
-        let (base_dir, normalized_pattern) = resolve_dot_components(normalized_pattern, base_dir);
-        let normalized_pattern = normalized_pattern.as_str();
+impl PatternMatchers {
+    /// Compile watch patterns relative to `base_dir`. This reads the
+    /// filesystem, to resolve `..` and symlinked directories.
+    pub fn new(patterns: &[String], base_dir: &Path) -> Self {
+        let mut matchers = vec![];
+        // Match the same brace alternatives that are watched
+        for pattern in patterns.iter().flat_map(|p| relative_alternatives(p)) {
+            // Strip leading "./" from patterns to handle relative path prefixes
+            let pattern = pattern.strip_prefix("./").unwrap_or(&pattern);
+            let (base_dir, pattern) = resolve_dot_components(pattern, base_dir);
+            matchers.extend(pattern_matcher(&pattern, &base_dir));
 
-        // Build the full pattern and normalize to use forward slashes
-        let full_pattern = if Path::new(normalized_pattern).is_absolute() {
-            normalize_path_for_glob(normalized_pattern)
-        } else if Path::new(normalized_pattern).has_root() {
-            // Windows' drive-relative `\src` takes base_dir's drive
-            normalize_path_for_glob(&base_dir.join(normalized_pattern).to_string_lossy())
-        } else {
-            // base_dir is a path, not a pattern: escape what globset would
-            // read as syntax in it, then append the pattern.
-            let base = normalize_path_for_glob(&base_dir.to_string_lossy());
-            let base = escape_glob_literal(base.trim_end_matches('/'));
-            format!("{base}/{}", normalize_path_for_glob(normalized_pattern))
-        };
-
-        // Use globset which properly supports ** for recursive matching
-        let glob = globset::GlobBuilder::new(&full_pattern)
-            .case_insensitive(cfg!(target_os = "windows"))
-            .literal_separator(true) // * doesn't match /, use ** for recursive
-            .build();
-
-        if let Ok(glob) = glob {
-            let matcher = glob.compile_matcher();
-            if matcher.is_match(&changed_path_str) {
-                return true;
+            // Watches are registered on real directories, so changes are
+            // reported under them rather than under a symlink to them.
+            let (dir, rest) = split_literal_dirs(&pattern, &base_dir);
+            let real_dir = normalize_watch_path(&dir);
+            if real_dir != dir && !rest.is_empty() {
+                matchers.extend(pattern_matcher(&rest, &real_dir));
             }
         }
+        Self(matchers)
     }
-    false
+
+    /// Check if a changed path matches any of the watch patterns.
+    pub fn is_match(&self, changed_path: &Path) -> bool {
+        // Normalize the changed path to use forward slashes for consistent matching
+        let changed_path = normalize_path_for_glob(&changed_path.to_string_lossy());
+        self.0.iter().any(|m| m.is_match(&changed_path))
+    }
+}
+
+/// Build the matcher for one pattern. Uses globset which properly supports **
+/// for recursive directory matching.
+fn pattern_matcher(pattern: &str, base_dir: &Path) -> Option<GlobMatcher> {
+    // Build the full pattern and normalize to use forward slashes
+    let full_pattern = if Path::new(pattern).is_absolute() {
+        normalize_path_for_glob(pattern)
+    } else if Path::new(pattern).has_root() {
+        // Windows' drive-relative `\src` takes base_dir's drive
+        normalize_path_for_glob(&base_dir.join(pattern).to_string_lossy())
+    } else {
+        // base_dir is a path, not a pattern: escape what globset would
+        // read as syntax in it, then append the pattern.
+        let base = normalize_path_for_glob(&base_dir.to_string_lossy());
+        let base = escape_glob_literal(base.trim_end_matches('/'));
+        format!("{base}/{}", normalize_path_for_glob(pattern))
+    };
+
+    GlobBuilder::new(&full_pattern)
+        .case_insensitive(cfg!(target_os = "windows"))
+        .literal_separator(true) // * doesn't match /, use ** for recursive
+        .build()
+        .ok()
+        .map(|glob| glob.compile_matcher())
+}
+
+/// Check one path against patterns, for tests.
+#[cfg(test)]
+fn path_matches_patterns(changed_path: &Path, patterns: &[String], base_dir: &Path) -> bool {
+    PatternMatchers::new(patterns, base_dir).is_match(changed_path)
 }
 
 #[cfg(test)]
@@ -773,6 +800,37 @@ mod tests {
                 "{pattern}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_changes_under_a_symlinked_directory_match() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = canon(temp_dir.path());
+        let real = root.join("releases/v1");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir(root.join("project")).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("current")).unwrap();
+
+        for (pattern, base_dir) in [
+            ("current/*.toml", root.clone()),
+            ("../current/*.toml", root.join("project")),
+        ] {
+            let patterns = [pattern.to_string()];
+            for changed in [real.join("a.toml"), root.join("current/a.toml")] {
+                assert!(
+                    path_matches_patterns(&changed, &patterns, &base_dir),
+                    "{pattern}"
+                );
+            }
+        }
+
+        // The link itself can still be watched
+        assert!(path_matches_patterns(
+            &root.join("current"),
+            &["current".to_string()],
+            &root
+        ));
     }
 
     #[cfg(unix)]
