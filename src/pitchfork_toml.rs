@@ -2099,11 +2099,29 @@ impl PitchforkToml {
     /// Core of [`Self::all_merged_all_namespaces`], parameterized by the
     /// starting directory so it is testable without touching the global `CWD`.
     pub(crate) fn all_merged_all_namespaces_from_blocking(start_dir: &Path) -> Result<Self> {
+        Self::merge_namespaces(start_dir, Self::read_global_namespaces())
+    }
+
+    /// [`Self::all_merged_all_namespaces`] for a caller that deletes what it
+    /// does not find: an unreadable namespace registry is an error here rather
+    /// than an empty one.
+    pub(crate) async fn all_merged_all_namespaces_strict() -> Result<Self> {
+        match tokio::task::spawn_blocking(|| {
+            Self::merge_namespaces(&env::CWD, crate::namespace_registry::try_merged()?)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => Err(miette::miette!("reading the merged config panicked: {e}")),
+        }
+    }
+
+    fn merge_namespaces(
+        start_dir: &Path,
+        namespaces: IndexMap<String, NamespaceEntry>,
+    ) -> Result<Self> {
         let mut pt = Self::all_merged_from(start_dir)?;
 
-        // Fallible: the cron scan removes daemons missing from this result, so
-        // an unreadable registry must not pass for an empty one.
-        let namespaces = crate::namespace_registry::try_merged()?;
         for (ns_name, entry) in namespaces {
             match Self::all_merged_from(&entry.dir) {
                 Ok(ns_config) => {

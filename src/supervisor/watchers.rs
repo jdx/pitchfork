@@ -779,7 +779,7 @@ impl Supervisor {
     /// Also removes stale `config_registered` entries for daemons whose cron
     /// config has been removed, so they stop firing.
     async fn register_config_cron_daemons(&self) -> Result<()> {
-        let config = PitchforkToml::all_merged_all_namespaces().await?;
+        let config = PitchforkToml::all_merged_all_namespaces_strict().await?;
 
         let config_cron_ids: HashSet<&DaemonId> = config
             .daemons

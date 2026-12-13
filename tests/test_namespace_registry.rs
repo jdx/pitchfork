@@ -3,6 +3,7 @@
 //! Own binary: config/state paths are process-wide lazies.
 
 use pitchfork_cli::extra_configs;
+use pitchfork_cli::namespace_registry;
 use pitchfork_cli::pitchfork_toml::PitchforkToml;
 
 #[test]
@@ -141,10 +142,12 @@ fn registrations_leave_the_user_config_alone() {
 
     // A registry that cannot be parsed is an error to the scan that deletes
     // what it does not find, not an empty registry.
-    PitchforkToml::all_merged_all_namespaces_blocking().unwrap();
+    namespace_registry::try_merged().unwrap();
     let good = std::fs::read_to_string(&registry).unwrap();
     std::fs::write(&registry, "[namespaces.fresh\n").unwrap();
-    PitchforkToml::all_merged_all_namespaces_blocking().unwrap_err();
+    namespace_registry::try_merged().unwrap_err();
+    // Everything else carries on without the registry.
+    PitchforkToml::all_merged_all_namespaces_blocking().unwrap();
     std::fs::write(&registry, good).unwrap();
 
     // A user config behind a directory that denies access has no metadata, but
