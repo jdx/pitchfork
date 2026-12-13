@@ -79,7 +79,7 @@ enum TaskResult {
     RefreshNetwork(Vec<listeners::Listener>),
 }
 
-pub async fn run(namespace_filter: NamespaceFilter) -> Result<()> {
+pub async fn run(namespace_filter: NamespaceFilter, compact: bool) -> Result<()> {
     // Resolve before touching the terminal so a bad theme is reported normally.
     // Before raw mode: the background query manages the terminal mode itself.
     let tui = &settings().tui;
@@ -109,7 +109,7 @@ pub async fn run(namespace_filter: NamespaceFilter) -> Result<()> {
     let mut terminal = Terminal::new(backend).into_diagnostic()?;
 
     // Run with cleanup guaranteed
-    let result = run_with_cleanup(&mut terminal, namespace_filter).await;
+    let result = run_with_cleanup(&mut terminal, namespace_filter, compact).await;
 
     // Restore terminal (always runs)
     let _ = disable_raw_mode();
@@ -129,12 +129,14 @@ pub async fn run(namespace_filter: NamespaceFilter) -> Result<()> {
 async fn run_with_cleanup(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     namespace_filter: NamespaceFilter,
+    compact: bool,
 ) -> Result<()> {
     // Connect to supervisor (auto-start if needed)
     let client = Arc::new(IpcClient::connect(true).await?);
 
     // Create app state
     let mut app = App::new(namespace_filter);
+    app.compact = compact || settings().tui.compact;
     app.refresh(&client).await?;
 
     // Run main loop

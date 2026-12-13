@@ -16,6 +16,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use indexmap::IndexMap;
 use listeners::Listener;
+use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1180,12 +1181,23 @@ pub struct App {
     // Namespace scope from `--namespace`/`--project`; applied when fetching
     // the daemon list, so search/sort/selection all operate on the scoped set
     pub namespace_filter: NamespaceFilter,
+    // Compact layout for short panes (`--compact` / `tui.compact`)
+    pub compact: bool,
+    // Where the dashboard last drew its daemon rows, and the index of the
+    // first one, so mouse clicks can be mapped back to a daemon
+    pub table_rows_area: Rect,
+    pub table_offset: usize,
+    pub help_scroll: u16,
 }
 
 impl App {
     pub fn new(namespace_filter: NamespaceFilter) -> Self {
         Self {
             namespace_filter,
+            compact: false,
+            table_rows_area: Rect::default(),
+            table_offset: 0,
+            help_scroll: 0,
             daemons: Vec::new(),
             disabled: Vec::new(),
             selected: 0,
@@ -1791,6 +1803,7 @@ impl App {
 
     pub fn show_help(&mut self) {
         self.view = View::Help;
+        self.help_scroll = 0;
     }
 
     pub fn back_to_dashboard(&mut self) {

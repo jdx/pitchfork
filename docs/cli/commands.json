@@ -5104,7 +5104,7 @@
         "full_cmd": [
           "tui"
         ],
-        "usage": "tui [--namespace <NAMESPACE>] [--project]",
+        "usage": "tui [FLAGS]",
         "subcommands": {},
         "args": [],
         "flags": [
@@ -5142,6 +5142,19 @@
             "global": false
           },
           {
+            "name": "compact",
+            "usage": "--compact",
+            "help": "Start the table on the first row, for short terminal panes",
+            "help_long": "Start the table on the first row, for short terminal panes\n\nDrops the title and totals above the table and the key hints below the dashboard. The totals move into the table's border title, and `?` lists the keys. Set `tui.compact` to make this the default.",
+            "help_first_line": "Start the table on the first row, for short terminal panes",
+            "short": [],
+            "long": [
+              "compact"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "help",
             "usage": "-h --help",
             "help": "Print help",
@@ -5163,7 +5176,7 @@
         "hide": false,
         "args_override_self": true,
         "help": "Launch the interactive TUI dashboard",
-        "help_long": "Launch the interactive TUI dashboard\n\nShows live daemon status with fuzzy search, sorting, batch operations,\nlog viewing, and a config editor.\n\nThe dashboard can be scoped to one or more namespaces; the fuzzy search\n(`/`) then operates within the scoped set.\n\nExample:\n\n    pitchfork tui\n    pitchfork tui --namespace frontend\n                                    Show only daemons in the 'frontend' namespace\n    pitchfork tui --project         Show only the current project's daemons",
+        "help_long": "Launch the interactive TUI dashboard\n\nShows live daemon status with fuzzy search, sorting, batch operations,\nlog viewing, and a config editor.\n\nThe dashboard can be scoped to one or more namespaces; the fuzzy search\n(`/`) then operates within the scoped set.\n\nExample:\n\n    pitchfork tui\n    pitchfork tui --namespace frontend\n                                    Show only daemons in the 'frontend' namespace\n    pitchfork tui --project         Show only the current project's daemons\n    pitchfork tui --compact         Fit more daemons into a short terminal pane",
         "name": "tui",
         "aliases": [],
         "hidden_aliases": [],
@@ -7557,6 +7570,38 @@
         "bindings": {},
         "help": "Polling watcher filesystem scan interval",
         "long_help": "Polling watcher filesystem scan interval\n\nHow often polling-based file watchers scan for changes.\n\nThis applies when daemon `watch_mode` is `poll`, or when `watch_mode = \"auto\"` falls back to polling because native watchers are unavailable.\n\nLower values detect changes faster but use more CPU and I/O. `\"100ms\"` is useful for highly interactive workflows; `\"500ms\"` is a practical default for remote/networked filesystems.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "tui.compact": {
+        "default": false,
+        "default_note": null,
+        "data_type": "boolean",
+        "value_type": {
+          "kind": "base",
+          "of": "bool"
+        },
+        "env": "PITCHFORK_TUI_COMPACT",
+        "envs": [
+          "PITCHFORK_TUI_COMPACT"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Compact layout for short terminal panes",
+        "long_help": "Compact layout for short terminal panes\n\nDrops the title and totals above the daemon table and the key hints below the dashboard. The totals move into the table's border title, and `?` lists the keys. Same as `pitchfork tui --compact`.",
         "help_heading": null,
         "choices": [],
         "merge": "replace",

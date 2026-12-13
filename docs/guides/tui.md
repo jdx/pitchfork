@@ -34,6 +34,23 @@ Scoping happens when the daemon list is fetched, so search (`/`), sorting, and b
 
 The same `--namespace` and `--project` flags work with `pitchfork list`.
 
+## Compact Layout
+
+In a short terminal pane, such as a split next to your editor, start the table on the first row:
+
+```bash
+pitchfork tui --compact
+```
+
+This drops the title and totals above the table and the key hints below the dashboard. The totals move into the table's border title (`Daemons — myproject · 6 running`), and `?` lists the keys. In the help view, `j` / `k` scroll.
+
+To make it the default, set [`tui.compact`](/cli/configuration):
+
+```toml
+[settings.tui]
+compact = true
+```
+
 ## Views
 
 ### Dashboard View

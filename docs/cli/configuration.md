@@ -927,6 +927,16 @@ This applies when daemon `watch_mode` is `poll`, or when `watch_mode = "auto"` f
 
 Lower values detect changes faster but use more CPU and I/O. `"100ms"` is useful for highly interactive workflows; `"500ms"` is a practical default for remote/networked filesystems.
 
+## `tui.compact`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `PITCHFORK_TUI_COMPACT`
+
+Compact layout for short terminal panes
+
+Drops the title and totals above the daemon table and the key hints below the dashboard. The totals move into the table's border title, and `?` lists the keys. Same as `pitchfork tui --compact`.
+
 ## `tui.dark_theme`
 
 - **Type:** `string`

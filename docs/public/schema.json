@@ -1820,6 +1820,13 @@
       "description": "Partial mirror of [`SettingsTui`].",
       "type": "object",
       "properties": {
+        "compact": {
+          "description": "Compact layout for short terminal panes",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "dark_theme": {
           "description": "Theme for a dark terminal",
           "type": [
