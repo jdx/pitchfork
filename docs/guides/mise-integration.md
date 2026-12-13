@@ -54,6 +54,7 @@ Pitchfork searches these well-known locations:
 - `~/.cargo/bin/mise`
 - `/usr/local/bin/mise`
 - `/opt/homebrew/bin/mise`
+- `/usr/bin/mise`, where Linux system packages such as the apt PPA install it
 - on Windows, `mise.exe` on `PATH`
 
 For another location, set an absolute path:
