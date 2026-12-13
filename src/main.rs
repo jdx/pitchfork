@@ -21,6 +21,7 @@ mod log_jq;
 mod log_parse;
 mod log_store;
 mod logger;
+mod namespace_registry;
 mod pitchfork_toml;
 mod procs;
 mod program_status;

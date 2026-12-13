@@ -1,6 +1,7 @@
 use crate::daemon_id::DaemonId;
 use crate::deprecated_at;
 use crate::error::{ConfigParseError, DependencyError, FileError, find_similar_daemon};
+use crate::namespace_registry::Editor;
 use crate::settings::SettingsPartial;
 use crate::settings::settings;
 use crate::state_file::StateFile;
@@ -50,7 +51,7 @@ pub struct SlugEntryRaw {
 }
 
 /// Resolved slug entry with PathBuf.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlugEntry {
     /// Project directory containing the pitchfork.toml
     pub dir: Option<PathBuf>,
@@ -323,13 +324,42 @@ pub struct NamespaceEntryRaw {
 }
 
 /// Resolved namespace entry with PathBuf.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceEntry {
     /// Project directory containing the pitchfork.toml
     pub dir: PathBuf,
     pub config: Vec<PathBuf>,
     /// Hostname label for the project, when the registration names one.
     pub label: Option<String>,
+}
+
+impl From<NamespaceEntryRaw> for NamespaceEntry {
+    fn from(raw: NamespaceEntryRaw) -> Self {
+        let dir = env::expand_tilde(&raw.dir);
+        Self {
+            config: raw
+                .config
+                .iter()
+                .map(|p| crate::extra_configs::resolve_path(&dir, p))
+                .collect(),
+            dir,
+            label: raw.label,
+        }
+    }
+}
+
+impl From<&NamespaceEntry> for NamespaceEntryRaw {
+    fn from(entry: &NamespaceEntry) -> Self {
+        Self {
+            dir: entry.dir.to_string_lossy().into_owned(),
+            config: entry
+                .config
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            label: entry.label.clone(),
+        }
+    }
 }
 
 /// Internal structure for reading config files (uses String keys for short daemon names)
@@ -1528,7 +1558,7 @@ fn snapshot_meta(paths: &[PathBuf]) -> Vec<(PathBuf, Option<(SystemTime, u64)>)>
 
 /// Invalidate the entire config parse cache.
 ///
-/// Called after any config file write (`write()`, `write_unlocked()`,
+/// Called after any config or namespace registry write (`write()`, `write_unlocked()`,
 /// `add_slug_with_namespace()`, `remove_slug()`, `register_namespace()`,
 /// `remove_namespace()`) so that subsequent `all_merged_from` calls re-read
 /// from disk.
@@ -2552,20 +2582,7 @@ impl PitchforkToml {
 
         // Copy namespaces registry (only meaningful in global config files)
         for (name, entry) in raw_config.namespaces {
-            pt.namespaces.insert(
-                name,
-                NamespaceEntry {
-                    config: entry
-                        .config
-                        .iter()
-                        .map(|p| {
-                            crate::extra_configs::resolve_path(&env::expand_tilde(&entry.dir), p)
-                        })
-                        .collect(),
-                    dir: env::expand_tilde(entry.dir),
-                    label: entry.label,
-                },
-            );
+            pt.namespaces.insert(name, entry.into());
         }
 
         // Resolve group entries: convert short daemon names to qualified DaemonIds
@@ -2790,18 +2807,7 @@ impl PitchforkToml {
 
             // Copy namespaces registry to raw format
             for (name, entry) in &self.namespaces {
-                raw.namespaces.insert(
-                    name.clone(),
-                    NamespaceEntryRaw {
-                        dir: entry.dir.to_string_lossy().to_string(),
-                        config: entry
-                            .config
-                            .iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect(),
-                        label: entry.label.clone(),
-                    },
-                );
+                raw.namespaces.insert(name.clone(), entry.into());
             }
 
             let raw_str = toml::to_string(&raw).map_err(|e| FileError::SerializeError {
@@ -2939,68 +2945,46 @@ impl PitchforkToml {
         daemon: Option<&str>,
         public_url: Option<&str>,
     ) -> Result<()> {
-        let global_path = &*env::PITCHFORK_GLOBAL_CONFIG_USER;
-
-        // Ensure the config directory exists
-        if let Some(parent) = global_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                miette::miette!(
-                    "Failed to create config directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-        }
-
-        let _lock = xx::fslock::get(global_path, false)
-            .wrap_err_with(|| format!("failed to acquire lock on {}", global_path.display()))?;
-
-        let mut pt = if global_path.exists() {
-            let raw = std::fs::read_to_string(global_path).map_err(|e| FileError::ReadError {
-                path: global_path.to_path_buf(),
-                source: e,
-            })?;
-            Self::parse_str(&raw, global_path)?
-        } else {
-            Self::new(global_path.to_path_buf())
-        };
+        let mut editor = Editor::open()?;
 
         // If caller provided a namespace that isn't yet registered,
         // auto-register it at the directory we can resolve.
         // Falls back to CWD if the slug dir cannot be resolved.
         if let Some(ns) = namespace
-            && !pt.namespaces.contains_key(ns)
+            && editor.get(ns).is_none()
         {
-            // Resolve against the already-parsed `pt` instead of
-            // SlugEntry::resolve_dir(): that re-reads the global config via
-            // read(), which would re-acquire the lock held above (flock is per
-            // open file description, so the same process deadlocks on itself).
-            let dir = pt
+            // Resolve against the already-loaded registry instead of
+            // SlugEntry::resolve_dir(), which would re-acquire the locks held
+            // by `editor`.
+            let dir = editor
+                .config
                 .slugs
                 .get(slug)
                 .and_then(|e| {
                     e.dir.clone().or_else(|| {
                         e.namespace
                             .as_ref()
-                            .and_then(|ns| pt.namespaces.get(ns).map(|entry| entry.dir.clone()))
+                            .and_then(|ns| editor.get(ns).map(|entry| entry.dir.clone()))
                     })
                 })
                 .or_else(|| env::CWD.as_path().canonicalize().ok());
-            if let Some(ref d) = dir {
-                pt.namespaces.insert(
-                    ns.to_string(),
-                    NamespaceEntry {
-                        dir: d.clone(),
-                        config: Vec::new(),
-                        label: None,
-                    },
-                );
+            if let Some(dir) = dir {
+                editor.entry_or_insert_with(ns, || NamespaceEntry {
+                    dir,
+                    config: Vec::new(),
+                    label: None,
+                });
             }
         }
 
-        let public_url = public_url
-            .map(str::to_string)
-            .or_else(|| pt.slugs.get(slug).and_then(|e| e.public_url.clone()));
-        pt.slugs.insert(
+        let public_url = public_url.map(str::to_string).or_else(|| {
+            editor
+                .config
+                .slugs
+                .get(slug)
+                .and_then(|e| e.public_url.clone())
+        });
+        editor.config.slugs.insert(
             slug.to_string(),
             SlugEntry {
                 dir: None,
@@ -3009,13 +2993,13 @@ impl PitchforkToml {
                 public_url,
             },
         );
-        pt.write_unlocked()?;
+        editor.save()?;
         // Sync hosts from the in-memory slug set, not sync_hosts_from_settings():
         // that re-reads the global config via read(), which acquires the lock held
         // above — flock is per open file description, so re-acquiring in the same
         // process deadlocks against our own lock. Staying under the lock also keeps
         // hosts writes ordered with config mutations across concurrent commands.
-        let slug_names: Vec<String> = pt.slugs.keys().cloned().collect();
+        let slug_names: Vec<String> = editor.config.slugs.keys().cloned().collect();
         crate::proxy::hosts::sync_hosts_from_settings_with_slugs(&slug_names);
         Ok(())
     }
@@ -3049,48 +3033,26 @@ impl PitchforkToml {
         }
         Ok(removed)
     }
-    /// Returns a map of namespace → NamespaceEntry from `[namespaces]` in
-    /// `~/.config/pitchfork/config.toml`.
+    /// Every registered namespace: those in `registry.toml`, plus the
+    /// `[namespaces]` entries of the user config, which take precedence.
     pub fn read_global_namespaces() -> IndexMap<String, NamespaceEntry> {
-        match Self::read(&*env::PITCHFORK_GLOBAL_CONFIG_USER) {
-            Ok(pt) => pt.namespaces,
-            Err(_) => IndexMap::new(),
-        }
+        let config = Self::read(&*env::PITCHFORK_GLOBAL_CONFIG_USER)
+            .map(|pt| pt.namespaces)
+            .unwrap_or_default();
+        crate::namespace_registry::merged(config)
     }
 
-    /// Add a namespace entry to the global config's `[namespaces]` section.
-    ///
-    /// Reads the global config, adds/updates the namespace entry, and writes it back.
+    /// Register `name` at `dir`, or repoint its existing entry.
     pub fn register_namespace(name: &str, dir: &str) -> crate::Result<()> {
-        let global_path = &*crate::env::PITCHFORK_GLOBAL_CONFIG_USER;
-
-        // Ensure the config directory exists
-        if let Some(parent) = global_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                miette::miette!(
-                    "Failed to create config directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-        }
-
-        let _lock = xx::fslock::get(global_path, false)
-            .wrap_err_with(|| format!("failed to acquire lock on {}", global_path.display()))?;
-
-        let mut pt = if global_path.exists() {
-            let raw = std::fs::read_to_string(global_path).map_err(|e| {
-                crate::error::FileError::ReadError {
-                    path: global_path.to_path_buf(),
-                    source: e,
-                }
-            })?;
-            Self::parse_str(&raw, global_path)?
-        } else {
-            Self::new(global_path.to_path_buf())
-        };
-
+        let mut editor = Editor::open()?;
         let dir = env::expand_tilde(dir);
-        if let Some(entry) = pt.namespaces.get_mut(name) {
+        let exists = editor.get(name).is_some();
+        let entry = editor.entry_or_insert_with(name, || NamespaceEntry {
+            dir: dir.clone(),
+            config: Vec::new(),
+            label: None,
+        });
+        if exists {
             if crate::extra_configs::path_is_gone(&entry.dir)
                 && crate::extra_configs::normalize(&entry.dir)
                     != crate::extra_configs::normalize(&dir)
@@ -3116,42 +3078,15 @@ impl PitchforkToml {
                 );
             }
             entry.dir = dir;
-        } else {
-            pt.namespaces.insert(
-                name.to_string(),
-                NamespaceEntry {
-                    dir,
-                    config: Vec::new(),
-                    label: None,
-                },
-            );
         }
-        pt.write_unlocked()?;
-        Ok(())
+        editor.save()
     }
 
-    /// Remove a namespace from the global config's `[namespaces]` section.
+    /// Unregister a namespace.
     pub fn remove_namespace(name: &str) -> crate::Result<bool> {
-        let global_path = &*crate::env::PITCHFORK_GLOBAL_CONFIG_USER;
-        if !global_path.exists() {
-            return Ok(false);
-        }
-
-        let _lock = xx::fslock::get(global_path, false)
-            .wrap_err_with(|| format!("failed to acquire lock on {}", global_path.display()))?;
-
-        let raw = std::fs::read_to_string(global_path).map_err(|e| {
-            crate::error::FileError::ReadError {
-                path: global_path.to_path_buf(),
-                source: e,
-            }
-        })?;
-        let mut pt = Self::parse_str(&raw, global_path)?;
-
-        let removed = pt.namespaces.shift_remove(name).is_some();
-        if removed {
-            pt.write_unlocked()?;
-        }
+        let mut editor = Editor::open()?;
+        let removed = editor.remove(name);
+        editor.save()?;
         Ok(removed)
     }
 }
@@ -3191,21 +3126,16 @@ impl PitchforkToml {
         keep: &std::collections::HashSet<String>,
         only: &[String],
     ) -> Result<PruneReport> {
-        let global_path = &*env::PITCHFORK_GLOBAL_CONFIG_USER;
         let mut report = PruneReport::default();
-        if !global_path.exists() {
+        if !env::PITCHFORK_GLOBAL_CONFIG_USER.exists()
+            && !env::PITCHFORK_NAMESPACE_REGISTRY.exists()
+        {
             return Ok(report);
         }
-        let _lock = xx::fslock::get(global_path, false)
-            .wrap_err_with(|| format!("failed to acquire lock on {}", global_path.display()))?;
-        let raw = std::fs::read_to_string(global_path).map_err(|e| FileError::ReadError {
-            path: global_path.to_path_buf(),
-            source: e,
-        })?;
-        let mut pt = Self::parse_str(&raw, global_path)?;
+        let mut editor = Editor::open()?;
         let in_scope = |ns: &str| only.is_empty() || only.iter().any(|o| o == ns);
 
-        for (name, entry) in pt.namespaces.iter_mut() {
+        for (name, entry) in editor.all_mut() {
             if keep.contains(name) || !in_scope(name) {
                 continue;
             }
@@ -3226,12 +3156,25 @@ impl PitchforkToml {
                 }
             }
         }
-        for name in &report.namespaces {
-            pt.namespaces.shift_remove(name);
+        // A name is dropped only when its effective entry is gone; a stale entry
+        // hidden behind a hand-written one has no effect.
+        let mut gone = Vec::new();
+        for name in report.namespaces.drain(..) {
+            if !gone.contains(&name)
+                && editor
+                    .get(&name)
+                    .is_some_and(|e| crate::extra_configs::path_is_gone(&e.dir))
+            {
+                gone.push(name);
+            }
         }
+        for name in &gone {
+            editor.remove(name);
+        }
+        report.namespaces = gone;
 
         if only.is_empty() || !report.namespaces.is_empty() {
-            for (slug, entry) in &pt.slugs {
+            for (slug, entry) in &editor.config.slugs {
                 // A slug of a namespace with a running daemon stays, even if
                 // its own directory moved.
                 if entry.namespace.as_ref().is_some_and(|ns| keep.contains(ns)) {
@@ -3253,16 +3196,14 @@ impl PitchforkToml {
                 }
             }
             for slug in &report.slugs {
-                pt.slugs.shift_remove(slug);
+                editor.config.slugs.shift_remove(slug);
             }
         }
 
-        if !report.is_empty() {
-            pt.write_unlocked()?;
-            if !report.slugs.is_empty() {
-                let slug_names: Vec<String> = pt.slugs.keys().cloned().collect();
-                crate::proxy::hosts::sync_hosts_from_settings_with_slugs(&slug_names);
-            }
+        editor.save()?;
+        if !report.slugs.is_empty() {
+            let slug_names: Vec<String> = editor.config.slugs.keys().cloned().collect();
+            crate::proxy::hosts::sync_hosts_from_settings_with_slugs(&slug_names);
         }
         Ok(report)
     }

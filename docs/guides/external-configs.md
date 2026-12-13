@@ -13,7 +13,9 @@ The file must exist and contain valid pitchfork configuration when added. Paths
 inside it, including daemon `dir` and watch patterns, resolve against the project.
 The attachment applies in the project and its descendants, not unrelated directories.
 
-Registration is stored in the user global configuration:
+Registration is stored in `~/.config/pitchfork/registry.toml` (or `registry.toml`
+in `PITCHFORK_CONFIG_DIR`), which pitchfork writes. Your `config.toml` is left
+alone:
 
 ```toml
 [namespaces.myproject]

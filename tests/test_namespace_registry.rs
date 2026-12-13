@@ -1,0 +1,91 @@
+//! Registrations pitchfork makes go to `registry.toml`, never into the user's
+//! `config.toml`, while entries written there by hand keep working.
+//! Own binary: config/state paths are process-wide lazies.
+
+use pitchfork_cli::extra_configs;
+use pitchfork_cli::pitchfork_toml::PitchforkToml;
+
+#[test]
+fn registrations_leave_the_user_config_alone() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = extra_configs::normalize(tmp.path());
+    let cfg = root.join("cfg");
+    for dir in ["cfg", "state", "hand", "app", "web"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    // SAFETY: the only test in this binary.
+    unsafe {
+        std::env::set_var("PITCHFORK_CONFIG_DIR", &cfg);
+        std::env::set_var("PITCHFORK_STATE_DIR", root.join("state"));
+        std::env::set_var("PITCHFORK_HOSTS_FILE", root.join("hosts"));
+    }
+    let config = cfg.join("config.toml");
+    let registry = cfg.join("registry.toml");
+    let written = format!(
+        "# mine\n[namespaces.hand]\ndir = {:?} # keep this comment\n",
+        root.join("hand").display().to_string()
+    );
+    std::fs::write(&config, &written).unwrap();
+    let untouched = || assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
+    let names = || {
+        let mut names: Vec<String> = PitchforkToml::read_global_namespaces()
+            .into_keys()
+            .collect();
+        names.sort();
+        names
+    };
+
+    // `config add`
+    let generated = root.join("app/generated.toml");
+    std::fs::write(&generated, "").unwrap();
+    assert!(extra_configs::add("app", &root.join("app"), &generated, Some("shop")).unwrap());
+    untouched();
+    assert_eq!(names(), ["app", "hand"]);
+    let listed = extra_configs::entries();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].config, std::slice::from_ref(&generated));
+    assert_eq!(listed[0].label.as_deref(), Some("shop"));
+    // A conflict with a hand-written entry is still a conflict.
+    extra_configs::add("hand", &root.join("app"), &root.join("other.toml"), None).unwrap_err();
+
+    // `config remove`
+    assert_eq!(
+        extra_configs::remove(&generated).unwrap().as_deref(),
+        Some("app")
+    );
+    assert!(extra_configs::entries().is_empty());
+    untouched();
+
+    // The web UI's add and remove.
+    PitchforkToml::register_namespace("web", &root.join("web").to_string_lossy()).unwrap();
+    assert_eq!(names(), ["app", "hand", "web"]);
+    assert!(PitchforkToml::remove_namespace("web").unwrap());
+    assert_eq!(names(), ["app", "hand"]);
+    untouched();
+
+    // `clean --prune`
+    std::fs::remove_dir_all(root.join("app")).unwrap();
+    let report = PitchforkToml::prune_stale_registrations(&Default::default(), &[]).unwrap();
+    assert_eq!(report.namespaces, ["app"]);
+    assert_eq!(names(), ["hand"]);
+    untouched();
+
+    // `proxy add` records the slug in the user config, and the namespace it
+    // has to register in the registry.
+    PitchforkToml::add_slug_with_namespace("api", Some("fresh"), None, None).unwrap();
+    assert_eq!(names(), ["fresh", "hand"]);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("[slugs.api]"), "{text}");
+    assert!(!text.contains("namespaces.fresh"), "{text}");
+    assert!(
+        std::fs::read_to_string(&registry)
+            .unwrap()
+            .contains("[namespaces.fresh]")
+    );
+
+    // A hand-written entry can still be removed, which edits the user config.
+    assert!(PitchforkToml::remove_namespace("hand").unwrap());
+    assert_eq!(names(), ["fresh"]);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains("namespaces.hand"), "{text}");
+}

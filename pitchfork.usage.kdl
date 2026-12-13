@@ -171,7 +171,7 @@ Examples:
     pitchfork clean --prune         Also forget projects whose directories disappeared
 
 With --prune, entries are removed when their working directory no longer
-exists: stopped daemon records, plus `[namespaces]` and `[slugs]` entries in
+exists: stopped daemon records, registered namespaces, `[slugs]` entries in
 the global config and external config files (`pitchfork config add`) that
 point at deleted paths. Namespaces with a running daemon are never touched.
     pitchfork c                     Alias for 'clean'
@@ -179,7 +179,7 @@ point at deleted paths. Namespaces with a running daemon are never touched.
     flag --daemon help="Only clean these daemons (repeatable; bare names use the current namespace)" var=#true {
         arg <ID>
     }
-    flag --prune help="Only clean registrations whose working directories no longer exist. Also prunes stale namespaces, slugs and config files from the global config"
+    flag --prune help="Only clean registrations whose working directories no longer exist. Also prunes stale namespaces, slugs and config files from the registries"
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[NAMESPACE]..." help="Only clean daemon registrations in these namespaces"
 }
@@ -327,6 +327,11 @@ cmd config help="Attach externally generated configuration to a project." effect
     use list
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd add help="Register a configuration file for a project without copying it into the project." effect=write {
+        long_help #"""
+Register a configuration file for a project without copying it into the project.
+
+The registration is stored in `registry.toml` in the user config directory.
+"""#
         flag --dir {
             arg <DIR>
         }

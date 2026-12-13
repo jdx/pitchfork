@@ -12,7 +12,8 @@ state directories.
 | Path | Purpose |
 | --- | --- |
 | `/etc/pitchfork/config.toml` | System-wide defaults and global daemons |
-| `~/.config/pitchfork/config.toml` | User settings, global daemons, slug and namespace registries |
+| `~/.config/pitchfork/config.toml` | User settings, global daemons, slugs, hand-written namespace entries |
+| `~/.config/pitchfork/registry.toml` | [Namespace registry](/reference/configuration#namespace-registry) written by pitchfork |
 | `.config/pitchfork.toml` | Project configuration in a `.config` directory |
 | `.config/pitchfork.local.toml` | Personal overrides for that project configuration |
 | `pitchfork.toml` | Project configuration in the project root |

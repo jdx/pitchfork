@@ -1,11 +1,12 @@
 //! External files are associated with a project, never with their storage directory.
 use crate::Result;
 use crate::env;
-use crate::pitchfork_toml::{NamespaceEntry, NamespaceEntryRaw, PitchforkToml, current_meta};
+use crate::namespace_registry::{Editor, Registrations};
+use crate::pitchfork_toml::{NamespaceEntry, NamespaceEntryRaw, current_meta};
 use indexmap::IndexMap;
 use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -20,16 +21,11 @@ pub struct Entry {
     pub source: &'static str,
 }
 
-#[derive(Default, Deserialize)]
-struct Registrations {
-    #[serde(default)]
-    namespaces: IndexMap<String, NamespaceEntryRaw>,
-}
-
 #[derive(Default)]
 struct Cache {
     initialized: bool,
-    meta: Option<(SystemTime, u64)>,
+    /// Identity of the user config and of the namespace registry.
+    meta: [Option<(SystemTime, u64)>; 2],
     entries: Vec<Entry>,
     /// Registered labels keyed by the primary checkout they name, built from
     /// `entries` on first use so a hostname lookup never walks the filesystem.
@@ -98,10 +94,13 @@ pub fn resolve_path(dir: &Path, path: &str) -> PathBuf {
     })
 }
 
-fn parse_entries(content: &str) -> Result<Vec<Entry>> {
+fn parse_registrations(content: &str) -> Result<IndexMap<String, NamespaceEntryRaw>> {
     let raw: Registrations = toml::from_str(content).into_diagnostic()?;
-    Ok(raw
-        .namespaces
+    Ok(raw.namespaces)
+}
+
+fn entries_of(namespaces: IndexMap<String, NamespaceEntryRaw>) -> Vec<Entry> {
+    namespaces
         .into_iter()
         .filter(|(_, e)| !e.config.is_empty())
         .map(|(namespace, entry)| {
@@ -115,24 +114,35 @@ fn parse_entries(content: &str) -> Result<Vec<Entry>> {
                 source: "registry",
             }
         })
-        .collect())
+        .collect()
 }
 
 pub fn entries() -> Vec<Entry> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let meta = current_meta(&env::PITCHFORK_GLOBAL_CONFIG_USER);
+    // The user config comes second so its hand-written entries win.
+    let paths = [
+        &*env::PITCHFORK_NAMESPACE_REGISTRY,
+        &*env::PITCHFORK_GLOBAL_CONFIG_USER,
+    ];
+    let meta = paths.map(|path| current_meta(path));
     if !cache.initialized || cache.meta != meta {
-        cache.entries = if meta.is_some() {
-            std::fs::read_to_string(&*env::PITCHFORK_GLOBAL_CONFIG_USER)
+        let mut namespaces = IndexMap::new();
+        for (path, meta) in paths.into_iter().zip(meta) {
+            if meta.is_none() {
+                continue;
+            }
+            match std::fs::read_to_string(path)
                 .into_diagnostic()
-                .and_then(|s| parse_entries(&s))
-                .unwrap_or_else(|e| {
-                    warn!("cannot read external configuration registry: {e}");
-                    Vec::new()
-                })
-        } else {
-            Vec::new()
-        };
+                .and_then(|s| parse_registrations(&s))
+            {
+                Ok(found) => namespaces.extend(found),
+                Err(e) => warn!(
+                    "cannot read external configuration registry {}: {e}",
+                    path.display()
+                ),
+            }
+        }
+        cache.entries = entries_of(namespaces);
         cache.meta = meta;
         cache.initialized = true;
         cache.label_index = None;
@@ -311,35 +321,26 @@ fn label_index_of(
         .collect()
 }
 
-/// Mutate under the same lock as the existing namespace and slug writers.
+/// Mutate under the same locks as the other namespace and slug writers.
 ///
 /// A `label` replaces the one already recorded for the namespace; `None` leaves
 /// it alone. Returns whether anything was written.
 pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Result<bool> {
-    let path = &*env::PITCHFORK_GLOBAL_CONFIG_USER;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).into_diagnostic()?;
-    }
-    let _lock = xx::fslock::get(path, false).into_diagnostic()?;
-    let mut pt = if path.exists() {
-        PitchforkToml::parse_str(&std::fs::read_to_string(path).into_diagnostic()?, path)?
-    } else {
-        PitchforkToml::new(path.clone())
-    };
+    let mut editor = Editor::open()?;
     let dir = normalize(dir);
     let file = normalize(file);
     // A registration for this namespace whose directory is gone (a deleted
     // scratch project, say) must not block registering it at a new directory.
     let mut replaced_stale = false;
-    if let Some(old) = pt.namespaces.get(namespace)
+    if let Some(old) = editor.get(namespace)
         && normalize(&old.dir) != dir
         && path_is_gone(&old.dir)
         && !namespace_has_running_daemon(namespace)
     {
-        pt.namespaces.shift_remove(namespace);
+        editor.remove(namespace);
         replaced_stale = true;
     }
-    for (name, entry) in &pt.namespaces {
+    for (name, entry) in editor.entries() {
         if (name == namespace && normalize(&entry.dir) != dir)
             || (name != namespace
                 && (entry.config.contains(&file)
@@ -351,14 +352,11 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Res
             );
         }
     }
-    let entry = pt
-        .namespaces
-        .entry(namespace.to_string())
-        .or_insert_with(|| crate::pitchfork_toml::NamespaceEntry {
-            dir,
-            config: Vec::new(),
-            label: None,
-        });
+    let entry = editor.entry_or_insert_with(namespace, || NamespaceEntry {
+        dir,
+        config: Vec::new(),
+        label: None,
+    });
     let mut changed = replaced_stale;
     if let Some(label) = label
         && entry.label.as_deref() != Some(label)
@@ -371,7 +369,7 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Res
         changed = true;
     }
     if changed {
-        pt.write_unlocked()?;
+        editor.save()?;
     }
     Ok(changed)
 }
@@ -393,25 +391,19 @@ fn detach_file(entry: &mut NamespaceEntry, file: &Path) -> bool {
 }
 
 pub fn remove(file: &Path) -> Result<Option<String>> {
-    let path = &*env::PITCHFORK_GLOBAL_CONFIG_USER;
-    if !path.exists() {
+    if !env::PITCHFORK_GLOBAL_CONFIG_USER.exists() && !env::PITCHFORK_NAMESPACE_REGISTRY.exists() {
         return Ok(None);
     }
-    let _lock = xx::fslock::get(path, false).into_diagnostic()?;
-    let mut pt = if path.exists() {
-        PitchforkToml::parse_str(&std::fs::read_to_string(path).into_diagnostic()?, path)?
-    } else {
-        PitchforkToml::new(path.clone())
-    };
+    let mut editor = Editor::open()?;
     let file = normalize(file);
     let mut removed = None;
-    for (name, entry) in &mut pt.namespaces {
+    for (name, entry) in editor.all_mut() {
         if detach_file(entry, &file) {
             removed = Some(name.clone());
         }
     }
     if removed.is_some() {
-        pt.write_unlocked()?;
+        editor.save()?;
     }
     Ok(removed)
 }
@@ -434,7 +426,7 @@ mod tests {
             dir = (project_str)
             config = ["generated.toml", (external_str)]
         };
-        let entries = parse_entries(&toml::to_string(&doc).unwrap()).unwrap();
+        let entries = entries_of(parse_registrations(&toml::to_string(&doc).unwrap()).unwrap());
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries[0].config,
@@ -481,7 +473,7 @@ mod tests {
     fn registry_label_parses_and_round_trips() {
         let doc = "[namespaces.shop-528f92b13a6784f0]\ndir = \"/shop\"\n\
                    config = [\"/gen/pitchfork.toml\"]\nlabel = \"shop\"\n";
-        let entries = parse_entries(doc).unwrap();
+        let entries = entries_of(parse_registrations(doc).unwrap());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].namespace, "shop-528f92b13a6784f0");
         assert_eq!(entries[0].label.as_deref(), Some("shop"));

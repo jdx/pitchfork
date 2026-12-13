@@ -1329,19 +1329,33 @@ pitchfork proxy status                                     # show all slugs and 
 
 ## Namespace registry
 
-The user config can map a namespace to a project directory:
+The registry maps a namespace to a project directory. `pitchfork config add`,
+`pitchfork proxy add` and the web UI record registrations in `registry.toml`
+beside the user config:
+
+```toml
+# ~/.config/pitchfork/registry.toml
+[namespaces.my-app]
+dir = "/home/user/projects/my-app"
+```
+
+You can also write `[namespaces]` entries by hand in `config.toml`. They are read
+the same way, and take precedence over a `registry.toml` entry of the same name.
+A command that changes or removes a hand-written entry rewrites `config.toml`,
+which drops its comments.
+
+Entries that earlier versions recorded in `config.toml` keep working there. To
+move them, cut the `[namespaces]` tables into `registry.toml`.
+
+A slug can reference a registered namespace instead of repeating `dir`:
 
 ```toml
 # ~/.config/pitchfork/config.toml
-[namespaces.my-app]
-dir = "~/projects/my-app"
-
 [slugs]
 api = { namespace = "my-app", daemon = "server" }
 ```
 
-A slug can reference a registered namespace instead of repeating `dir`.
-`pitchfork proxy add` manages slug registrations. See
+`pitchfork proxy add` manages slug registrations, which stay in `config.toml`. See
 [namespaces](/concepts/namespaces) for daemon ID resolution and worktree isolation.
 
 ## Attached configuration
