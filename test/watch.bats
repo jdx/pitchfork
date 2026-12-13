@@ -600,6 +600,7 @@ EOF
 # `..` after a symlink leads elsewhere once the link exists, so the directory a
 # `~` pattern resolves to can change without any config edit.
 @test "a watch under ~ scans the directory a new symlink leads to" {
+  skip_on_windows ".. follows a symlink only on Unix"
   mkdir -p "$HOME/releases/v1/app" "$HOME/releases/v1/conf"
   echo "initial" >"$HOME/releases/v1/conf/app.toml"
   create_pitchfork_toml <<'EOF2'
