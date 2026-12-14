@@ -3407,6 +3407,18 @@ pub struct PitchforkTomlDaemon {
     pub path: Option<PathBuf>,
 }
 
+/// The user a daemon runs as: its own `user`, else `settings.supervisor.user`.
+///
+/// Returns `None` when neither is set (inherit the supervisor's user).
+pub fn effective_user(daemon_user: Option<&str>) -> Option<String> {
+    let daemon_user = daemon_user.map(str::trim).filter(|u| !u.is_empty());
+    daemon_user.map(str::to_owned).or_else(|| {
+        let s = crate::settings::settings();
+        let su = s.supervisor.user.trim();
+        (!su.is_empty()).then(|| su.to_owned())
+    })
+}
+
 impl PitchforkTomlDaemon {
     /// Which of the daemon's ports its proxy hostname maps to, from either
     /// spelling of the setting.
@@ -3445,16 +3457,7 @@ impl PitchforkTomlDaemon {
     ///
     /// Returns `None` when neither is set (inherit the supervisor's user).
     pub fn effective_user(&self) -> Option<String> {
-        let daemon_user = self
-            .user
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty());
-        daemon_user.map(str::to_owned).or_else(|| {
-            let s = crate::settings::settings();
-            let su = s.supervisor.user.trim();
-            (!su.is_empty()).then(|| su.to_owned())
-        })
+        effective_user(self.user.as_deref())
     }
 
     /// Build RunOptions from this daemon configuration.

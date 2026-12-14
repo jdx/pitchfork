@@ -40,6 +40,17 @@ Patterns are case-sensitive and relative to the config's project directory,
 not the daemon's `dir`. Configs in `.config/` use that directory's parent as
 the project base.
 
+A pattern can also leave the project. A leading `~/` is the home directory of
+the daemon's user, and `..` goes up a directory:
+
+```toml
+[daemons.api]
+run = "api-server"
+watch = ["~/.config/api/config.toml", "../shared/*.json"]
+```
+
+`..` is resolved only ahead of the first `*`, `?`, `[`, or `{` group.
+
 ```toml
 [daemons.api]
 run = "node server.js"
