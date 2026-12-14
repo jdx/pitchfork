@@ -89,8 +89,8 @@ pub struct Start {
     ///
     /// Compares the daemon's definition in pitchfork.toml, and the contents of
     /// the files matching its `watch` patterns, with what it was started with.
-    /// A daemon with `watch` patterns that was last started without this flag
-    /// is restarted once, since its files were not recorded.
+    /// A daemon with nothing recorded to compare with is restarted once: one
+    /// with `watch` patterns that has never been started with this flag.
     #[usage(long)]
     if_changed: bool,
     /// Delay in seconds before considering daemon ready (default: 3 seconds)

@@ -119,10 +119,15 @@ Otherwise it behaves like a plain `start`. As with `--force`, only the daemons
 you name are restarted, not their dependencies. Daemons made by `pitchfork run`
 have no definition to compare.
 
-Watched files are read and recorded only for daemons that have been started with
-`--if-changed`, so a running daemon with `watch` patterns that was last started
-without it is restarted once. Hooks are read when they run and are not compared.
-Keep the patterns narrow, since every matching file is read.
+A daemon with nothing recorded to compare with counts as changed, so it is
+restarted once. Watched files are read and recorded only from the first start
+with `--if-changed`, so a running daemon with `watch` patterns that has never
+had one is restarted by it.
+
+Lifecycle hooks such as `on_ready`, and `archive_hook`, are read when they run
+and are not compared. `on_output` is compared, because a running daemon keeps
+the one it was started with. Keep the `watch` patterns narrow, since every
+matching file is read.
 
 ## If a file change does nothing
 

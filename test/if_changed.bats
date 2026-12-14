@@ -6,6 +6,12 @@ setup() {
   # Keep the file watcher from restarting daemons itself, so only
   # `--if-changed` can
   export PITCHFORK_WATCH_POLL_INTERVAL=1h
+  restart_supervisor
+}
+
+# The supervisor reads these settings from the environment it starts in
+restart_supervisor() {
+  pitchfork supervisor start --force >/dev/null 2>&1 3>&- 4>&-
 }
 
 teardown() {
@@ -117,6 +123,7 @@ TOML
 
 @test "start --if-changed leaves a daemon the file watcher already restarted" {
   export PITCHFORK_WATCH_POLL_INTERVAL=200ms
+  restart_supervisor
   write_config "sleep 60"
   echo one > server.sh
 
@@ -150,8 +157,7 @@ cron = { schedule = "* * * * * *", retrigger = "finish", immediate = true }
 ready_delay = 0
 TOML
 
-  run pitchfork supervisor start
-  assert_success
+  restart_supervisor
   wait_for_status scheduled running 30
   local first
   first="$(get_daemon_pid scheduled)"
@@ -159,4 +165,29 @@ TOML
   run pitchfork start scheduled --if-changed
   assert_success
   [[ "$(get_daemon_pid scheduled)" == "$first" ]]
+}
+
+@test "a retry of an older start leaves a newer definition running" {
+  create_pitchfork_toml <<TOML
+[daemons.api]
+run = "echo attempt >> attempts; exit 1"
+retry = 3
+TOML
+  pitchfork start api --if-changed >/dev/null 2>&1 3>&- 4>&- &
+  local older=$!
+  wait_for_file attempts
+
+  create_pitchfork_toml <<TOML
+[daemons.api]
+run = "sleep 60"
+ready_delay = 0
+TOML
+  run pitchfork start api --if-changed
+  assert_success
+  local newer
+  newer="$(get_daemon_pid api)"
+
+  wait "$older" || true
+  [[ "$(get_daemon_pid api)" == "$newer" ]]
+  wait_for_status api running
 }

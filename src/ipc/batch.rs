@@ -13,7 +13,7 @@ use crate::pitchfork_toml::{
     ReadyOutput, ReadyPort, project_dir_for_config,
 };
 use chrono::{DateTime, Local};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -249,9 +249,43 @@ pub async fn build_run_options(
 
 /// Fingerprint of a daemon's definition, for `start --if-changed`.
 pub(crate) fn config_hash(run_opts: &RunOptions) -> std::result::Result<String, String> {
-    serde_json::to_vec(run_opts)
+    let mut run_opts = run_opts.clone();
+    // Log retention reads this from config, so a change needs no restart.
+    // `on_output_hook` is compared: a running daemon keeps the one it started with.
+    run_opts.archive_hook = None;
+    if let Some(context) = &run_opts.deferred_template_context {
+        run_opts.deferred_template_context =
+            Some(comparable_template_context(context, &run_opts.depends)?);
+    }
+    serde_json::to_vec(&run_opts)
         .map(|bytes| xx::hash::sha256(&bytes))
         .map_err(|e| format!("Failed to fingerprint daemon config: {e}"))
+}
+
+/// The template context of a `run` left for `mise x`, without what differs
+/// between two starts of the same definition. Its `daemons` map lists whichever
+/// daemons had known ports at the time, including this one once it has run, so
+/// only the dependencies are kept, in a fixed order.
+fn comparable_template_context(
+    context: &str,
+    depends: &[DaemonId],
+) -> std::result::Result<String, String> {
+    let mut context: serde_json::Value = serde_json::from_str(context)
+        .map_err(|e| format!("Failed to read template context: {e}"))?;
+    if let Some(daemons) = context.get_mut("daemons").and_then(|d| d.as_object_mut()) {
+        let depends: HashSet<String> = depends.iter().map(|id| id.qualified()).collect();
+        let kept: BTreeMap<String, serde_json::Value> = std::mem::take(daemons)
+            .into_iter()
+            .filter(|(_, state)| {
+                state
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| depends.contains(id))
+            })
+            .collect();
+        daemons.extend(kept);
+    }
+    Ok(context.to_string())
 }
 
 /// The requested ids a start has nothing to run from yet: neither in config
@@ -1836,6 +1870,26 @@ mod tests {
 
         assert_eq!(ready_http.url, "http://localhost:3000/health");
         assert_eq!(ready_http.status, vec![401]);
+    }
+
+    #[test]
+    fn config_hash_ignores_what_does_not_redefine_a_daemon() {
+        let options = |daemons: &str, archive_hook: &str| RunOptions {
+            depends: vec![DaemonId::try_new("project", "db").unwrap()],
+            deferred_template_context: Some(format!(r#"{{"daemons":{{{daemons}}}}}"#)),
+            archive_hook: Some(archive_hook.to_string()),
+            ..RunOptions::default()
+        };
+        let db = r#""db":{"id":"project/db","port":5432}"#;
+        let own = r#""api":{"id":"project/api","port":8080}"#;
+        let first = config_hash(&options(db, "gzip")).unwrap();
+
+        // Once it has run, the daemon's own ports are in the context too
+        let again = options(&format!("{own},{db}"), "zstd");
+        assert_eq!(config_hash(&again).unwrap(), first);
+
+        let moved = options(&db.replace("5432", "5433"), "gzip");
+        assert_ne!(config_hash(&moved).unwrap(), first);
     }
 
     #[tokio::test]

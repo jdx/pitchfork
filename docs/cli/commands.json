@@ -4333,7 +4333,7 @@
             "name": "if-changed",
             "usage": "--if-changed",
             "help": "Restart a running daemon if its config or watched files changed",
-            "help_long": "Restart a running daemon if its config or watched files changed\n\nCompares the daemon's definition in pitchfork.toml, and the contents of the files matching its `watch` patterns, with what it was started with. A daemon with `watch` patterns that was last started without this flag is restarted once, since its files were not recorded.",
+            "help_long": "Restart a running daemon if its config or watched files changed\n\nCompares the daemon's definition in pitchfork.toml, and the contents of the files matching its `watch` patterns, with what it was started with. A daemon with nothing recorded to compare with is restarted once: one with `watch` patterns that has never been started with this flag.",
             "help_first_line": "Restart a running daemon if its config or watched files changed",
             "short": [],
             "long": [

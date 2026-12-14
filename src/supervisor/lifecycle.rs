@@ -1047,6 +1047,10 @@ impl Supervisor {
                 let mut retry_opts = opts.clone();
                 retry_opts.retry_count = attempt;
                 retry_opts.cmd = cmd.clone();
+                // Only the first attempt asks whether the daemon is out of
+                // date. A later one that found a newer definition running
+                // would otherwise replace it with this older one.
+                retry_opts.if_changed = opts.if_changed && attempt == first_attempt;
 
                 // The first attempt starts under the guard held since the
                 // running check above; later attempts re-acquire it so stops
@@ -1299,7 +1303,12 @@ impl Supervisor {
             // A forced start replaces the running instance, so the daemon is
             // recorded as restarting rather than stopped until the new
             // process is up; `run` settles it if the start does not happen.
-            self.stop_locked_with(id, true).await?;
+            // The old instance survived, so a second one must not be started
+            // beside it.
+            if let IpcResponse::DaemonStopFailed { error } = self.stop_locked_with(id, true).await?
+            {
+                return Ok(Some(IpcResponse::DaemonFailed { error }));
+            }
             // Read under the daemon's lock, which this start still holds, so
             // the epoch is the one this stop left.
             *restart_mark = Some(self.stop_epoch(id));
