@@ -208,7 +208,13 @@ jobs:
           PITCHFORK_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/pitchfork-bats-diagnostics
         run: |
           export PATH="$PWD/target/debug:$PATH"
-          tests=$(ls -1 test/*.bats | sort | awk -v t="$SHARD" -v n="$SHARD_COUNT" 'NR % n == t')
+          # Balance shards by test count: give each file, largest first, to the
+          # shard with the fewest tests so far.
+          tests=$(for f in test/*.bats; do echo "$(grep -c '^@test' "$f") $f"; done |
+            LC_ALL=C sort -k1,1nr -k2 |
+            awk -v t="$SHARD" -v n="$SHARD_COUNT" '
+              { s = 0; for (i = 1; i < n; i++) if (load[i] < load[s]) s = i
+                load[s] += $1; if (s == t) print $2 }')
           echo "Running shard $SHARD: $tests"
           test/bats/bin/bats $tests
       - name: Preserve Windows Bats diagnostics
