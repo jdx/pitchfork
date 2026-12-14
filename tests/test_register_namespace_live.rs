@@ -45,6 +45,6 @@ fn register_namespace_refuses_to_retarget_a_namespace_with_running_daemons() {
     // Once the daemon is gone from state, the same call succeeds.
     std::fs::write(state.join("state.toml"), "disabled = []\n").unwrap();
     PitchforkToml::register_namespace("shop", &new.to_string_lossy()).unwrap();
-    let raw = std::fs::read_to_string(cfg.join("config.toml")).unwrap();
+    let raw = std::fs::read_to_string(cfg.join("registry.toml")).unwrap();
     assert!(raw.contains("new"), "{raw}");
 }

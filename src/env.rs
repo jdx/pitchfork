@@ -260,6 +260,10 @@ pub static PITCHFORK_CONFIG_DIR: Lazy<PathBuf> = Lazy::new(|| {
 });
 pub static PITCHFORK_GLOBAL_CONFIG_USER: Lazy<PathBuf> =
     Lazy::new(|| PITCHFORK_CONFIG_DIR.join("config.toml"));
+/// Namespaces registered by pitchfork itself, kept out of the user config so
+/// that file holds only what the user wrote.
+pub static PITCHFORK_NAMESPACE_REGISTRY: Lazy<PathBuf> =
+    Lazy::new(|| PITCHFORK_CONFIG_DIR.join("registry.toml"));
 pub static PITCHFORK_GLOBAL_CONFIG_SYSTEM: Lazy<PathBuf> =
     Lazy::new(|| PathBuf::from("/etc/pitchfork/config.toml"));
 pub static PITCHFORK_STATE_DIR: Lazy<PathBuf> = Lazy::new(|| {

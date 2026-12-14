@@ -545,7 +545,8 @@ warning is logged.
 
 ### Project Discovery
 
-The proxy uses projects registered in `[namespaces]` or `[slugs]`, and projects
+The proxy uses projects in the
+[namespace registry](/reference/configuration#namespace-registry) or `[slugs]`, and projects
 with a daemon in pitchfork's state file. Start a daemon once to make its project
 known, or register its configuration without starting it:
 
@@ -566,7 +567,7 @@ pitchfork config add /home/user/myproject/pitchfork.toml \
 
 The daemons are then served at `web.shop.<tld>`, and those in linked worktrees at
 `web.<worktree>.shop.<tld>`. The label is stored as `label = "shop"` in the
-`[namespaces.<namespace>]` entry, must already be a valid hostname label
+`[namespaces.<namespace>]` registry entry, must already be a valid hostname label
 (lowercase letters, digits, and hyphens, up to 63 characters), and is looked up
 for the primary checkout's registration. Registering again with a different
 `--label` replaces it; registering without `--label` keeps it. Removing the

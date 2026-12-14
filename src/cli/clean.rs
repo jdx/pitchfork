@@ -47,7 +47,7 @@ Examples:
     pitchfork clean --prune         Also forget projects whose directories disappeared
 
 With --prune, entries are removed when their working directory no longer
-exists: stopped daemon records, plus `[namespaces]` and `[slugs]` entries in
+exists: stopped daemon records, registered namespaces, `[slugs]` entries in
 the global config and external config files (`pitchfork config add`) that
 point at deleted paths. Namespaces with a running daemon are never touched.
     pitchfork c                     Alias for 'clean'"
@@ -60,7 +60,7 @@ pub struct Clean {
     #[usage(long = "daemon", value_name = "ID")]
     daemons: Vec<String>,
     /// Only clean registrations whose working directories no longer exist.
-    /// Also prunes stale namespaces, slugs and config files from the global config
+    /// Also prunes stale namespaces, slugs and config files from the registries
     #[usage(long)]
     prune: bool,
 }

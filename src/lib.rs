@@ -21,6 +21,7 @@ pub mod log_jq;
 pub mod log_parse;
 pub mod log_store;
 pub mod logger;
+pub mod namespace_registry;
 pub mod pitchfork_toml;
 pub mod procs;
 pub mod program_status;

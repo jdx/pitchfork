@@ -227,10 +227,10 @@ that daemon on demand.
 #### Find a project
 
 Projects come from the [namespace registry](/reference/configuration#namespace-registry).
-To add a project, register its directory in your user config:
+To add a project, register its directory in the registry:
 
 ```toml
-# ~/.config/pitchfork/config.toml
+# ~/.config/pitchfork/registry.toml
 [namespaces.shop]
 dir = "/path/to/shop"
 ```
@@ -279,7 +279,7 @@ merge rules.
 Start and Restart are disabled for daemons whose configuration the supervisor
 cannot find, and for groups containing those daemons. Stop remains available.
 To make a worktree's daemons startable, register its directory under
-`[namespaces]` in your user config, or run `pitchfork proxy add` from that
+`[namespaces]` in `registry.toml`, or run `pitchfork proxy add` from that
 worktree, then reload the page. If a group references a daemon in another
 namespace, restore or register that namespace's directory instead.
 

@@ -880,7 +880,7 @@ impl Supervisor {
     /// Also removes stale `config_registered` entries for daemons whose cron
     /// config has been removed, so they stop firing.
     async fn register_config_cron_daemons(&self) -> Result<()> {
-        let config = PitchforkToml::all_merged_all_namespaces().await?;
+        let config = PitchforkToml::all_merged_all_namespaces_strict().await?;
 
         let config_cron_ids: HashSet<&DaemonId> = config
             .daemons
@@ -955,6 +955,9 @@ impl Supervisor {
         // can see them. Without this, daemons defined in config with `cron`
         // but never started (no `boot_start`, no manual `pitchfork start`)
         // are invisible to the cron checker.
+        // A failure here skips the whole tick: a stored schedule that cannot be
+        // checked against config may have been removed or changed, and firing
+        // nothing leaves every trigger time in place.
         self.register_config_cron_daemons().await?;
 
         // Bring the schedules stored in state in line with config first, so

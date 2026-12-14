@@ -504,7 +504,7 @@ fn groups_for_dir(dir: &StdPath) -> GroupsResult {
     // whole directory family, so a `namespace` added to a sibling requalifies
     // the group members even though the file holding them did not change.
     let paths = PitchforkToml::list_paths_from(dir);
-    let snapshot: SourceSnapshot = paths
+    let snapshot: SourceSnapshot = crate::pitchfork_toml::cache_sources(&paths)
         .iter()
         .map(|path| (path.clone(), crate::pitchfork_toml::current_meta(path)))
         .collect();

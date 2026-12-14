@@ -323,12 +323,16 @@ EOF2
   run pitchfork clean --prune
   assert_success
 
+  # Slugs stay in the user config; the namespaces move to the registry.
   run cat "$PITCHFORK_CONFIG_DIR/config.toml"
-  refute_output --partial "goneproj"
   refute_output --partial "gone-host"
+  assert_output --partial "live-host"
+  refute_output --partial "[namespaces."
+
+  run cat "$PITCHFORK_CONFIG_DIR/registry.toml"
+  refute_output --partial "goneproj"
   assert_output --partial "keptproj"
   assert_output --partial "liveproj"
-  assert_output --partial "live-host"
   # Only the missing attachment goes; the existing one and its label stay.
   refute_output --partial "missing.toml\", \"$kept"
   assert_output --partial "present.toml"

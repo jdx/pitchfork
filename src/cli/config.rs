@@ -23,6 +23,8 @@ enum Commands {
 }
 
 /// Register a configuration file for a project without copying it into the project.
+///
+/// The registration is stored in `registry.toml` in the user config directory.
 #[derive(Debug, usage_rs::Args)]
 struct Add {
     file: PathBuf,
