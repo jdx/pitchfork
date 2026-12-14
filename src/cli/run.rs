@@ -89,6 +89,7 @@ impl Run {
         let ipc = IpcClient::connect(true).await?;
 
         let opts = StartOptions {
+            if_changed: false,
             force: self.force,
             // `run` is always a person asking for this command now.
             on_directory_enter: false,

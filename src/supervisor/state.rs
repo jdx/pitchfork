@@ -156,6 +156,10 @@ pub(crate) struct UpsertDaemonOpts {
     /// status-only upsert (stop, exit finalization) keeps it; a start sets it
     /// from its `RunOptions`, which is what makes an explicit start explicit.
     pub proxy_idle_timeout_ms: Option<Option<u64>>,
+    /// See `Daemon::config_hash`.
+    pub config_hash: Option<String>,
+    /// See `Daemon::files_hash`.
+    pub files_hash: Option<String>,
 }
 
 /// Builder for UpsertDaemonOpts - ensures daemon ID is always provided.
@@ -194,6 +198,7 @@ impl UpsertDaemonOpts {
     ) -> UpsertDaemonOptsBuilder {
         UpsertDaemonOpts::builder(opts.id.clone()).set(|o| {
             o.replaces_config = opts.replaces_saved_record;
+            o.config_hash = opts.config_hash.clone();
             o.status = status;
             o.shell_pid = opts.shell_pid;
             o.dir = Some(opts.dir.0.clone());
@@ -361,6 +366,8 @@ impl Supervisor {
                 .argv()
                 .map_err(|e| miette::miette!("failed to parse command for daemon {id}: {e}"))?;
             let mut opts = config.to_run_options(&id, cmd);
+            opts.config_hash =
+                Some(crate::ipc::batch::config_hash(&opts).map_err(|e| miette::miette!("{e}"))?);
             // A client's start resolves these from the daemon's project before
             // it reaches the supervisor, which would otherwise use its own
             // settings. Rendering assumed the project's, so launch has to as well.
@@ -503,6 +510,12 @@ impl Supervisor {
             health_port: opts
                 .health_port
                 .or(configured.and_then(|d| d.health_port.clone())),
+            config_hash: opts
+                .config_hash
+                .or(configured.and_then(|d| d.config_hash.clone())),
+            files_hash: opts
+                .files_hash
+                .or(configured.and_then(|d| d.files_hash.clone())),
             port: opts
                 .port
                 .or_else(|| configured.and_then(|d| d.port.clone())),

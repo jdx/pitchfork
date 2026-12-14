@@ -4,6 +4,7 @@
 
 use super::hooks::{self, HookType, fire_hook};
 use super::probe_report::{Capture, OutputTail, ProbeOutcome, describe_attempt, report_exit};
+use super::watchers::watched_files_hash;
 use super::{SUPERVISOR, Supervisor};
 use crate::config_types::OneshotWait;
 use crate::daemon::RunOptions;
@@ -1241,9 +1242,8 @@ impl Supervisor {
         if let Some(response) = self.reject_unsupported_windows_options(opts).await? {
             return Ok(Some(response));
         }
-        if !opts.force
-            && let Some(result) = self.retry_result(id, own_result)
-        {
+        let force = opts.force || self.changed_since_start(opts).await;
+        if !force && let Some(result) = self.retry_result(id, own_result) {
             if !opts.wait_ready {
                 return Ok(Some(IpcResponse::DaemonAlreadyRunning));
             }
@@ -1295,7 +1295,7 @@ impl Supervisor {
         let Some(pid) = daemon.pid else {
             return Ok(None);
         };
-        if opts.force {
+        if force {
             // A forced start replaces the running instance, so the daemon is
             // recorded as restarting rather than stopped until the new
             // process is up; `run` settles it if the start does not happen.
@@ -1358,6 +1358,24 @@ impl Supervisor {
         }
         warn!("daemon {id} already running with pid {pid}");
         Ok(Some(IpcResponse::DaemonAlreadyRunning))
+    }
+
+    /// Whether an `--if-changed` start finds the daemon's record made from
+    /// another definition, or from other watched files, than it has now. A
+    /// record that does not say what it was made from counts as changed.
+    async fn changed_since_start(&self, opts: &RunOptions) -> bool {
+        if !opts.if_changed || opts.config_hash.is_none() {
+            return false;
+        }
+        let Some(daemon) = self.get_daemon(&opts.id).await else {
+            return false;
+        };
+        let changed = daemon.config_hash != opts.config_hash
+            || daemon.files_hash != watched_files_hash(opts).await;
+        if changed {
+            info!("daemon {} changed since it was started", opts.id);
+        }
+        changed
     }
 
     /// Wait for a oneshot that is already running to reach a terminal state,
@@ -1561,6 +1579,19 @@ impl Supervisor {
             return Ok(response);
         }
         let original_cmd = opts.cmd.clone(); // Save original command for persistence
+        // Read before the process is spawned, so an edit made while it starts
+        // up counts as a change. Once recorded, restarts and later starts keep
+        // recording it.
+        let track_files = opts.if_changed
+            || self
+                .get_daemon(id)
+                .await
+                .is_some_and(|d| d.files_hash.is_some());
+        let files_hash = if track_files {
+            watched_files_hash(&opts).await
+        } else {
+            None
+        };
 
         // Background starts also publish readiness for concurrent callers.
         let (ready_tx, ready_rx) = if opts.wait_ready || !opts.oneshot {
@@ -2072,6 +2103,7 @@ impl Supervisor {
                             opts.port.as_ref().and_then(|p| p.step),
                         );
                         o.resolved_port = Some(resolved_ports);
+                        o.files_hash = files_hash;
                     })
                     .build(),
             )

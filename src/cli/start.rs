@@ -24,6 +24,9 @@ Examples:
     pitchfork start -g            Start all global daemons in config.toml
     pitchfork start -a            Start all daemons (local and global)
     pitchfork start api -f        Restart daemon if already running
+    pitchfork start api --if-changed
+                                  Restart daemon only if its config or
+                                  watched files changed since it started
     pitchfork start api --delay 5 Wait 5 seconds for daemon to be ready
     pitchfork start api --output 'Listening on'
                                   Wait for output pattern before ready
@@ -82,6 +85,14 @@ pub struct Start {
     /// Stop the daemon if it is already running
     #[usage(short, long)]
     force: bool,
+    /// Restart a running daemon if its config or watched files changed
+    ///
+    /// Compares the daemon's definition in pitchfork.toml, and the contents of
+    /// the files matching its `watch` patterns, with what it was started with.
+    /// A daemon with `watch` patterns that was last started without this flag
+    /// is restarted once, since its files were not recorded.
+    #[usage(long)]
+    if_changed: bool,
     /// Delay in seconds before considering daemon ready (default: 3 seconds)
     #[usage(long)]
     delay: Option<u64>,
@@ -139,9 +150,9 @@ impl Start {
             IpcClient::get_local_configured_daemons()?
         } else if no_target {
             let all = IpcClient::get_all_configured_daemons()?;
-            // Without --force, exclude daemons that are already running so the
-            // user doesn't accidentally restart them.
-            let candidates = if self.force {
+            // Without --force or --if-changed, exclude daemons that are already
+            // running so the user doesn't accidentally restart them.
+            let candidates = if self.force || self.if_changed {
                 all
             } else {
                 let running: std::collections::HashSet<DaemonId> =
@@ -160,6 +171,7 @@ impl Start {
 
         let opts = StartOptions {
             force: self.force,
+            if_changed: self.if_changed,
             on_directory_enter: self.on_directory_enter,
             shell_pid: self.shell_pid,
             delay: self.delay,

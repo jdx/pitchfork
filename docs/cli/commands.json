@@ -4330,6 +4330,19 @@
             "global": false
           },
           {
+            "name": "if-changed",
+            "usage": "--if-changed",
+            "help": "Restart a running daemon if its config or watched files changed",
+            "help_long": "Restart a running daemon if its config or watched files changed\n\nCompares the daemon's definition in pitchfork.toml, and the contents of the files matching its `watch` patterns, with what it was started with. A daemon with `watch` patterns that was last started without this flag is restarted once, since its files were not recorded.",
+            "help_first_line": "Restart a running daemon if its config or watched files changed",
+            "short": [],
+            "long": [
+              "if-changed"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "delay",
             "usage": "--delay <DELAY>",
             "help": "Delay in seconds before considering daemon ready (default: 3 seconds)",
@@ -4560,7 +4573,7 @@
         "hide": false,
         "args_override_self": true,
         "help": "Starts a daemon from a pitchfork.toml file",
-        "help_long": "Starts a daemon from a pitchfork.toml file\n\nDaemons are defined in pitchfork.toml with a `[daemons.<name>]` section.\nThe command waits for the daemon to be ready before returning.\n\nExamples:\n\n    pitchfork start api           Start a single daemon\n    pitchfork start api worker    Start multiple daemons\n    pitchfork start --group backend Start all daemons in the 'backend' group\n    pitchfork start -l            Start all local daemons in pitchfork.toml\n    pitchfork start -g            Start all global daemons in config.toml\n    pitchfork start -a            Start all daemons (local and global)\n    pitchfork start api -f        Restart daemon if already running\n    pitchfork start api --delay 5 Wait 5 seconds for daemon to be ready\n    pitchfork start api --output 'Listening on'\n                                  Wait for output pattern before ready\n    pitchfork start api --http http://localhost:8080/health\n                                  Wait for HTTP endpoint to return 2xx\n    pitchfork start api --port 8080\n                                  Wait for TCP port to be listening",
+        "help_long": "Starts a daemon from a pitchfork.toml file\n\nDaemons are defined in pitchfork.toml with a `[daemons.<name>]` section.\nThe command waits for the daemon to be ready before returning.\n\nExamples:\n\n    pitchfork start api           Start a single daemon\n    pitchfork start api worker    Start multiple daemons\n    pitchfork start --group backend Start all daemons in the 'backend' group\n    pitchfork start -l            Start all local daemons in pitchfork.toml\n    pitchfork start -g            Start all global daemons in config.toml\n    pitchfork start -a            Start all daemons (local and global)\n    pitchfork start api -f        Restart daemon if already running\n    pitchfork start api --if-changed\n                                  Restart daemon only if its config or\n                                  watched files changed since it started\n    pitchfork start api --delay 5 Wait 5 seconds for daemon to be ready\n    pitchfork start api --output 'Listening on'\n                                  Wait for output pattern before ready\n    pitchfork start api --http http://localhost:8080/health\n                                  Wait for HTTP endpoint to return 2xx\n    pitchfork start api --port 8080\n                                  Wait for TCP port to be listening",
         "name": "start",
         "aliases": [
           "s"

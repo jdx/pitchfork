@@ -215,6 +215,13 @@ pub struct Daemon {
     /// Appended after `configured_ready_port` for the positional IPC encoding.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub program_status: Option<crate::program_status::ProgramStatus>,
+    /// `RunOptions::config_hash` of the start that made this run.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub config_hash: Option<String>,
+    /// Fingerprint of the watched files as this run was started. Recorded only
+    /// once a start has asked for `--if-changed`, since it reads every file.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub files_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -354,6 +361,14 @@ pub struct RunOptions {
     /// Appended after `no_shell` for the positional IPC encoding.
     #[serde(default)]
     pub replaces_ready_checks: bool,
+    /// Restart a running instance that was started from another config, or
+    /// with other contents in its watched files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_changed: bool,
+    /// Fingerprint of the config this start was built from. `None` for a
+    /// daemon that has no config, such as an ad-hoc one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
     /// Set by the supervisor on a start a client asked for over IPC; never
     /// sent. See `Daemon::scheduled_from_config`.
     #[serde(skip)]
@@ -448,6 +463,9 @@ impl Daemon {
             no_shell: self.no_shell,
             // Built from the whole record, whose ready checks it carries.
             replaces_ready_checks: false,
+            if_changed: false,
+            // The same command and settings, so the same definition.
+            config_hash: self.config_hash.clone(),
             // Set by the IPC handler for a client's own request.
             requested_by_client: false,
             cron_schedule: self.cron_schedule.clone(),

@@ -6,6 +6,7 @@
 //! - File watching for daemon auto-restart
 
 use super::{SUPERVISOR, Supervisor, UpsertDaemonOpts, interval_duration};
+use crate::daemon::RunOptions;
 use crate::daemon_id::DaemonId;
 use crate::daemon_status::DaemonStatus;
 use crate::ipc::IpcResponse;
@@ -21,6 +22,7 @@ use crate::watch_files::{
 };
 use crate::{Result, env};
 use notify::RecursiveMode;
+use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -45,6 +47,49 @@ fn expand_config_tilde(mut config: WatchConfig) -> WatchConfig {
             .collect();
     }
     config
+}
+
+/// Fingerprint of the names and contents of the files matching a start's watch
+/// patterns, or `None` if it has none.
+pub(crate) async fn watched_files_hash(opts: &RunOptions) -> Option<String> {
+    if opts.watch.is_empty() {
+        return None;
+    }
+    let config: WatchConfig = (
+        opts.id.clone(),
+        opts.watch.clone(),
+        opts.watch_base_dir
+            .clone()
+            .unwrap_or_else(|| env::CWD.clone()),
+        opts.watch_mode,
+        (opts.watch.clone(), effective_user(opts.user.as_deref())),
+    );
+    tokio::task::spawn_blocking(move || {
+        let (_, patterns, base_dir, ..) = expand_config_tilde(config);
+        hash_matching_files(&patterns, &base_dir)
+    })
+    .await
+    .inspect_err(|e| error!("Failed to hash watched files: {e}"))
+    .ok()
+}
+
+fn hash_matching_files(patterns: &[String], base_dir: &Path) -> String {
+    let matchers = PatternMatchers::new(patterns, base_dir);
+    let files: BTreeSet<PathBuf> = expand_watch_patterns(patterns, base_dir)
+        .into_iter()
+        .flat_map(|(dir, mode)| watched_entries(&dir, mode))
+        .filter(|path| matchers.is_match(path) && path.is_file())
+        .collect();
+    let mut listing = Vec::new();
+    for path in files {
+        // An unreadable file is listed by name alone
+        let hash = xx::hash::file_hash_sha256(&path).unwrap_or_default();
+        listing.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        listing.push(0);
+        listing.extend_from_slice(hash.as_bytes());
+        listing.push(0);
+    }
+    xx::hash::sha256(&listing)
 }
 
 /// The daemons with a watch pattern that matches one of the changed paths.
