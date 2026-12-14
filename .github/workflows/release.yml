@@ -184,7 +184,8 @@ jobs:
         run: |
           cross build --bin pitchfork --target "$TARGET" --profile serious
           binary="target/$TARGET/serious/pitchfork"
-          if ! readelf -h "$binary" | grep -qE '^[[:space:]]*Type:[[:space:]]+EXEC[[:space:]]'; then
+          header="$(readelf -h "$binary")"
+          if ! grep -qE '^[[:space:]]*Type:[[:space:]]+EXEC[[:space:]]' <<<"$header"; then
             echo "::error::$binary is not linked non-PIE; PITCHFORK_NO_PIE did not reach build.rs"
             exit 1
           fi
@@ -274,7 +275,8 @@ jobs:
             bin/pitchfork completion "$shell" > pitchfork.$shell
             test -s pitchfork.$shell
             grep -Fq '__complete_word__' pitchfork.$shell
-            bin/pitchfork __complete_word__ --shell "$shell" --line 'pitchfork st' | grep -Fq -- 'status'
+            candidates="$(bin/pitchfork __complete_word__ --shell "$shell" --line 'pitchfork st')"
+            grep -Fq -- 'status' <<<"$candidates"
           done
           bash -n pitchfork.bash
           zsh -n pitchfork.zsh
