@@ -15,8 +15,9 @@ use crate::pitchfork_toml::{
 use indexmap::IndexMap;
 use miette::{IntoDiagnostic, WrapErr};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::path::Path;
-use toml_edit::{DocumentMut, Table};
+use toml_edit::{Document, DocumentMut, Item, Key};
 
 /// The namespace tables of a file; every other key is ignored.
 #[derive(Default, Deserialize, Serialize)]
@@ -243,86 +244,91 @@ impl Editor {
     }
 }
 
-/// The lowest header position after `after` among `table`'s subtables.
-fn next_position(table: &Table, after: isize) -> Option<isize> {
-    table
-        .iter()
-        .filter_map(|(_, item)| item.as_table())
-        .flat_map(|table| {
-            let own = table.position().filter(|p| *p > after);
-            own.into_iter().chain(next_position(table, after))
-        })
-        .min()
-}
-
-fn table_at(table: &mut Table, position: isize) -> Option<&mut Table> {
-    for (_, item) in table.iter_mut() {
-        if let Some(table) = item.as_table_mut() {
-            if table.position() == Some(position) {
-                return Some(table);
-            }
-            if let Some(found) = table_at(table, position) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
 /// Delete the `[namespaces]` tables of `path`, leaving the rest as written.
 fn strip_namespaces(path: &Path) -> Result<()> {
     let content = std::fs::read_to_string(path).map_err(|source| FileError::ReadError {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut doc: DocumentMut = content
-        .parse()
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
-    let Some(removed) = doc.remove("namespaces") else {
+    let Some(kept) = without_namespaces(&content)
+        .wrap_err_with(|| format!("failed to parse {}", path.display()))?
+    else {
         return Ok(());
     };
-    // A comment set apart from a table's header by a blank line (the file's own
-    // heading, say) is not about that table, so it stays where it was: ahead of
-    // whatever table followed.
-    if let Some(table) = removed.as_table() {
-        let tables = std::iter::once(table).chain(table.iter().filter_map(|(_, i)| i.as_table()));
-        for table in tables {
-            let Some(prefix) = table.decor().prefix().and_then(|p| p.as_str()) else {
-                continue;
-            };
-            let prefix = prefix.replace("\r\n", "\n");
-            let Some((apart, _)) = prefix.rsplit_once("\n\n") else {
-                continue;
-            };
-            if apart.trim().is_empty() {
-                continue;
-            }
-            let comment = format!("{}\n\n", apart.trim_end());
-            let next = table
-                .position()
-                .and_then(|after| next_position(doc.as_table(), after));
-            match next.and_then(|position| table_at(doc.as_table_mut(), position)) {
-                Some(next) => {
-                    let old = next.decor().prefix().and_then(|p| p.as_str());
-                    let prefix = format!("{comment}{}", old.unwrap_or_default().trim_start());
-                    next.decor_mut().set_prefix(prefix);
-                }
-                None => {
-                    let trailing = doc.trailing().as_str().unwrap_or_default();
-                    let trailing = format!("{trailing}{comment}");
-                    doc.set_trailing(trailing);
-                }
-            }
-        }
-    }
-    let kept = doc.to_string();
     xx::file::write(path, kept).map_err(|e| FileError::WriteError {
         path: path.to_path_buf(),
         details: Some(e.to_string()),
     })?;
     invalidate_config_cache();
     Ok(())
+}
+
+/// `content` without the lines that declare `namespaces`, or `None` when it
+/// declares none.
+///
+/// Every other line is kept byte for byte, so that no comment can move. Comments
+/// on the removed lines, and those directly above a removed header, go too.
+fn without_namespaces(content: &str) -> Result<Option<String>> {
+    let doc = Document::parse(content).into_diagnostic()?;
+    let Some((key, item)) = doc.as_table().get_key_value("namespaces") else {
+        return Ok(None);
+    };
+    let mut spans = Vec::new();
+    collect_spans(key, item, &mut spans);
+
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let line_of = |offset: usize| content[..offset].matches('\n').count();
+    let mut removed = vec![false; lines.len()];
+    for span in spans.into_iter().filter(|span| !span.is_empty()) {
+        removed[line_of(span.start)..=line_of(span.end - 1)].fill(true);
+    }
+    for header in 0..lines.len() {
+        if removed[header] && lines[header].trim_start().starts_with('[') {
+            for above in (0..header).rev() {
+                if !lines[above].trim_start().starts_with('#') {
+                    break;
+                }
+                removed[above] = true;
+            }
+        }
+    }
+
+    let mut kept = String::new();
+    let mut after_removal = false;
+    for (line, removed) in lines.iter().zip(removed) {
+        // Do not leave two blank lines where a table stood between them.
+        let doubled = after_removal
+            && line.trim().is_empty()
+            && (kept.is_empty() || kept.ends_with("\n\n") || kept.ends_with("\n\r\n"));
+        if !removed && !doubled {
+            kept.push_str(line);
+        }
+        after_removal = removed || doubled;
+    }
+
+    // Cutting lines must change nothing else. Should some layout defeat it,
+    // rewrite from the parsed document instead.
+    let mut expected: toml::Table = toml::from_str(content).into_diagnostic()?;
+    expected.remove("namespaces");
+    if toml::from_str::<toml::Table>(&kept).ok() != Some(expected) {
+        let mut doc: DocumentMut = content.parse().into_diagnostic()?;
+        doc.remove("namespaces");
+        kept = doc.to_string();
+    }
+    Ok(Some(kept))
+}
+
+/// The source ranges of `key`, `item` and everything declared under it.
+fn collect_spans(key: &Key, item: &Item, spans: &mut Vec<Range<usize>>) {
+    spans.extend(key.span());
+    spans.extend(item.span());
+    if let Some(table) = item.as_table() {
+        for (name, _) in table.iter() {
+            if let Some((key, item)) = table.get_key_value(name) {
+                collect_spans(key, item, spans);
+            }
+        }
+    }
 }
 
 fn write_registry(path: &Path, entries: &IndexMap<String, NamespaceEntry>) -> Result<()> {
@@ -353,4 +359,84 @@ fn write_registry(path: &Path, entries: &IndexMap<String, NamespaceEntry>) -> Re
     }
     invalidate_config_cache();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stripped(content: &str) -> String {
+        without_namespaces(content).unwrap().unwrap()
+    }
+
+    #[test]
+    fn removing_namespaces_moves_no_comment() {
+        let content = "# heading
+
+[namespaces.a] # inline
+dir = \"/a\"
+config = [
+  \"one.toml\", # inside
+]
+
+# first note
+
+# about b
+[namespaces.b]
+dir = \"/b\"
+
+# second note
+
+[[other]]
+x = 1
+
+# before the last
+
+[namespaces.c]
+dir = \"/c\"
+
+# trailing
+";
+        assert_eq!(
+            stripped(content),
+            "# heading
+
+# first note
+
+# second note
+
+[[other]]
+x = 1
+
+# before the last
+
+# trailing
+"
+        );
+    }
+
+    #[test]
+    fn removing_namespaces_handles_every_spelling() {
+        for (content, kept) in [
+            (
+                "namespaces.a.dir = \"/a\"\nkeep = 1 # why\n",
+                "keep = 1 # why\n",
+            ),
+            (
+                "namespaces = { a = { dir = \"/a\" } }\nkeep = 1\n",
+                "keep = 1\n",
+            ),
+            (
+                "[namespaces]\na = { dir = \"/a\" }\nb.dir = \"/b\"\n\n[keep]\n",
+                "[keep]\n",
+            ),
+            (
+                "[keep]\r\n\r\n[namespaces.a]\r\ndir = \"/a\"\r\n",
+                "[keep]\r\n\r\n",
+            ),
+        ] {
+            assert_eq!(stripped(content), kept, "{content:?}");
+        }
+        assert_eq!(without_namespaces("[keep]\n").unwrap(), None);
+    }
 }
