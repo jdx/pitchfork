@@ -98,6 +98,32 @@ watch_interval = "10s"
 controls refreshes of watched daemon configuration; it is not the debounce.
 Restart the supervisor after changing its settings.
 
+## Restart on `start` if something changed
+
+A running daemon normally stays as it is when you run `pitchfork start` again.
+With `--if-changed`, `start` restarts it first if it is out of date, which suits
+scripts and test suites that need a daemon at its current definition:
+
+```bash
+pitchfork start api --if-changed
+```
+
+The daemon is restarted if either of these differs from what it was started with:
+
+- its definition in `pitchfork.toml`, including `env` and env files, after
+  templates are rendered. Flags such as `--delay` or `--port` are not compared.
+- the contents of the files matching its `watch` patterns. To cover a script
+  that `run` calls, add it to `watch`.
+
+Otherwise it behaves like a plain `start`. As with `--force`, only the daemons
+you name are restarted, not their dependencies. Daemons made by `pitchfork run`
+have no definition to compare.
+
+Watched files are read and recorded only for daemons that have been started with
+`--if-changed`, so a running daemon with `watch` patterns that was last started
+without it is restarted once. Hooks are read when they run and are not compared.
+Keep the patterns narrow, since every matching file is read.
+
 ## If a file change does nothing
 
 1. Check that the daemon is running with `pitchfork status api`.

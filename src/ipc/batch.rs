@@ -77,6 +77,8 @@ pub struct SpawnTaskResult {
 pub struct StartOptions {
     /// Force restart if already running
     pub force: bool,
+    /// Restart a running daemon whose config or watched files changed
+    pub if_changed: bool,
     /// This start came from entering a directory rather than from a person
     /// asking for it, so a `oneshot` task that has already completed is left
     /// alone — including when it is reached as a dependency, which is how the
@@ -151,6 +153,9 @@ pub async fn build_run_options(
         .map_err(|e| format!("Failed to parse command: {e}"))?;
 
     let mut run_opts = daemon_config.to_run_options(id, cmd);
+    // Taken before any override or client state is applied, so it changes only
+    // when the daemon's definition does.
+    run_opts.config_hash = Some(config_hash(&run_opts)?);
     run_opts.wait_ready = true;
     run_opts.on_directory_enter = overrides.is_some_and(|o| o.on_directory_enter);
     run_opts.proxy_idle_timeout_ms = overrides
@@ -161,6 +166,7 @@ pub async fn build_run_options(
     if let Some(opts) = overrides {
         run_opts.shell_pid = opts.shell_pid;
         run_opts.force = opts.force;
+        run_opts.if_changed = opts.if_changed;
         run_opts.ready_delay = opts.delay.or(run_opts.ready_delay);
         run_opts.ready_output =
             merge_ready_output_override(run_opts.ready_output, opts.output.clone());
@@ -239,6 +245,13 @@ pub async fn build_run_options(
     }
 
     Ok(run_opts)
+}
+
+/// Fingerprint of a daemon's definition, for `start --if-changed`.
+pub(crate) fn config_hash(run_opts: &RunOptions) -> std::result::Result<String, String> {
+    serde_json::to_vec(run_opts)
+        .map(|bytes| xx::hash::sha256(&bytes))
+        .map_err(|e| format!("Failed to fingerprint daemon config: {e}"))
 }
 
 /// The requested ids a start has nothing to run from yet: neither in config
@@ -992,9 +1005,15 @@ impl IpcClient {
                                         successful_this_level
                                             .push((id.clone(), rr.resolved_ports.clone()));
                                         if explicitly_requested.contains(&id) {
-                                            info!(
-                                                "Daemon {id} is already running, use --force to restart"
-                                            );
+                                            if opts.if_changed {
+                                                info!(
+                                                    "Daemon {id} is already running and unchanged"
+                                                );
+                                            } else {
+                                                info!(
+                                                    "Daemon {id} is already running, use --force to restart"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1149,6 +1168,7 @@ impl IpcClient {
         // Build options with force only if explicitly requested
         let mut start_opts = opts.clone();
         start_opts.force = opts.force && is_explicitly_requested;
+        start_opts.if_changed = opts.if_changed && is_explicitly_requested;
 
         let daemon_config = daemon_config.clone();
         let quiet = opts.quiet;

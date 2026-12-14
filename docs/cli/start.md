@@ -18,6 +18,9 @@ Examples:
     pitchfork start -g            Start all global daemons in config.toml
     pitchfork start -a            Start all daemons (local and global)
     pitchfork start api -f        Restart daemon if already running
+    pitchfork start api --if-changed
+                                  Restart daemon only if its config or
+                                  watched files changed since it started
     pitchfork start api --delay 5 Wait 5 seconds for daemon to be ready
     pitchfork start api --output 'Listening on'
                                   Wait for output pattern before ready
@@ -39,6 +42,9 @@ Examples:
   **Aliases:** `--all-global`
 - **`-a --all`** — Start all daemons (both local and global)
 - **`-f --force`** — Stop the daemon if it is already running
+- **`--if-changed`** — Restart a running daemon if its config or watched files changed
+
+  Compares the daemon's definition in pitchfork.toml, and the contents of the files matching its `watch` patterns, with what it was started with. A daemon with `watch` patterns that was last started without this flag is restarted once, since its files were not recorded.
 - **`--delay <DELAY>`** — Delay in seconds before considering daemon ready (default: 3 seconds)
 - **`--output <OUTPUT>`** — Wait until output matches this regex pattern before considering daemon ready
 - **`--http <HTTP>`** — Wait until HTTP endpoint returns 2xx status before considering daemon ready
