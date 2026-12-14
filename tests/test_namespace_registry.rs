@@ -262,6 +262,7 @@ fn registrations_leave_the_user_config_alone() {
 
     // A read that failed is retried: restoring permission changes neither the
     // modification time nor the size.
+    #[cfg(unix)]
     let mine = "[namespaces.mine]\ndir = \"/mine\"\nconfig = [\"b.toml\"]\n";
     #[cfg(unix)]
     {
