@@ -1329,9 +1329,9 @@ pitchfork proxy status                                     # show all slugs and 
 
 ## Namespace registry
 
-The registry maps a namespace to a project directory. `pitchfork config add`,
-`pitchfork proxy add` and the web UI record registrations in `registry.toml`
-beside the user config:
+The registry maps a namespace to a project directory. It lives in
+`registry.toml` beside the user config, and `pitchfork config add`,
+`pitchfork proxy add` and the web UI write it:
 
 ```toml
 # ~/.config/pitchfork/registry.toml
@@ -1339,13 +1339,18 @@ beside the user config:
 dir = "/home/user/projects/my-app"
 ```
 
-You can also write `[namespaces]` entries by hand in `config.toml`. They are read
-the same way, and take precedence over a `registry.toml` entry of the same name.
-A command that changes or removes a hand-written entry rewrites `config.toml`,
-which drops its comments.
+`[namespaces]` entries in `config.toml`, recorded by earlier versions or written
+by hand, are still read. The next time any registration changes, pitchfork moves
+all of them into `registry.toml` and deletes the tables from `config.toml`. The
+rest of the file and its comments stay as they were; comments on the moved tables
+go with them.
 
-Entries that earlier versions recorded in `config.toml` keep working there. To
-move them, cut the `[namespaces]` tables into `registry.toml`.
+If both files have the same name for the same directory, their attached
+configuration files are combined. If the directories differ, the `config.toml`
+entry wins, unless only the `registry.toml` directory still exists.
+
+If `config.toml` cannot be written, its entries stay there and pitchfork warns.
+Changing or removing one of those entries fails until the file is writable.
 
 A slug can reference a registered namespace instead of repeating `dir`:
 

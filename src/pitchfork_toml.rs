@@ -3063,8 +3063,8 @@ impl PitchforkToml {
         }
         Ok(removed)
     }
-    /// Every registered namespace: those in `registry.toml`, plus the
-    /// `[namespaces]` entries of the user config, which take precedence.
+    /// Every registered namespace: those in `registry.toml`, combined with any
+    /// `[namespaces]` entries still in the user config.
     ///
     /// Unreadable files yield fewer entries; see
     /// [`crate::namespace_registry::merged`].
@@ -3188,13 +3188,7 @@ impl PitchforkToml {
             }
             true
         });
-        // A name the other file still registers is not gone, and neither are
-        // the slugs that use it.
-        for name in pruned {
-            if editor.get(&name).is_none() && !report.namespaces.contains(&name) {
-                report.namespaces.push(name);
-            }
-        }
+        report.namespaces = pruned;
 
         if only.is_empty() || !report.namespaces.is_empty() {
             for (slug, entry) in &editor.config.slugs {

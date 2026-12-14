@@ -1,5 +1,5 @@
-//! Registrations pitchfork makes go to `registry.toml`, never into the user's
-//! `config.toml`, while entries written there by hand keep working.
+//! Registrations live in `registry.toml`. `[namespaces]` entries in the user's
+//! `config.toml` keep working, and the next change moves them there.
 //! Own binary: config/state paths are process-wide lazies.
 
 use pitchfork_cli::extra_configs;
@@ -22,12 +22,12 @@ fn registrations_leave_the_user_config_alone() {
     }
     let config = cfg.join("config.toml");
     let registry = cfg.join("registry.toml");
+    let hand = root.join("hand").display().to_string();
     let written = format!(
-        "# mine\n[namespaces.hand]\ndir = {:?} # keep this comment\n",
-        root.join("hand").display().to_string()
+        "# mine\n\n[namespaces.hand]\ndir = {hand:?}\n\n# about slugs\n[slugs.other]\ndir = {hand:?}\n"
     );
     std::fs::write(&config, &written).unwrap();
-    let untouched = || assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
+    let read_config = || std::fs::read_to_string(&config).unwrap();
     let names = || {
         let mut names: Vec<String> = PitchforkToml::read_global_namespaces()
             .into_keys()
@@ -36,18 +36,30 @@ fn registrations_leave_the_user_config_alone() {
         names
     };
 
-    // `config add`
+    // Reading, and a change that is refused, leave the user config as it was.
+    assert_eq!(names(), ["hand"]);
+    extra_configs::add("hand", &root.join("app"), &root.join("other.toml"), None).unwrap_err();
+    assert_eq!(read_config(), written);
+
+    // `config add` moves what the user config declares, keeping the rest of it.
     let generated = root.join("app/generated.toml");
     std::fs::write(&generated, "[daemons.web]\nrun = \"true\"\n").unwrap();
     assert!(extra_configs::add("app", &root.join("app"), &generated, Some("shop")).unwrap());
-    untouched();
+    let moved = read_config();
+    assert!(!moved.contains("namespaces"), "{moved}");
+    assert!(moved.starts_with("# mine\n"), "{moved}");
+    assert!(moved.contains("# about slugs\n[slugs.other]"), "{moved}");
+    let untouched = || assert_eq!(read_config(), moved);
     assert_eq!(names(), ["app", "hand"]);
+    assert!(
+        std::fs::read_to_string(&registry)
+            .unwrap()
+            .contains("[namespaces.hand]")
+    );
     let listed = extra_configs::entries();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].config, std::slice::from_ref(&generated));
     assert_eq!(listed[0].label.as_deref(), Some("shop"));
-    // A conflict with a hand-written entry is still a conflict.
-    extra_configs::add("hand", &root.join("app"), &root.join("other.toml"), None).unwrap_err();
 
     // A long-lived process sees another one rename the registration, though
     // none of the config files it reads changed.
@@ -96,7 +108,7 @@ fn registrations_leave_the_user_config_alone() {
     std::fs::write(
         &config,
         format!(
-            "{written}[namespaces.both]\ndir = {:?}\n\n[slugs.both]\nnamespace = \"both\"\n",
+            "{moved}[namespaces.both]\ndir = {:?}\n\n[slugs.both]\nnamespace = \"both\"\n",
             root.join("gone").display().to_string()
         ),
     )
@@ -105,7 +117,7 @@ fn registrations_leave_the_user_config_alone() {
     std::fs::write(
         &registry,
         format!(
-            "[namespaces.both]\ndir = {:?}\n",
+            "{live}[namespaces.both]\ndir = {:?}\n",
             root.join("web").display().to_string()
         ),
     )
@@ -117,7 +129,7 @@ fn registrations_leave_the_user_config_alone() {
         PitchforkToml::read_global_namespaces()["both"].dir,
         root.join("web")
     );
-    std::fs::write(&config, &written).unwrap();
+    std::fs::write(&config, &moved).unwrap();
     std::fs::write(&registry, live).unwrap();
 
     // Replacing a stale hand-written entry keeps the attachments of the live
@@ -125,7 +137,7 @@ fn registrations_leave_the_user_config_alone() {
     std::fs::write(
         &config,
         format!(
-            "{written}[namespaces.both]\ndir = {:?}\n",
+            "{moved}[namespaces.both]\ndir = {:?}\n",
             root.join("gone").display().to_string()
         ),
     )
@@ -135,7 +147,7 @@ fn registrations_leave_the_user_config_alone() {
     std::fs::write(
         &registry,
         format!(
-            "[namespaces.both]\ndir = {:?}\nconfig = [{:?}]\n",
+            "{live}[namespaces.both]\ndir = {:?}\nconfig = [{:?}]\n",
             root.join("web").display().to_string(),
             earlier.display().to_string()
         ),
@@ -147,7 +159,7 @@ fn registrations_leave_the_user_config_alone() {
         PitchforkToml::read_global_namespaces()["both"].config,
         [earlier, later]
     );
-    std::fs::write(&config, &written).unwrap();
+    std::fs::write(&config, &moved).unwrap();
     std::fs::write(&registry, live).unwrap();
 
     // `proxy add` records the slug in the user config, and the namespace it
@@ -163,11 +175,46 @@ fn registrations_leave_the_user_config_alone() {
             .contains("[namespaces.fresh]")
     );
 
-    // A hand-written entry can still be removed, which edits the user config.
+    // An entry written by hand afterwards can be removed like any other.
+    std::fs::write(
+        &config,
+        format!("{}[namespaces.again]\ndir = {hand:?}\n", read_config()),
+    )
+    .unwrap();
+    assert!(PitchforkToml::remove_namespace("again").unwrap());
     assert!(PitchforkToml::remove_namespace("hand").unwrap());
     assert_eq!(names(), ["fresh"]);
-    let text = std::fs::read_to_string(&config).unwrap();
-    assert!(!text.contains("namespaces.hand"), "{text}");
+    assert!(!read_config().contains("namespaces"));
+
+    // A user config that cannot be written keeps its entries: other changes
+    // still work, and one it would undo is refused.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let before = read_config();
+        let pinned = format!("{before}[namespaces.pinned]\ndir = {hand:?}\n");
+        std::fs::write(&config, &pinned).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o400);
+        // Root writes it regardless, leaving nothing to check.
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&config)
+            .is_err()
+        {
+            PitchforkToml::register_namespace("web", &root.join("web").to_string_lossy()).unwrap();
+            PitchforkToml::remove_namespace("pinned").unwrap_err();
+            assert_eq!(read_config(), pinned);
+            assert_eq!(names(), ["fresh", "pinned", "web"]);
+            assert!(PitchforkToml::remove_namespace("web").unwrap());
+        }
+        mode(0o600);
+        std::fs::write(&config, before).unwrap();
+        PitchforkToml::remove_namespace("pinned").unwrap();
+        assert_eq!(names(), ["fresh"]);
+    }
 
     // An unreadable user config might override any registration, so none
     // takes effect until it is fixed.

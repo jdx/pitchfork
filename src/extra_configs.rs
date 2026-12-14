@@ -1,8 +1,8 @@
 //! External files are associated with a project, never with their storage directory.
 use crate::Result;
 use crate::env;
-use crate::namespace_registry::{Editor, Registrations};
-use crate::pitchfork_toml::{NamespaceEntry, NamespaceEntryRaw, current_meta};
+use crate::namespace_registry::{Editor, Registrations, combine};
+use crate::pitchfork_toml::{NamespaceEntry, current_meta};
 use indexmap::IndexMap;
 use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
@@ -94,18 +94,26 @@ pub fn resolve_path(dir: &Path, path: &str) -> PathBuf {
     })
 }
 
-fn parse_registrations(content: &str) -> Result<IndexMap<String, NamespaceEntryRaw>> {
+fn parse_registrations(content: &str) -> Result<IndexMap<String, NamespaceEntry>> {
     let raw: Registrations = toml::from_str(content).into_diagnostic()?;
-    Ok(raw.namespaces)
+    Ok(raw
+        .namespaces
+        .into_iter()
+        .map(|(name, entry)| (name, entry.into()))
+        .collect())
 }
 
-fn entries_of(namespaces: IndexMap<String, NamespaceEntryRaw>) -> Vec<Entry> {
+fn entries_of(namespaces: IndexMap<String, NamespaceEntry>) -> Vec<Entry> {
     namespaces
         .into_iter()
         .filter(|(_, e)| !e.config.is_empty())
         .map(|(namespace, entry)| {
-            let dir = normalize(&env::expand_tilde(entry.dir));
-            let config = entry.config.iter().map(|p| resolve_path(&dir, p)).collect();
+            let dir = normalize(&entry.dir);
+            let config = entry
+                .config
+                .iter()
+                .map(|p| resolve_path(&dir, &p.to_string_lossy()))
+                .collect();
             Entry {
                 namespace,
                 dir,
@@ -119,7 +127,6 @@ fn entries_of(namespaces: IndexMap<String, NamespaceEntryRaw>) -> Vec<Entry> {
 
 pub fn entries() -> Vec<Entry> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    // The user config comes second so its hand-written entries win.
     let paths = [
         &*env::PITCHFORK_NAMESPACE_REGISTRY,
         &*env::PITCHFORK_GLOBAL_CONFIG_USER,
@@ -142,7 +149,12 @@ pub fn entries() -> Vec<Entry> {
                 .into_diagnostic()
                 .and_then(|s| parse_registrations(&s))
             {
-                Ok(found) => namespaces.extend(found),
+                // The registry is read first, so this is the user config
+                // when there is anything to combine.
+                Ok(found) if path == &*env::PITCHFORK_GLOBAL_CONFIG_USER => {
+                    namespaces = combine(found, namespaces);
+                }
+                Ok(found) => namespaces = found,
                 Err(e) => {
                     warn!(
                         "cannot read external configuration registry {}: {e}",
@@ -345,15 +357,13 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Res
     let file = normalize(file);
     // A registration for this namespace whose directory is gone (a deleted
     // scratch project, say) must not block registering it at a new directory.
-    // One at a time: a stale hand-written entry may hide a live registry one,
-    // whose attachments must survive.
     let mut replaced_stale = false;
-    while let Some(old) = editor.get(namespace)
+    if let Some(old) = editor.get(namespace)
         && normalize(&old.dir) != dir
         && path_is_gone(&old.dir)
         && !namespace_has_running_daemon(namespace)
     {
-        editor.remove_visible(namespace);
+        editor.remove(namespace);
         replaced_stale = true;
     }
     for (name, entry) in editor.entries() {
@@ -427,6 +437,7 @@ pub fn remove(file: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pitchfork_toml::NamespaceEntryRaw;
     #[test]
     fn registry_paths_are_relative_to_project_and_old_entries_are_compatible() {
         let tmp = tempfile::tempdir().unwrap();
