@@ -345,13 +345,15 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Res
     let file = normalize(file);
     // A registration for this namespace whose directory is gone (a deleted
     // scratch project, say) must not block registering it at a new directory.
+    // One at a time: a stale hand-written entry may hide a live registry one,
+    // whose attachments must survive.
     let mut replaced_stale = false;
-    if let Some(old) = editor.get(namespace)
+    while let Some(old) = editor.get(namespace)
         && normalize(&old.dir) != dir
         && path_is_gone(&old.dir)
         && !namespace_has_running_daemon(namespace)
     {
-        editor.remove(namespace);
+        editor.remove_visible(namespace);
         replaced_stale = true;
     }
     for (name, entry) in editor.entries() {

@@ -179,6 +179,14 @@ impl Editor {
         config || registry
     }
 
+    /// Remove only the entry [`Self::get`] returns, uncovering any registry
+    /// entry that a hand-written one was overriding.
+    pub fn remove_visible(&mut self, name: &str) {
+        if self.config.namespaces.shift_remove(name).is_none() {
+            self.registry.shift_remove(name);
+        }
+    }
+
     /// Every entry of both files, including registry entries that a
     /// hand-written one overrides.
     pub fn all_mut(&mut self) -> impl Iterator<Item = (&String, &mut NamespaceEntry)> {
