@@ -218,14 +218,18 @@ impl Editor {
                             self.registered.contains_key(name)
                                 || self.hand_written.get(name) != Some(entry)
                         });
-                        write_registry(&env::PITCHFORK_NAMESPACE_REGISTRY, &kept)?;
                         let left = self.hand_written.clone();
-                        if combine(left, kept) != self.namespaces {
+                        if combine(left, kept.clone()) != self.namespaces {
+                            // A change that fails must leave nothing behind:
+                            // dropping a registry entry alone would uncover the
+                            // user config's, which may name another project.
+                            write_registry(&env::PITCHFORK_NAMESPACE_REGISTRY, &self.registered)?;
                             return Err(e.wrap_err(format!(
                                 "cannot remove [namespaces] from {}, which still declares what was changed",
                                 path.display()
                             )));
                         }
+                        write_registry(&env::PITCHFORK_NAMESPACE_REGISTRY, &kept)?;
                         warn!("cannot move [namespaces] out of {}: {e:?}", path.display());
                     }
                 }

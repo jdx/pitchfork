@@ -235,6 +235,13 @@ fn registrations_leave_the_user_config_alone() {
             assert_eq!(read_config(), pinned);
             assert_eq!(names(), ["fresh", "pinned", "web"]);
             assert!(PitchforkToml::remove_namespace("web").unwrap());
+
+            // A refused removal must not uncover the user config's entry
+            // behind the registry's.
+            let web = root.join("web");
+            PitchforkToml::register_namespace("pinned", &web.to_string_lossy()).unwrap();
+            PitchforkToml::remove_namespace("pinned").unwrap_err();
+            assert_eq!(PitchforkToml::read_global_namespaces()["pinned"].dir, web);
         }
         mode(0o600);
         std::fs::write(&config, before).unwrap();
