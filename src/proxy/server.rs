@@ -1077,7 +1077,10 @@ async fn serve_https_with_http_fallback(
         )?)
     };
 
-    let mut tls_config = ServerConfig::builder()
+    let provider = Arc::new(crate::tls::ring_provider());
+    let mut tls_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| miette::miette!("Failed to build TLS configuration: {e}"))?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     // Advertise HTTP/2 and HTTP/1.1 via ALPN so browsers negotiate HTTP/2

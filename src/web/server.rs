@@ -191,7 +191,10 @@ async fn web_tls_config(cert: &str, key: &str) -> Result<Option<Arc<rustls::Serv
             )
         })?;
 
-    let mut config = rustls::ServerConfig::builder()
+    let provider = Arc::new(crate::tls::ring_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| miette::miette!("Failed to build TLS configuration: {e}"))?
         .with_no_client_auth()
         .with_single_cert(cert_ders, key_der)
         .map_err(|e| miette::miette!("Failed to build TLS configuration: {e}"))?;
@@ -505,7 +508,10 @@ mod tests {
         for cert in rustls_pemfile::certs(&mut cert_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let mut client_config = rustls::ClientConfig::builder()
+        let provider = Arc::new(crate::tls::ring_provider());
+        let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         client_config.alpn_protocols = alpn;
