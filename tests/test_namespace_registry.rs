@@ -24,7 +24,7 @@ fn registrations_leave_the_user_config_alone() {
     let registry = cfg.join("registry.toml");
     let hand = root.join("hand").display().to_string();
     let written = format!(
-        "# mine\n\n[namespaces.hand]\ndir = {hand:?}\n\n# about slugs\n[slugs.other]\ndir = {hand:?}\n"
+        "# mine\n\n[slugs.first]\ndir = {hand:?}\n\n# between\n\n[namespaces.hand]\ndir = {hand:?}\n\n# about slugs\n[slugs.other]\ndir = {hand:?}\n"
     );
     std::fs::write(&config, &written).unwrap();
     let read_config = || std::fs::read_to_string(&config).unwrap();
@@ -49,6 +49,11 @@ fn registrations_leave_the_user_config_alone() {
     assert!(!moved.contains("namespaces"), "{moved}");
     assert!(moved.starts_with("# mine\n"), "{moved}");
     assert!(moved.contains("# about slugs\n[slugs.other]"), "{moved}");
+    let at = |text| moved.find(text).unwrap();
+    assert!(
+        at("[slugs.first]") < at("# between") && at("# between") < at("[slugs.other]"),
+        "{moved}"
+    );
     let untouched = || assert_eq!(read_config(), moved);
     assert_eq!(names(), ["app", "hand"]);
     assert!(
@@ -129,6 +134,27 @@ fn registrations_leave_the_user_config_alone() {
         PitchforkToml::read_global_namespaces()["both"].dir,
         root.join("web")
     );
+    std::fs::write(&config, &moved).unwrap();
+    std::fs::write(&registry, live).unwrap();
+
+    // The registry wins even once its directory is gone, so what is in effect
+    // does not change with the filesystem.
+    std::fs::write(
+        &config,
+        format!("{moved}[namespaces.both]\ndir = {hand:?}\n"),
+    )
+    .unwrap();
+    let live = std::fs::read_to_string(&registry).unwrap();
+    let absent = root.join("absent");
+    std::fs::write(
+        &registry,
+        format!(
+            "{live}[namespaces.both]\ndir = {:?}\n",
+            absent.display().to_string()
+        ),
+    )
+    .unwrap();
+    assert_eq!(PitchforkToml::read_global_namespaces()["both"].dir, absent);
     std::fs::write(&config, &moved).unwrap();
     std::fs::write(&registry, live).unwrap();
 
@@ -216,8 +242,7 @@ fn registrations_leave_the_user_config_alone() {
         assert_eq!(names(), ["fresh"]);
     }
 
-    // An unreadable user config might override any registration, so none
-    // takes effect until it is fixed.
+    // An unreadable user config leaves the registry in effect.
     std::fs::write(
         &registry,
         "[namespaces.fresh]\ndir = \"/fresh\"\nconfig = [\"a.toml\"]\n",
@@ -225,25 +250,26 @@ fn registrations_leave_the_user_config_alone() {
     .unwrap();
     assert_eq!(extra_configs::entries().len(), 1);
     std::fs::write(&config, "[namespaces.fresh\n").unwrap();
-    assert!(names().is_empty());
-    assert!(extra_configs::entries().is_empty());
+    assert_eq!(names(), ["fresh"]);
+    assert_eq!(extra_configs::entries().len(), 1);
 
     // A read that failed is retried: restoring permission changes neither the
     // modification time nor the size.
+    let mine = "[namespaces.mine]\ndir = \"/mine\"\nconfig = [\"b.toml\"]\n";
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = |mode| {
             std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).unwrap()
         };
-        std::fs::write(&config, "").unwrap();
+        std::fs::write(&config, mine).unwrap();
         mode(0o000);
         // Root reads the file regardless, leaving nothing to retry.
         if std::fs::read_to_string(&config).is_err() {
-            assert!(extra_configs::entries().is_empty());
+            assert_eq!(extra_configs::entries().len(), 1);
         }
         mode(0o600);
-        assert_eq!(extra_configs::entries().len(), 1);
+        assert_eq!(extra_configs::entries().len(), 2);
     }
 
     std::fs::write(&config, "").unwrap();
@@ -265,19 +291,19 @@ fn registrations_leave_the_user_config_alone() {
         use std::os::unix::fs::PermissionsExt;
         let private = root.join("private");
         std::fs::create_dir(&private).unwrap();
-        std::fs::write(private.join("config.toml"), "").unwrap();
+        std::fs::write(private.join("config.toml"), mine).unwrap();
         std::fs::remove_file(&config).unwrap();
         std::os::unix::fs::symlink(private.join("config.toml"), &config).unwrap();
-        assert_eq!(extra_configs::entries().len(), 1);
+        assert_eq!(extra_configs::entries().len(), 2);
         let mode = |mode| {
             std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode)).unwrap()
         };
         mode(0o000);
         if std::fs::read_to_string(&config).is_err() {
-            assert!(extra_configs::entries().is_empty());
-            assert!(names().is_empty());
+            assert_eq!(extra_configs::entries().len(), 1);
+            assert_eq!(names(), ["fresh"]);
         }
         mode(0o700);
-        assert_eq!(extra_configs::entries().len(), 1);
+        assert_eq!(extra_configs::entries().len(), 2);
     }
 }

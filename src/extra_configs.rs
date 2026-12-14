@@ -160,11 +160,6 @@ pub fn entries() -> Vec<Entry> {
                         "cannot read external configuration registry {}: {e}",
                         path.display()
                     );
-                    // Which entries an unreadable user config overrides is
-                    // unknown, so the registry's cannot be trusted either.
-                    if path == &*env::PITCHFORK_GLOBAL_CONFIG_USER {
-                        namespaces.clear();
-                    }
                 }
             }
         }

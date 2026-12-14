@@ -1340,17 +1340,18 @@ dir = "/home/user/projects/my-app"
 ```
 
 `[namespaces]` entries in `config.toml`, recorded by earlier versions or written
-by hand, are still read. The next time any registration changes, pitchfork moves
-all of them into `registry.toml` and deletes the tables from `config.toml`. The
-rest of the file and its comments stay as they were; comments on the moved tables
-go with them.
+by hand, are read for names that `registry.toml` does not have. A name in both
+files means what `registry.toml` says.
 
-If both files have the same name for the same directory, their attached
-configuration files are combined. If the directories differ, the `config.toml`
-entry wins, unless only the `registry.toml` directory still exists.
+The next time any registration changes, pitchfork moves the entries into
+`registry.toml` and deletes the tables from `config.toml`. Comments written on
+those tables are dropped. The other comments in `config.toml` are kept, except
+that a command which also changes `[slugs]` (`proxy add`, `proxy remove`, or
+`clean --prune` removing a slug) rewrites the whole file without comments.
 
 If `config.toml` cannot be written, its entries stay there and pitchfork warns.
-Changing or removing one of those entries fails until the file is writable.
+A change to one of them is recorded in `registry.toml`, which then wins. Removing
+one fails until the file is writable.
 
 A slug can reference a registered namespace instead of repeating `dir`:
 

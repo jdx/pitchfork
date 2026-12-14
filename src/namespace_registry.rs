@@ -3,13 +3,12 @@
 //! Registrations live in `registry.toml`, beside the user config, so that
 //! `config add`, `proxy add` and the web UI do not keep rewriting a file the
 //! user maintains by hand. `[namespaces]` entries in the user config, left by
-//! earlier versions or written by hand, are read too, and the next change to
-//! any registration moves them into the registry.
+//! earlier versions or written by hand, are read for names the registry lacks,
+//! and the next change to any registration moves them into the registry.
 
 use crate::Result;
 use crate::env;
 use crate::error::FileError;
-use crate::extra_configs::{normalize, path_is_gone};
 use crate::pitchfork_toml::{
     NamespaceEntry, NamespaceEntryRaw, PitchforkToml, invalidate_config_cache,
 };
@@ -17,7 +16,7 @@ use indexmap::IndexMap;
 use miette::{IntoDiagnostic, WrapErr};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, Table};
 
 /// The namespace tables of a file; every other key is ignored.
 #[derive(Default, Deserialize, Serialize)]
@@ -64,64 +63,32 @@ fn read_locked(path: &Path) -> Result<IndexMap<String, NamespaceEntry>> {
     read_file(path)
 }
 
-/// One registration from the two the files may hold for a name.
-///
-/// For the same directory, the attachments of both are kept. For different
-/// directories the user config wins, unless only the registry's still exists.
-fn combine_entry(config: NamespaceEntry, registry: NamespaceEntry) -> NamespaceEntry {
-    if normalize(&config.dir) != normalize(&registry.dir) {
-        return if path_is_gone(&config.dir) && !path_is_gone(&registry.dir) {
-            registry
-        } else {
-            config
-        };
-    }
-    let mut files = registry.config;
-    for file in config.config {
-        if !files.contains(&file) {
-            files.push(file);
-        }
-    }
-    NamespaceEntry {
-        dir: config.dir,
-        config: files,
-        label: config.label.or(registry.label),
-    }
-}
-
 /// The registrations in effect, given what each file declares.
+///
+/// The registry always wins. A user config entry counts only for a name the
+/// registry lacks, so which one is in effect never depends on the filesystem.
 pub(crate) fn combine(
     config: IndexMap<String, NamespaceEntry>,
     mut registry: IndexMap<String, NamespaceEntry>,
 ) -> IndexMap<String, NamespaceEntry> {
     for (name, entry) in config {
-        match registry.get_mut(&name) {
-            Some(old) => *old = combine_entry(entry, old.clone()),
-            None => {
-                registry.insert(name, entry);
-            }
-        }
+        registry.entry(name).or_insert(entry);
     }
     registry
 }
 
-/// The registry as it takes effect: `registry.toml` combined with what the user
+/// The registry as it takes effect: `registry.toml`, plus what only the user
 /// config still declares.
 ///
-/// Unreadable files are warned about. An unreadable registry is skipped, leaving
-/// the user config's entries; an unreadable user config leaves nothing, since
-/// which registry entries it overrides is unknown.
+/// An unreadable file is warned about and skipped.
 pub fn merged() -> IndexMap<String, NamespaceEntry> {
-    let warn = |e| {
-        warn!("cannot read namespace registry: {e}");
+    let read = |path| {
+        read_locked(path)
+            .map_err(|e| warn!("cannot read namespace registry: {e}"))
+            .unwrap_or_default()
     };
-    let Ok(config) = read_locked(&env::PITCHFORK_GLOBAL_CONFIG_USER).map_err(warn) else {
-        return IndexMap::new();
-    };
-    let registry = read_locked(&env::PITCHFORK_NAMESPACE_REGISTRY)
-        .map_err(warn)
-        .unwrap_or_default();
-    combine(config, registry)
+    let config = read(&env::PITCHFORK_GLOBAL_CONFIG_USER);
+    combine(config, read(&env::PITCHFORK_NAMESPACE_REGISTRY))
 }
 
 /// The same registrations, for callers that treat a missing one as deleted: a
@@ -143,6 +110,8 @@ pub struct Editor {
     namespaces: IndexMap<String, NamespaceEntry>,
     /// What the user config declared itself, waiting to be moved.
     hand_written: IndexMap<String, NamespaceEntry>,
+    /// What the registry file held.
+    registered: IndexMap<String, NamespaceEntry>,
     original: IndexMap<String, NamespaceEntry>,
     original_slugs: IndexMap<String, crate::pitchfork_toml::SlugEntry>,
     _registry_lock: Lock,
@@ -173,13 +142,15 @@ impl Editor {
             PitchforkToml::new(config_path.clone())
         };
         let hand_written = std::mem::take(&mut config.namespaces);
-        let namespaces = combine(hand_written.clone(), read_file(registry_path)?);
+        let registered = read_file(registry_path)?;
+        let namespaces = combine(hand_written.clone(), registered.clone());
         Ok(Self {
             original: namespaces.clone(),
             original_slugs: config.slugs.clone(),
             config,
             namespaces,
             hand_written,
+            registered,
             _registry_lock: registry_lock,
             _config_lock: config_lock,
         })
@@ -224,14 +195,32 @@ impl Editor {
             // registration.
             write_registry(&env::PITCHFORK_NAMESPACE_REGISTRY, &self.namespaces)?;
             if !self.hand_written.is_empty() {
+                for (name, entry) in &self.hand_written {
+                    if let Some(kept) = self.registered.get(name)
+                        && kept != entry
+                    {
+                        warn!(
+                            "ignoring [namespaces.{name}] in the user config: registry.toml already registers it at {}",
+                            kept.dir.display()
+                        );
+                    }
+                }
                 let path = &*env::PITCHFORK_GLOBAL_CONFIG_USER;
                 match strip_namespaces(path) {
                     Ok(()) => self.hand_written.clear(),
                     // A config that cannot be written (a Nix store link, say)
                     // keeps its entries, as long as they do not undo the change.
                     Err(e) => {
+                        // Copies of what stays behind would override later
+                        // edits of the user config.
+                        let mut kept = self.namespaces.clone();
+                        kept.retain(|name, entry| {
+                            self.registered.contains_key(name)
+                                || self.hand_written.get(name) != Some(entry)
+                        });
+                        write_registry(&env::PITCHFORK_NAMESPACE_REGISTRY, &kept)?;
                         let left = self.hand_written.clone();
-                        if combine(left, self.namespaces.clone()) != self.namespaces {
+                        if combine(left, kept) != self.namespaces {
                             return Err(e.wrap_err(format!(
                                 "cannot remove [namespaces] from {}, which still declares what was changed",
                                 path.display()
@@ -250,6 +239,32 @@ impl Editor {
     }
 }
 
+/// The lowest header position after `after` among `table`'s subtables.
+fn next_position(table: &Table, after: isize) -> Option<isize> {
+    table
+        .iter()
+        .filter_map(|(_, item)| item.as_table())
+        .flat_map(|table| {
+            let own = table.position().filter(|p| *p > after);
+            own.into_iter().chain(next_position(table, after))
+        })
+        .min()
+}
+
+fn table_at(table: &mut Table, position: isize) -> Option<&mut Table> {
+    for (_, item) in table.iter_mut() {
+        if let Some(table) = item.as_table_mut() {
+            if table.position() == Some(position) {
+                return Some(table);
+            }
+            if let Some(found) = table_at(table, position) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Delete the `[namespaces]` tables of `path`, leaving the rest as written.
 fn strip_namespaces(path: &Path) -> Result<()> {
     let content = std::fs::read_to_string(path).map_err(|source| FileError::ReadError {
@@ -264,20 +279,40 @@ fn strip_namespaces(path: &Path) -> Result<()> {
         return Ok(());
     };
     // A comment set apart from a table's header by a blank line (the file's own
-    // heading, say) is not about that table, so it stays.
-    let mut kept = String::new();
+    // heading, say) is not about that table, so it stays where it was: ahead of
+    // whatever table followed.
     if let Some(table) = removed.as_table() {
         let tables = std::iter::once(table).chain(table.iter().filter_map(|(_, i)| i.as_table()));
-        for prefix in tables.filter_map(|t| t.decor().prefix()?.as_str()) {
-            if let Some((apart, _)) = prefix.replace("\r\n", "\n").rsplit_once("\n\n")
-                && !apart.trim().is_empty()
-            {
-                kept.push_str(apart.trim_start());
-                kept.push_str("\n\n");
+        for table in tables {
+            let Some(prefix) = table.decor().prefix().and_then(|p| p.as_str()) else {
+                continue;
+            };
+            let prefix = prefix.replace("\r\n", "\n");
+            let Some((apart, _)) = prefix.rsplit_once("\n\n") else {
+                continue;
+            };
+            if apart.trim().is_empty() {
+                continue;
+            }
+            let comment = format!("{}\n\n", apart.trim_end());
+            let next = table
+                .position()
+                .and_then(|after| next_position(doc.as_table(), after));
+            match next.and_then(|position| table_at(doc.as_table_mut(), position)) {
+                Some(next) => {
+                    let old = next.decor().prefix().and_then(|p| p.as_str());
+                    let prefix = format!("{comment}{}", old.unwrap_or_default().trim_start());
+                    next.decor_mut().set_prefix(prefix);
+                }
+                None => {
+                    let trailing = doc.trailing().as_str().unwrap_or_default();
+                    let trailing = format!("{trailing}{comment}");
+                    doc.set_trailing(trailing);
+                }
             }
         }
     }
-    kept.push_str(&doc.to_string());
+    let kept = doc.to_string();
     xx::file::write(path, kept).map_err(|e| FileError::WriteError {
         path: path.to_path_buf(),
         details: Some(e.to_string()),
