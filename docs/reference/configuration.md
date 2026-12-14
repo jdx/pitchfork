@@ -121,7 +121,7 @@ With the proxy enabled, the daemon `api` uses
 `api.fix-login.<project>.<tld>`. Set this in `pitchfork.local.toml` or an external
 config registered for the checkout so other worktrees do not inherit the same
 label. It has no effect in the primary checkout; use
-[`primary_label`](#top-level-primary_label-optional) there.
+[`primary_label`](#top-level-primary-label-optional) there.
 
 The value is a Tera template rendered for each worktree with `worktree.name`,
 `worktree.parent`, and `worktree.path`, so a committed rule can give every
