@@ -888,6 +888,57 @@ impl Supervisor {
         result
     }
 
+    /// Start a daemon for the schedule or at boot, which nobody waits on.
+    ///
+    /// A start that reserves `supervisor.resources` can wait a long time for
+    /// them, and these callers start daemons one after another, so such a
+    /// start goes on in the background rather than holding up the rest (and,
+    /// for the first cron check, the supervisor's startup). At most one of
+    /// these waits per daemon: a schedule that fires again meanwhile does
+    /// not queue another start behind it. Returns `None` when the start was
+    /// left to the background, and its outcome otherwise.
+    pub(crate) async fn run_unattended(
+        &self,
+        opts: RunOptions,
+        what: &'static str,
+    ) -> Option<Result<IpcResponse>> {
+        if opts.resources.is_none_or(|r| r.is_empty()) {
+            return Some(self.run(opts).await);
+        }
+        static WAITING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<DaemonId>>> =
+            std::sync::LazyLock::new(Default::default);
+        struct Waiting(DaemonId);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                WAITING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.0);
+            }
+        }
+        let id = opts.id.clone();
+        if !WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone())
+        {
+            info!("{what} start of daemon {id}: an earlier one is still waiting for resources");
+            return None;
+        }
+        let waiting = Waiting(id.clone());
+        tokio::spawn(async move {
+            let _waiting = waiting;
+            match SUPERVISOR.run(opts).await {
+                Ok(IpcResponse::DaemonFailed { error }) => {
+                    warn!("{what} start of daemon {id} failed: {error}");
+                }
+                Ok(_) => {}
+                Err(e) => error!("{what} start of daemon {id} failed: {e}"),
+            }
+        });
+        None
+    }
+
     /// Record a daemon left `restarting` with no process as `stopped`: its
     /// restart did not start a new process, and leaving the mark in place
     /// would have `pitchfork wait` follow a restart that is never coming.
@@ -1002,7 +1053,12 @@ impl Supervisor {
         // PID are persisted — releasing it before that point would let a
         // concurrent run pass this same check (duplicate processes) or let a
         // concurrent stop see no PID and return without stopping anything.
+        // A forced start replaces whatever start is under way, so one still
+        // waiting for resources (which holds this lock until it gets them)
+        // is called off rather than waited for.
+        let cancel_waiting = opts.force.then(|| crate::resources::cancel_daemon(id));
         let mut stop_guard = Some(self.stop_lock(id).await.lock_owned().await);
+        drop(cancel_waiting);
         // Checked here, under the daemon's lock, because that is what a stop
         // takes too: an approval from before the stop cannot slip past it.
         // Writing `stopped` over the record is not enough on its own, since an

@@ -103,21 +103,17 @@ impl Exec {
         let label = shell_words::join(&self.command);
         let mut lease = None;
         let mut reported_ahead = None;
+        // One listener for the whole wait, the pauses between requests
+        // included: a Ctrl+C arriving while none is listening would be lost,
+        // and the command would start after all.
+        let interrupted = tokio::signal::ctrl_c();
+        tokio::pin!(interrupted);
         loop {
             let ask = ipc.acquire_resources(lease, pid, label.clone(), request);
             let answer = tokio::select! {
                 answer = ask => answer?,
-                _ = tokio::signal::ctrl_c() => {
-                    // The interrupted request's answer may still be on its
-                    // way over `ipc`, so withdraw over a connection of its
-                    // own. If that fails, or the first answer never came,
-                    // the supervisor drops the reservation once this
-                    // process has exited.
-                    if let Some(lease) = lease
-                        && let Ok(fresh) = IpcClient::connect(false).await
-                    {
-                        let _ = fresh.release_resources(lease).await;
-                    }
+                _ = &mut interrupted => {
+                    Self::withdraw(lease).await;
                     return Ok(None);
                 }
             };
@@ -141,9 +137,27 @@ impl Exec {
                     reported_ahead = Some(ahead);
                     // The supervisor already waited before answering; a short
                     // pause keeps a misbehaving one from being spun on.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        _ = &mut interrupted => {
+                            Self::withdraw(lease).await;
+                            return Ok(None);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /// Withdraw a reservation on interrupt. The interrupted request's answer
+    /// may still be on its way over the original connection, so this uses
+    /// one of its own. If that fails, or the first answer never came, the
+    /// supervisor drops the reservation once this process has exited.
+    async fn withdraw(lease: Option<u64>) {
+        if let Some(lease) = lease
+            && let Ok(fresh) = IpcClient::connect(false).await
+        {
+            let _ = fresh.release_resources(lease).await;
         }
     }
 }
@@ -172,9 +186,13 @@ async fn run_child(program: &str, args: &[String]) -> Result<std::process::ExitS
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        // Ctrl+C from a terminal reaches the whole foreground process group,
-        // the command included, so this process only has to outlive it. The
-        // others may be aimed at this process alone and are passed on.
+        // TERM and HUP are passed on. INT and QUIT from the terminal (Ctrl+C,
+        // Ctrl+\) already reach the whole foreground process group, the
+        // command included, so passing them on would deliver them twice;
+        // this process only has to outlive the command. The sender cannot be
+        // told apart, so they are passed on only when this process is not in
+        // the terminal's foreground group (no terminal, or a background
+        // job), where they cannot have come from the terminal.
         let mut int = signal(SignalKind::interrupt()).into_diagnostic()?;
         let mut term = signal(SignalKind::terminate()).into_diagnostic()?;
         let mut hup = signal(SignalKind::hangup()).into_diagnostic()?;
@@ -189,13 +207,18 @@ async fn run_child(program: &str, args: &[String]) -> Result<std::process::ExitS
                 }
             }
         };
+        let from_terminal = || {
+            // SAFETY: tcgetpgrp(3) and getpgrp(2) only read process state;
+            // tcgetpgrp returns -1 when stdin is not a terminal.
+            unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+        };
         loop {
             tokio::select! {
                 status = child.wait() => return status.into_diagnostic(),
-                _ = int.recv() => {}
+                _ = int.recv() => if !from_terminal() { forward(libc::SIGINT) },
                 _ = term.recv() => forward(libc::SIGTERM),
                 _ = hup.recv() => forward(libc::SIGHUP),
-                _ = quit.recv() => {}
+                _ = quit.recv() => if !from_terminal() { forward(libc::SIGQUIT) },
             }
         }
     }

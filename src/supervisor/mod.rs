@@ -786,8 +786,12 @@ impl Supervisor {
         // meantime, and boot daemons start after cleanup completes so they
         // cannot observe an orphan as "already running".
         let boot_after_cleanup = is_boot;
+        // No reservation is granted until the daemons a previous supervisor
+        // left running have their reservations back (see `adopt_daemon`).
+        let admissions = crate::resources::hold_admissions();
         tokio::spawn(async move {
             cleanup_orphaned_daemons(&SUPERVISOR, unclean).await;
+            drop(admissions);
             if boot_after_cleanup {
                 info!("Boot start mode enabled, starting boot_start daemons");
                 if let Err(e) = SUPERVISOR.start_boot_daemons().await {

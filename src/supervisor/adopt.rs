@@ -473,10 +473,18 @@ impl Supervisor {
         let hook_retry = daemon.retry;
         let hook_retry_count = daemon.retry_count;
         let is_oneshot = daemon.oneshot;
+        // The share of `supervisor.resources` the previous supervisor granted
+        // this run, back in the ledger for as long as the process lives, so
+        // new work cannot be granted it as well.
+        let resource_lease = daemon
+            .resources
+            .filter(|r| !r.is_empty())
+            .map(|r| crate::resources::restore_for_daemon(&id, r));
 
         tokio::spawn(async move {
             let token = guard.token();
             let _guard = guard;
+            let _resource_lease = resource_lease;
 
             let outcome = loop {
                 time::sleep(POLL_INTERVAL).await;

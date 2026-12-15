@@ -200,6 +200,10 @@ struct Entry {
     /// When an `exec` waiter last asked about its place, so one whose client
     /// has gone quiet can be dropped.
     last_seen: Instant,
+    /// The `exec` process's start token ([`crate::procs::Procs::start_time`]),
+    /// so a PID the OS has since given to another process is not mistaken
+    /// for it.
+    start_time: Option<u64>,
 }
 
 /// Where a reservation stands.
@@ -217,6 +221,9 @@ pub enum LeaseState {
 /// Granted reservations and the queue of waiters.
 #[derive(Debug, Default)]
 pub struct Ledger {
+    /// Bumped by every change that can affect who is admitted, so waiters
+    /// are woken only when there is something new to see.
+    version: u64,
     next_lease: u64,
     granted: BTreeMap<u64, Entry>,
     queue: VecDeque<(u64, Entry)>,
@@ -235,19 +242,35 @@ impl Ledger {
     /// Ask for `request`, joining the back of the queue. Returns the lease
     /// that names the reservation from now on.
     pub fn enqueue(&mut self, holder: Holder, request: ResourceRequest) -> u64 {
-        self.next_lease += 1;
-        let lease = self.next_lease;
-        let now = Instant::now();
-        self.queue.push_back((
-            lease,
-            Entry {
-                holder,
-                request,
-                since: SystemTime::now(),
-                last_seen: now,
-            },
-        ));
+        self.enqueue_exec(holder, request, None)
+    }
+
+    /// [`Self::enqueue`], recording an `exec` process's start token.
+    fn enqueue_exec(
+        &mut self,
+        holder: Holder,
+        request: ResourceRequest,
+        start_time: Option<u64>,
+    ) -> u64 {
+        let lease = self.new_lease();
+        self.queue
+            .push_back((lease, Entry::new(holder, request, start_time)));
         lease
+    }
+
+    /// Record a reservation as granted without waiting for it to fit: one a
+    /// daemon already held when a previous supervisor ran it.
+    pub fn insert_granted(&mut self, holder: Holder, request: ResourceRequest) -> u64 {
+        let lease = self.new_lease();
+        self.granted
+            .insert(lease, Entry::new(holder, request, None));
+        lease
+    }
+
+    fn new_lease(&mut self) -> u64 {
+        self.version += 1;
+        self.next_lease += 1;
+        self.next_lease
     }
 
     /// Grant waiters from the front of the queue for as long as they fit.
@@ -265,6 +288,9 @@ impl Ledger {
             used = used.add(request);
             self.granted.insert(lease, entry);
             changed = true;
+        }
+        if changed {
+            self.version += 1;
         }
         changed
     }
@@ -288,12 +314,20 @@ impl Ledger {
 
     /// Drop a reservation, granted or waiting. Returns whether it existed.
     pub fn release(&mut self, lease: u64) -> bool {
-        if self.granted.remove(&lease).is_some() {
-            return true;
-        }
-        let before = self.queue.len();
+        let before = self.granted.len() + self.queue.len();
+        self.granted.remove(&lease);
         self.queue.retain(|(l, _)| *l != lease);
-        self.queue.len() != before
+        self.changed_if(before)
+    }
+
+    /// Bump the version if the number of reservations is no longer
+    /// `before`. Returns whether it changed.
+    fn changed_if(&mut self, before: usize) -> bool {
+        let changed = before != self.granted.len() + self.queue.len();
+        if changed {
+            self.version += 1;
+        }
+        changed
     }
 
     /// Drop the waiters (not the granted reservations) `holder_matches`
@@ -301,16 +335,27 @@ impl Ledger {
     pub fn cancel_waiting(&mut self, holder_matches: impl Fn(&Holder) -> bool) -> usize {
         let before = self.queue.len();
         self.queue.retain(|(_, e)| !holder_matches(&e.holder));
-        before - self.queue.len()
+        let dropped = before - self.queue.len();
+        if dropped > 0 {
+            self.version += 1;
+        }
+        dropped
     }
 
     /// Drop every reservation, granted or waiting, of an `exec` process
     /// that `alive` says is gone, and every `exec` waiter that has not asked
     /// about its place within `stale_after`. Returns whether anything was
     /// dropped.
-    pub fn reap(&mut self, alive: impl Fn(u32) -> bool, stale_after: Duration) -> bool {
+    ///
+    /// `alive` is given the PID and the start token recorded for it, and
+    /// says whether that same process is still running.
+    pub fn reap(
+        &mut self,
+        alive: impl Fn(u32, Option<u64>) -> bool,
+        stale_after: Duration,
+    ) -> bool {
         let dead = |e: &Entry| match &e.holder {
-            Holder::Exec { pid, .. } => !alive(*pid),
+            Holder::Exec { pid, .. } => !alive(*pid, e.start_time),
             Holder::Daemon(_) => false,
         };
         let before = self.granted.len() + self.queue.len();
@@ -321,7 +366,7 @@ impl Ledger {
                 && now.duration_since(e.last_seen) >= stale_after;
             !dead(e) && !stale
         });
-        before != self.granted.len() + self.queue.len()
+        self.changed_if(before)
     }
 
     pub fn snapshot(&self, budget: &Budget) -> ResourceSnapshot {
@@ -344,6 +389,18 @@ impl Ledger {
     }
 }
 
+impl Entry {
+    fn new(holder: Holder, request: ResourceRequest, start_time: Option<u64>) -> Self {
+        Self {
+            holder,
+            request,
+            since: SystemTime::now(),
+            last_seen: Instant::now(),
+            start_time,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The supervisor's ledger
 // ---------------------------------------------------------------------------
@@ -358,16 +415,58 @@ static CHANGED: LazyLock<tokio::sync::watch::Sender<u64>> =
 /// is dropped from the queue.
 const EXEC_STALE_AFTER: Duration = Duration::from_secs(30);
 
+/// Set while a new supervisor is still finding the daemons a previous one
+/// left running: nothing is admitted until their reservations are back in
+/// the ledger, or work could be granted the share they still hold.
+static RECONCILING: AtomicBool = AtomicBool::new(false);
+
 /// Run `f` on the ledger, then admit whoever now fits under the current
-/// budget and wake the waiters.
+/// budget, and wake the waiters if anything changed.
 fn with_ledger<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
     let budget = Budget::from_settings();
     let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    let before = ledger.version;
     let result = f(&mut ledger);
-    ledger.admit(&budget);
+    if !RECONCILING.load(Ordering::Acquire) {
+        ledger.admit(&budget);
+    }
+    let changed = ledger.version != before;
     drop(ledger);
-    CHANGED.send_modify(|g| *g = g.wrapping_add(1));
+    if changed {
+        wake_all();
+    }
     result
+}
+
+/// Hold admissions until the returned guard is dropped: see
+/// [`RECONCILING`]. The supervisor holds it from startup until it has
+/// adopted or cleaned up the daemons a previous supervisor left running.
+#[must_use = "admissions resume when the guard is dropped"]
+pub fn hold_admissions() -> ReconcileGuard {
+    RECONCILING.store(true, Ordering::Release);
+    ReconcileGuard
+}
+
+/// See [`hold_admissions`].
+pub struct ReconcileGuard;
+
+impl Drop for ReconcileGuard {
+    fn drop(&mut self) {
+        RECONCILING.store(false, Ordering::Release);
+        // Admit whoever queued meanwhile.
+        with_ledger(|_| ());
+    }
+}
+
+/// Put back the reservation of a daemon a previous supervisor started,
+/// which is still running and has just been adopted. It is granted without
+/// waiting, since the daemon already runs, and held until the returned
+/// lease is dropped.
+pub fn restore_for_daemon(id: &DaemonId, resources: Resources) -> Lease {
+    let request = ResourceRequest::from(resources);
+    Lease(with_ledger(|l| {
+        l.insert_granted(Holder::Daemon(id.clone()), request)
+    }))
 }
 
 /// The budget, what is in use, and who holds and waits for it.
@@ -407,6 +506,8 @@ pub async fn acquire_for_daemon(
     }));
     let mut announced = false;
     loop {
+        // Seen before looking, so a change from here on wakes the wait below.
+        changed.borrow_and_update();
         if is_cancelling(id) {
             info!("daemon {id}: start called off while waiting for resources");
             return None;
@@ -530,18 +631,23 @@ pub async fn acquire_for_exec(
     wait: Duration,
 ) -> ExecAnswer {
     let mut changed = CHANGED.subscribe();
+    let start_time = match lease {
+        Some(_) => None,
+        None => crate::procs::PROCS.start_time(pid),
+    };
     let lease = with_ledger(|l| {
-        l.reap(|p| crate::procs::PROCS.is_running(p), EXEC_STALE_AFTER);
+        l.reap(exec_alive, EXEC_STALE_AFTER);
         match lease {
             Some(lease) => {
                 l.touch(lease);
                 lease
             }
-            None => l.enqueue(Holder::Exec { pid, label }, request),
+            None => l.enqueue_exec(Holder::Exec { pid, label }, request, start_time),
         }
     });
     let deadline = tokio::time::Instant::now() + wait;
     loop {
+        changed.borrow_and_update();
         match with_ledger(|l| l.state(lease)) {
             LeaseState::Granted => return ExecAnswer::Granted { lease },
             LeaseState::Gone => return ExecAnswer::Gone,
@@ -566,7 +672,21 @@ pub fn release(lease: u64) {
 /// Drop the reservations of `exec` processes that have gone away. Called
 /// periodically by the supervisor.
 pub fn reap() {
-    with_ledger(|l| l.reap(|p| crate::procs::PROCS.is_running(p), EXEC_STALE_AFTER));
+    with_ledger(|l| l.reap(exec_alive, EXEC_STALE_AFTER));
+}
+
+/// Whether `pid` still runs and, if its start token was recorded, is still
+/// the same process. A token that cannot be read right now is no evidence
+/// either way, so liveness decides.
+fn exec_alive(pid: u32, start_time: Option<u64>) -> bool {
+    let procs = &crate::procs::PROCS;
+    if !procs.is_running(pid) {
+        return false;
+    }
+    match (start_time, procs.start_time(pid)) {
+        (Some(recorded), Some(current)) => recorded == current,
+        _ => true,
+    }
 }
 
 /// A budget for messages, e.g. `14 cpu, 48GB memory`.
@@ -724,7 +844,7 @@ mod tests {
         let dead = l.enqueue(exec(1), req(4.0, 0));
         l.admit(&b);
         let alive = l.enqueue(exec(2), req(4.0, 0));
-        assert!(l.reap(|pid| pid == 2, Duration::from_secs(30)));
+        assert!(l.reap(|pid, _| pid == 2, Duration::from_secs(30)));
         l.admit(&b);
         assert_eq!(l.state(dead), LeaseState::Gone);
         assert_eq!(l.state(alive), LeaseState::Granted);
@@ -737,8 +857,51 @@ mod tests {
         l.enqueue(exec(1), req(4.0, 0));
         l.admit(&b);
         let quiet = l.enqueue(exec(2), req(4.0, 0));
-        l.reap(|_| true, Duration::ZERO);
+        l.reap(|_, _| true, Duration::ZERO);
         assert_eq!(l.state(quiet), LeaseState::Gone);
+    }
+
+    #[test]
+    fn only_changes_move_the_version_that_wakes_waiters() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        l.enqueue(exec(1), req(4.0, 0));
+        l.admit(&b);
+        let waiting = l.enqueue(exec(2), req(4.0, 0));
+        let v = l.version;
+        // Looking, and a waiter checking in, change nothing for anyone.
+        l.state(waiting);
+        l.touch(waiting);
+        assert!(!l.admit(&b));
+        assert!(!l.release(999));
+        assert!(!l.reap(|_, _| true, Duration::from_secs(30)));
+        assert_eq!(l.version, v);
+        assert!(l.release(waiting));
+        assert_ne!(l.version, v);
+    }
+
+    #[test]
+    fn reaping_frees_an_exec_reservation_whose_pid_was_reused() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        let reused = l.enqueue_exec(exec(1), req(4.0, 0), Some(100));
+        l.admit(&b);
+        // PID 1 runs, but it is another process: its start token differs.
+        let alive = |pid: u32, start: Option<u64>| pid == 1 && start.is_none_or(|t| t == 200);
+        assert!(l.reap(alive, Duration::from_secs(30)));
+        assert_eq!(l.state(reused), LeaseState::Gone);
+    }
+
+    #[test]
+    fn a_restored_reservation_counts_against_the_budget_at_once() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        let id = DaemonId::try_new("proj", "tests").unwrap();
+        let restored = l.insert_granted(Holder::Daemon(id), req(4.0, 0));
+        let next = l.enqueue(exec(1), req(1.0, 0));
+        l.admit(&b);
+        assert_eq!(l.state(restored), LeaseState::Granted);
+        assert_eq!(l.state(next), LeaseState::Queued { ahead: 0 });
     }
 
     #[test]

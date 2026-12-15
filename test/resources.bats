@@ -8,6 +8,9 @@ setup() {
 }
 
 teardown() {
+  # Let every holder go, even after a failed assertion, and wait for them.
+  release_holders
+  wait 2>/dev/null || true
   _common_teardown
 }
 
@@ -26,6 +29,16 @@ wait_for_resources() {
   return 1
 }
 
+# A shell script that runs until `release_holders` is called (at most a
+# minute), so a reservation is held for exactly as long as a test needs it.
+held() {
+  echo "i=0; while [ ! -e '$TEST_TEMP_DIR/release' ] && [ \$i -lt 600 ]; do sleep 0.1; i=\$((i+1)); done"
+}
+
+release_holders() {
+  touch "$TEST_TEMP_DIR/release"
+}
+
 @test "exec runs the command and passes its exit status through" {
   run pitchfork exec --cpu 1 -- sh -c "echo hello from exec; exit 7"
   assert_failure 7
@@ -34,15 +47,19 @@ wait_for_resources() {
 
 @test "exec waits for a reservation held by another exec" {
   order="$TEST_TEMP_DIR/order"
-  pitchfork exec --cpu 4 -- sh -c "echo first-start >> '$order'; sleep 2; echo first-end >> '$order'" &
-  first=$!
+  pitchfork exec --cpu 4 -- sh -c "echo first-start >> '$order'; $(held); echo first-end >> '$order'" first &
   wait_for_file_content "$order" "first-start"
 
-  run pitchfork exec --cpu 4 -- sh -c "echo second-start >> '$order'"
-  assert_success
-  assert_output --partial "waiting for 4 cores"
+  pitchfork exec --cpu 4 -- sh -c "echo second-start >> '$order'" second >"$TEST_TEMP_DIR/second.out" 2>&1 &
+  second=$!
+  wait_for_resources "1. exec .*second"
+  run cat "$order"
+  assert_output "first-start"
 
-  wait "$first"
+  release_holders
+  wait "$second"
+  run cat "$TEST_TEMP_DIR/second.out"
+  assert_output --partial "waiting for 4 cores"
   run cat "$order"
   assert_output "first-start
 first-end
@@ -50,38 +67,34 @@ second-start"
 }
 
 @test "reservations that fit together run at the same time" {
-  pitchfork exec --cpu 2 -- sleep 3 &
+  pitchfork exec --cpu 2 -- sh -c "$(held)" holder &
   first=$!
-  wait_for_resources "Holding"
+  wait_for_resources "exec .*holder"
 
   run pitchfork exec --cpu 2 -- echo alongside
   assert_success
   assert_line "alongside"
   refute_output --partial "waiting for"
-  wait "$first"
+  # It ran while the first was still holding its share.
+  kill -0 "$first"
 }
 
 @test "resources lists holders and waiters" {
-  pitchfork exec --cpu 3 -- sleep 3 &
-  first=$!
-  wait_for_resources "Holding"
+  pitchfork exec --cpu 3 -- sh -c "$(held)" holder &
+  wait_for_resources "exec .*holder"
   pitchfork exec --quiet --cpu 3 -- true &
-  second=$!
   wait_for_resources "Waiting"
 
   run pitchfork resources
   assert_success
   assert_output --partial "Budget: 4 cpu"
   assert_output --partial "In use: 3 cpu"
-  assert_output --partial "exec sleep 3"
+  assert_output --partial "holder"
   assert_output --partial "1. exec true"
 
   run pitchfork resources --json
   assert_success
   assert_output --partial '"queued"'
-
-  wait "$first"
-  wait "$second"
 }
 
 @test "a daemon with resources waits for them before starting" {
@@ -91,18 +104,19 @@ run = "echo job ran"
 oneshot = true
 resources = { cpu = 4 }
 EOF
-  marker="$TEST_TEMP_DIR/exec-done"
-  pitchfork exec --cpu 4 -- sh -c "sleep 2; touch '$marker'" &
-  holder=$!
-  wait_for_resources "Holding"
+  pitchfork exec --cpu 4 -- sh -c "$(held)" holder &
+  wait_for_resources "exec .*holder"
 
-  run pitchfork start job
-  assert_success
-  # The task could only start once the exec command had finished.
-  assert_file_exists "$marker"
+  pitchfork start job >"$TEST_TEMP_DIR/start.out" 2>&1 &
+  starter=$!
+  wait_for_resources "1. .*job"
+  run pitchfork status job
+  refute_output --partial "completed"
+
+  release_holders
+  wait "$starter"
   run pitchfork status job
   assert_output --partial "completed"
-  wait "$holder"
 }
 
 @test "stop calls off a daemon start that is waiting for resources" {
@@ -111,9 +125,8 @@ EOF
 run = "$(default_shell_sleep_command)"
 resources = { cpu = 4 }
 EOF
-  pitchfork exec --cpu 4 -- sleep 30 &
-  holder=$!
-  wait_for_resources "Holding"
+  pitchfork exec --cpu 4 -- sh -c "$(held)" holder &
+  wait_for_resources "exec .*holder"
 
   pitchfork start api >"$TEST_TEMP_DIR/start.out" 2>&1 &
   starter=$!
@@ -129,9 +142,28 @@ EOF
   assert_output --partial "waiting for resources"
   run pitchfork resources
   refute_output --partial "Waiting"
+}
 
-  kill "$holder" 2>/dev/null || true
-  wait "$holder" 2>/dev/null || true
+@test "stop --all calls off a daemon start that is waiting for resources" {
+  create_pitchfork_toml <<EOF
+[daemons.api]
+run = "$(default_shell_sleep_command)"
+resources = { cpu = 4 }
+EOF
+  pitchfork exec --cpu 4 -- sh -c "$(held)" holder &
+  wait_for_resources "exec .*holder"
+
+  pitchfork start api >"$TEST_TEMP_DIR/start.out" 2>&1 &
+  starter=$!
+  wait_for_resources "1. .*api"
+
+  run pitchfork stop --all
+  assert_success
+  start_status=0
+  wait "$starter" || start_status=$?
+  [ "$start_status" -ne 0 ]
+  run pitchfork resources
+  refute_output --partial "Waiting"
 }
 
 @test "settings set accepts a fractional cpu budget and rejects a non-number" {

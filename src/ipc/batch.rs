@@ -671,7 +671,35 @@ impl IpcClient {
                 known.push(id.clone());
             }
         }
-        self.stoppable_among(&known).await
+        let mut stoppable = self.stoppable_among(&known).await?;
+        // A start waiting for resources has no process yet, nor a record a
+        // stop would find, but it is on its way to one.
+        for id in self.reserving_daemons().await {
+            if !stoppable.contains(&id) {
+                stoppable.push(id);
+            }
+        }
+        Ok(stoppable)
+    }
+
+    /// Daemons holding or waiting for a share of `supervisor.resources`.
+    /// Read after the daemon records, so a start granted its share in
+    /// between is still found here, as is its process once it has one.
+    /// A supervisor that predates reservations answers with an error, and
+    /// has no such starts.
+    async fn reserving_daemons(&self) -> Vec<DaemonId> {
+        let Ok(snapshot) = self.get_resources().await else {
+            return Vec::new();
+        };
+        snapshot
+            .queued
+            .into_iter()
+            .chain(snapshot.granted)
+            .filter_map(|r| match r.holder {
+                crate::resources::Holder::Daemon(id) => Some(id),
+                crate::resources::Holder::Exec { .. } => None,
+            })
+            .collect()
     }
 
     /// The daemons among `ids` a stop has something to do for: running,
@@ -1470,15 +1498,10 @@ impl IpcClient {
                 })
                 .map(|(id, _)| id.clone()),
         );
-        // A start waiting for resources has no PID yet either. Stopping the
-        // daemon calls that start off. A supervisor that predates
-        // reservations answers with an error, and has no such starts.
-        if let Ok(snapshot) = self.get_resources().await {
-            running_daemons.extend(snapshot.queued.into_iter().filter_map(|r| match r.holder {
-                crate::resources::Holder::Daemon(id) => Some(id),
-                crate::resources::Holder::Exec { .. } => None,
-            }));
-        }
+        // A start waiting for resources has no PID yet either; stopping the
+        // daemon calls it off. One granted its share since the read above
+        // is about to have a process, which the stop then ends.
+        running_daemons.extend(self.reserving_daemons().await);
 
         // Filter to only running daemons
         let requested_ids: Vec<DaemonId> = ids

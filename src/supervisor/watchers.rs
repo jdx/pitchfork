@@ -1124,7 +1124,7 @@ impl Supervisor {
                         // that distinguishes a window that produced a run from
                         // one that did not.
                         opts.cron_started = true;
-                        if let Err(e) = self.run(opts).await {
+                        if let Some(Err(e)) = self.run_unattended(opts, "scheduled").await {
                             error!("failed to run cron daemon {id}: {e}");
                         }
                     }
