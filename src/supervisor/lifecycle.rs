@@ -1650,8 +1650,10 @@ impl Supervisor {
         // A process of this daemon left running when the supervisor
         // restarted, which still holds its reservation, is not cleaned up or
         // adopted yet (that happens in the background, under this lock).
-        // Starting another beside it would run two, and waiting for its
-        // share here would keep cleanup from ever freeing it.
+        // A record that still says it runs was answered "already running"
+        // above; one recorded as stopping or stopped gets here. Starting
+        // another beside it would run two, and waiting for its share here
+        // would keep cleanup from ever freeing it.
         if let Some(pid) = crate::resources::restored_still_running(id) {
             return Ok(IpcResponse::DaemonFailed {
                 error: format!(
