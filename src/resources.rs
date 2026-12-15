@@ -711,11 +711,13 @@ pub fn reap() {
 }
 
 /// Whether `pid` still runs and, if its start token was recorded, is still
-/// the same process. A token that cannot be read right now is no evidence
-/// either way, so liveness decides.
+/// the same process. A process that has exited but not been reaped (a
+/// zombie, which keeps its PID and start token) does not count. A token
+/// that cannot be read right now is no evidence either way, so liveness
+/// decides.
 fn process_alive(pid: u32, start_time: Option<u64>) -> bool {
     let procs = &crate::procs::PROCS;
-    if !procs.is_running(pid) {
+    if !procs.is_live(pid) {
         return false;
     }
     match (start_time, procs.start_time(pid)) {
@@ -972,6 +974,21 @@ mod tests {
         assert!(!held.contains(&Holder::Daemon(replaced)));
         drop(adopted);
         assert!(!holders(snapshot()).contains(&Holder::Daemon(alive)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_but_unreaped_process_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let start_time = crate::procs::PROCS.start_time(pid);
+        // Not waited for, so it lingers as a zombie with its PID and token.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(pid, start_time) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!process_alive(pid, start_time));
+        child.wait().unwrap();
     }
 
     #[test]
