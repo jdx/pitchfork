@@ -8,6 +8,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.39.0](https://github.com/jdx/pitchfork/compare/v2.38.0...v2.39.0) - 2026-12-15
+
+### Added
+
+- *(config)* move the namespace registry from config.toml to registry.toml ([#1228](https://github.com/jdx/pitchfork/pull/1228))
+- *(start)* add --if-changed to restart daemons that are out of date ([#1231](https://github.com/jdx/pitchfork/pull/1231))
+- *(config)* add worktree_namespace to tell apart same-named git worktrees ([#1219](https://github.com/jdx/pitchfork/pull/1219))
+- *(config)* add proxy = "@" and primary_label for proxy hostnames ([#1222](https://github.com/jdx/pitchfork/pull/1222))
+- *(tui)* add a compact layout for short terminal panes ([#1220](https://github.com/jdx/pitchfork/pull/1220))
+
+### Fixed
+
+- *(supervisor)* stop using deprecated rustls config builders ([#1237](https://github.com/jdx/pitchfork/pull/1237))
+- *(supervisor)* match watch patterns that use ~ or .. ([#1227](https://github.com/jdx/pitchfork/pull/1227))
+- *(supervisor)* keep status reported during daemon startup ([#1217](https://github.com/jdx/pitchfork/pull/1217))
+- *(supervisor)* detect mise installed at /usr/bin/mise ([#1226](https://github.com/jdx/pitchfork/pull/1226))
+- *(supervisor)* find mise tools in ready_cmd, health_cmd and hooks ([#1221](https://github.com/jdx/pitchfork/pull/1221))
+- *(proxy)* keep proxy-port URLs working after macOS proxy setup ([#1218](https://github.com/jdx/pitchfork/pull/1218))
+
+### Other
+
+- *(deps)* lock file maintenance ([#1259](https://github.com/jdx/pitchfork/pull/1259))
+- *(deps)* lock file maintenance ([#1249](https://github.com/jdx/pitchfork/pull/1249))
+- *(deps)* lock file maintenance ([#1243](https://github.com/jdx/pitchfork/pull/1243))
+- *(deps)* lock file maintenance ([#1240](https://github.com/jdx/pitchfork/pull/1240))
+- *(deps)* lock file maintenance ([#1236](https://github.com/jdx/pitchfork/pull/1236))
+- *(deps)* update rust crate xx to v2.7.1 ([#1230](https://github.com/jdx/pitchfork/pull/1230))
+- *(deps)* update rust crate usage_rs to v7.6.0 ([#1212](https://github.com/jdx/pitchfork/pull/1212))
+
 ## [2.38.0](https://github.com/jdx/pitchfork/compare/v2.37.0...v2.38.0) - 2026-12-07
 
 ### Added
