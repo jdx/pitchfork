@@ -316,11 +316,11 @@ impl Supervisor {
             run_opts.autostop = false; // Boot daemons should not autostop
             run_opts.wait_ready = false; // Don't block on boot daemons
 
-            let Some(result) = self.run_unattended(run_opts, "boot").await else {
-                info!("Boot daemon {id} reserves resources; starting it in the background");
-                continue;
-            };
-            match result {
+            // In order, even when this waits for resources: a later boot
+            // daemon may depend on this one (its ports, in templates). This
+            // runs after startup, in the background, so it holds up nothing
+            // else.
+            match self.run(run_opts).await {
                 Ok(IpcResponse::DaemonStart { .. }) | Ok(IpcResponse::DaemonReady { .. }) => {
                     info!("Successfully started boot daemon: {id}");
                 }

@@ -476,10 +476,10 @@ impl Supervisor {
         // The share of `supervisor.resources` the previous supervisor granted
         // this run, back in the ledger for as long as the process lives, so
         // new work cannot be granted it as well.
-        let resource_lease = daemon
-            .resources
-            .filter(|r| !r.is_empty())
-            .map(|r| crate::resources::restore_for_daemon(&id, r));
+        let resource_lease = daemon.resources.filter(|r| !r.is_empty()).map(|r| {
+            crate::resources::take_restored(&id, pid)
+                .unwrap_or_else(|| crate::resources::restore_for_daemon(&id, r))
+        });
 
         tokio::spawn(async move {
             let token = guard.token();

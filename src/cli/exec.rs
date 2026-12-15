@@ -191,8 +191,9 @@ async fn run_child(program: &str, args: &[String]) -> Result<std::process::ExitS
         // command included, so passing them on would deliver them twice;
         // this process only has to outlive the command. The sender cannot be
         // told apart, so they are passed on only when this process is not in
-        // the terminal's foreground group (no terminal, or a background
-        // job), where they cannot have come from the terminal.
+        // its controlling terminal's foreground group (no terminal, or a
+        // background job), where they cannot have come from the terminal.
+        // The controlling terminal, not stdin, which may be redirected.
         let mut int = signal(SignalKind::interrupt()).into_diagnostic()?;
         let mut term = signal(SignalKind::terminate()).into_diagnostic()?;
         let mut hup = signal(SignalKind::hangup()).into_diagnostic()?;
@@ -208,9 +209,14 @@ async fn run_child(program: &str, args: &[String]) -> Result<std::process::ExitS
             }
         };
         let from_terminal = || {
-            // SAFETY: tcgetpgrp(3) and getpgrp(2) only read process state;
-            // tcgetpgrp returns -1 when stdin is not a terminal.
-            unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+            use std::os::fd::AsRawFd;
+            // No controlling terminal: the signal was sent to this process.
+            let Ok(tty) = std::fs::File::open("/dev/tty") else {
+                return false;
+            };
+            // SAFETY: tcgetpgrp(3) and getpgrp(2) only read process state,
+            // and `tty` is an open descriptor for the call's duration.
+            unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() }
         };
         loop {
             tokio::select! {

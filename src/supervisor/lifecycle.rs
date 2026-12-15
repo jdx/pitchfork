@@ -888,10 +888,10 @@ impl Supervisor {
         result
     }
 
-    /// Start a daemon for the schedule or at boot, which nobody waits on.
+    /// Start a daemon for the schedule, which nobody waits on.
     ///
     /// A start that reserves `supervisor.resources` can wait a long time for
-    /// them, and these callers start daemons one after another, so such a
+    /// them, and the schedule starts daemons one after another, so such a
     /// start goes on in the background rather than holding up the rest (and,
     /// for the first cron check, the supervisor's startup). At most one of
     /// these waits per daemon: a schedule that fires again meanwhile does
@@ -1639,6 +1639,10 @@ impl Supervisor {
         // nothing another could use. Held until the process exits. The wait
         // is under the daemon's stop lock, so `stop`, `disable` and shutdown
         // call it off rather than waiting for it.
+        // A reservation restored at startup for this daemon's previous
+        // process goes: that process was stopped above or is gone, and this
+        // start reserves its own.
+        crate::resources::forget_restored(id);
         let resource_lease = match opts.resources.filter(|r| !r.is_empty()) {
             Some(resources) => {
                 match crate::resources::acquire_for_daemon(id, resources, &self.shutting_down).await

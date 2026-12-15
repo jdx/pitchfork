@@ -56,13 +56,15 @@ restart makes a new one. While a daemon waits, the supervisor log says what it
 is waiting for. `pitchfork stop` (including `--all`), `pitchfork disable` and
 `pitchfork start --force` call off a start that is still waiting.
 
-Scheduled (`cron`) and `boot_start` daemons with `resources` wait in the
-background, so one waiting for capacity doesn't hold up the others. If a
-schedule fires again while its earlier start is still waiting, no second start
-is queued.
+Scheduled (`cron`) daemons with `resources` wait in the background, so one
+waiting for capacity doesn't hold up other jobs. If a schedule fires again
+while its earlier start is still waiting, no second start is queued.
+`boot_start` daemons start one after another in dependency order, so one
+waiting for capacity holds up those after it.
 
-If the supervisor stops and a new one adopts daemons that are still running,
-their reservations are restored before anything new is admitted.
+If the supervisor stops and daemons it started keep running, the next
+supervisor restores their reservations at startup, before it admits anything
+new, and holds them until those processes exit or are replaced.
 
 The time a `oneshot` task spends waiting counts toward
 `supervisor.oneshot_timeout`.
@@ -88,8 +90,8 @@ pitchfork: reserved 8 cores, starting
 Pass `--quiet` to hide those lines. Ctrl+C while waiting withdraws the
 reservation. Once the command is running, `SIGTERM` and `SIGHUP` sent to `exec`
 are passed on to it, and Ctrl+C reaches it directly from the terminal. `SIGINT`
-and `SIGQUIT` are passed on only when `exec` isn't in the terminal's foreground
-(no terminal, or a background job), since otherwise the command has already
+and `SIGQUIT` are passed on only when `exec` isn't in its terminal's
+foreground (no terminal, or a background job), since otherwise the command has already
 received them from the terminal. The
 reservation is released when the command exits. If `exec` itself is killed,
 the supervisor releases it on its next check (`general.interval`, 10 seconds by
