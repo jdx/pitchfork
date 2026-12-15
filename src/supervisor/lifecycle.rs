@@ -1355,7 +1355,18 @@ impl Supervisor {
             // A forced start replaces the running instance, so the daemon is
             // recorded as restarting rather than stopped until the new
             // process is up; `run` settles it if the start does not happen.
-            self.stop_locked_with(id, true).await?;
+            let stopped = self.stop_locked_with(id, true).await?;
+            // The old process is still running (its record says so again):
+            // starting another beside it would run two, and the old one's
+            // reservation would go uncounted. Report the failed stop.
+            if matches!(stopped, IpcResponse::DaemonStopFailed { .. })
+                && self
+                    .get_daemon(id)
+                    .await
+                    .is_some_and(|d| d.pid == Some(pid))
+            {
+                return Ok(Some(stopped));
+            }
             // Read under the daemon's lock, which this start still holds, so
             // the epoch is the one this stop left.
             *restart_mark = Some(self.stop_epoch(id));
@@ -1640,18 +1651,24 @@ impl Supervisor {
         // is under the daemon's stop lock, so `stop`, `disable` and shutdown
         // call it off rather than waiting for it.
         // A reservation restored at startup for this daemon's previous
-        // process goes if that process is gone (stopped above, or exited):
-        // this start reserves its own. One still running keeps its share.
+        // process goes if that process is gone (stopped above, or exited).
+        // If it still runs, this start takes it over rather than waiting for
+        // it (see `take_over_restored`).
         crate::resources::forget_restored(id);
         let resource_lease = match opts.resources.filter(|r| !r.is_empty()) {
             Some(resources) => {
-                match crate::resources::acquire_for_daemon(id, resources, &self.shutting_down).await
-                {
-                    Some(lease) => Some(lease),
-                    None => {
-                        return Ok(IpcResponse::DaemonFailed {
-                            error: "start called off while waiting for resources".to_string(),
-                        });
+                if let Some(lease) = crate::resources::take_over_restored(id, resources) {
+                    Some(lease)
+                } else {
+                    match crate::resources::acquire_for_daemon(id, resources, &self.shutting_down)
+                        .await
+                    {
+                        Some(lease) => Some(lease),
+                        None => {
+                            return Ok(IpcResponse::DaemonFailed {
+                                error: "start called off while waiting for resources".to_string(),
+                            });
+                        }
                     }
                 }
             }

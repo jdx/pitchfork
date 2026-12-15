@@ -511,8 +511,10 @@ impl Supervisor {
                     // OS recycled its PID: treat as death, and never touch
                     // the unrelated new process.
                     let was_stopping = current.status.is_stopping_or_restarting();
-                    PROCS.refresh_pids(&[pid]);
-                    if !PROCS.is_running(pid) {
+                    // Live, not merely present: an exited process left
+                    // unreaped (a zombie) keeps its PID and start token,
+                    // and would otherwise hold its reservation forever.
+                    if !PROCS.is_live(pid) {
                         break PollOutcome::ProcessDied { was_stopping };
                     }
                     match PROCS.start_time(pid) {

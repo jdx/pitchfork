@@ -5,13 +5,26 @@ setup() {
   _common_setup
   # The supervisor is already running: `settings set` makes it reload.
   pitchfork settings set supervisor.resources.cpu 4 --global >/dev/null
+  # Background processes this test started (see `bg`), for teardown.
+  BG_PIDS=()
 }
 
 teardown() {
-  # Let every holder go, even after a failed assertion, and wait for them.
+  # Let every holder go, even after a failed assertion, and wait for what
+  # this test started (not every job: the helpers start their own).
   release_holders
-  wait 2>/dev/null || true
+  for pid in "${BG_PIDS[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
   _common_teardown
+}
+
+# Run a command in the background, remembered for teardown. Its PID is left
+# in $BG_PID.
+bg() {
+  "$@" &
+  BG_PID=$!
+  BG_PIDS+=("$BG_PID")
 }
 
 # Wait until `pitchfork resources` lists something matching a pattern.
@@ -47,11 +60,11 @@ release_holders() {
 
 @test "exec waits for a reservation held by another exec" {
   order="$TEST_TEMP_DIR/order"
-  pitchfork exec --cpu 4 -- sh -c "echo first-start >> '$order'; $(held); echo first-end >> '$order'" first &
+  bg pitchfork exec --cpu 4 -- sh -c "echo first-start >> '$order'; $(held); echo first-end >> '$order'" first
   wait_for_file_content "$order" "first-start"
 
-  pitchfork exec --cpu 4 -- sh -c "echo second-start >> '$order'" second >"$TEST_TEMP_DIR/second.out" 2>&1 &
-  second=$!
+  bg pitchfork exec --cpu 4 -- sh -c "echo second-start >> '$order'" second >"$TEST_TEMP_DIR/second.out" 2>&1
+  second=$BG_PID
   wait_for_resources "1. exec .*second"
   run cat "$order"
   assert_output "first-start"
@@ -67,8 +80,8 @@ second-start"
 }
 
 @test "reservations that fit together run at the same time" {
-  pitchfork exec --cpu 2 -- sh -c "$(held)" holder &
-  first=$!
+  bg pitchfork exec --cpu 2 -- sh -c "$(held)" holder
+  first=$BG_PID
   wait_for_resources "exec .*holder"
 
   run pitchfork exec --cpu 2 -- echo alongside
@@ -80,9 +93,9 @@ second-start"
 }
 
 @test "resources lists holders and waiters" {
-  pitchfork exec --cpu 3 -- sh -c "$(held)" holder &
+  bg pitchfork exec --cpu 3 -- sh -c "$(held)" holder
   wait_for_resources "exec .*holder"
-  pitchfork exec --quiet --cpu 3 -- true &
+  bg pitchfork exec --quiet --cpu 3 -- true
   wait_for_resources "Waiting"
 
   run pitchfork resources
@@ -104,11 +117,11 @@ run = "echo job ran"
 oneshot = true
 resources = { cpu = 4 }
 EOF
-  pitchfork exec --cpu 4 -- sh -c "$(held)" holder &
+  bg pitchfork exec --cpu 4 -- sh -c "$(held)" holder
   wait_for_resources "exec .*holder"
 
-  pitchfork start job >"$TEST_TEMP_DIR/start.out" 2>&1 &
-  starter=$!
+  bg pitchfork start job >"$TEST_TEMP_DIR/start.out" 2>&1
+  starter=$BG_PID
   wait_for_resources "1. .*job"
   run pitchfork status job
   refute_output --partial "completed"
@@ -125,11 +138,11 @@ EOF
 run = "$(default_shell_sleep_command)"
 resources = { cpu = 4 }
 EOF
-  pitchfork exec --cpu 4 -- sh -c "$(held)" holder &
+  bg pitchfork exec --cpu 4 -- sh -c "$(held)" holder
   wait_for_resources "exec .*holder"
 
-  pitchfork start api >"$TEST_TEMP_DIR/start.out" 2>&1 &
-  starter=$!
+  bg pitchfork start api >"$TEST_TEMP_DIR/start.out" 2>&1
+  starter=$BG_PID
   wait_for_resources "1. .*api"
 
   run pitchfork stop api
@@ -150,11 +163,11 @@ EOF
 run = "$(default_shell_sleep_command)"
 resources = { cpu = 4 }
 EOF
-  pitchfork exec --cpu 4 -- sh -c "$(held)" holder &
+  bg pitchfork exec --cpu 4 -- sh -c "$(held)" holder
   wait_for_resources "exec .*holder"
 
-  pitchfork start api >"$TEST_TEMP_DIR/start.out" 2>&1 &
-  starter=$!
+  bg pitchfork start api >"$TEST_TEMP_DIR/start.out" 2>&1
+  starter=$BG_PID
   wait_for_resources "1. .*api"
 
   run pitchfork stop --all

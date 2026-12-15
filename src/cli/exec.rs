@@ -110,12 +110,15 @@ impl Exec {
         tokio::pin!(interrupted);
         loop {
             let ask = ipc.acquire_resources(lease, pid, label.clone(), request);
+            // Biased, interrupt first: when it and the answer are both
+            // ready, the interrupt wins and the command does not start.
             let answer = tokio::select! {
-                answer = ask => answer?,
+                biased;
                 _ = &mut interrupted => {
                     Self::withdraw(lease).await;
                     return Ok(None);
                 }
+                answer = ask => answer?,
             };
             match answer {
                 (granted, None) => {
@@ -138,11 +141,12 @@ impl Exec {
                     // The supervisor already waited before answering; a short
                     // pause keeps a misbehaving one from being spun on.
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        biased;
                         _ = &mut interrupted => {
                             Self::withdraw(lease).await;
                             return Ok(None);
                         }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                     }
                 }
             }
