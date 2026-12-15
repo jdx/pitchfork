@@ -26,6 +26,7 @@ mod pitchfork_toml;
 mod procs;
 mod program_status;
 mod proxy;
+mod resources;
 mod settings;
 mod shell;
 mod state_file;

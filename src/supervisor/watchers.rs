@@ -541,6 +541,9 @@ impl Supervisor {
                 {
                     error!("failed to check resource limits: {err}");
                 }
+                // Free the resource reservations of `pitchfork exec`
+                // processes that died without releasing them.
+                crate::resources::reap();
                 // Spawn/prune per-daemon health-check tasks.
                 SUPERVISOR.manage_health_tasks(&mut health_tasks).await;
                 // Stop proxy-started daemons that have gone idle. Here rather

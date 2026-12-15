@@ -1569,6 +1569,8 @@ impl Supervisor {
         // Set by `close()` too, but this may run first: from now on a start
         // that takes its daemon's lock does not spawn (see `run_once`).
         self.shutting_down.store(true, atomic::Ordering::Release);
+        // A start waiting for resources gives up on seeing the flag.
+        crate::resources::wake_all();
         warn!("received another signal while stopping; killing the remaining daemons and exiting");
         let mut killed = HashSet::new();
         self.kill_active_daemons(&mut killed).await;
@@ -1676,6 +1678,8 @@ impl Supervisor {
     /// `Shutdown` reply until those stops end.
     async fn freeze_starts(&self) {
         self.shutting_down.store(true, atomic::Ordering::Release);
+        // A start waiting for resources gives up on seeing the flag.
+        crate::resources::wake_all();
         self.starts_frozen
             .get_or_init(|| async {
                 let locks: Vec<_> = self.stop_locks.lock().await.values().cloned().collect();
@@ -1712,6 +1716,8 @@ impl Supervisor {
 
     pub(crate) async fn close(&self) {
         self.shutting_down.store(true, atomic::Ordering::Release);
+        // A start waiting for resources gives up on seeing the flag.
+        crate::resources::wake_all();
         // Signal the proxy server to stop accepting new connections
         // and drain in-flight ones, *before* stopping daemons so the
         // proxy has time to finish forwarding active requests.

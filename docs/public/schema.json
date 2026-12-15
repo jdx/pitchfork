@@ -101,6 +101,11 @@
     }
   },
   "$defs": {
+    "CpuCores": {
+      "description": "Number of CPU cores to reserve (e.g. 4 or 0.5)",
+      "type": "number",
+      "minimum": 0
+    },
     "CpuLimit": {
       "description": "CPU usage limit as a percentage (e.g. 80 for 80% of one core, 200 for 2 cores)",
       "type": "number",
@@ -795,6 +800,17 @@
             }
           ]
         },
+        "resources": {
+          "description": "Capacity to reserve from `settings.supervisor.resources` before starting.\nThe daemon waits until the reservation fits in what is left of the budget,\nand holds it until its process exits. Nothing is stopped for using more.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Resources"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "retry": {
           "description": "Number of times to retry if the daemon fails.\nCan be a number (e.g., `3`) or `true` for infinite retries.",
           "$ref": "#/$defs/Retry",
@@ -1217,6 +1233,35 @@
           ]
         }
       ]
+    },
+    "Resources": {
+      "description": "Capacity a daemon reserves from `settings.supervisor.resources` before it\nstarts. The daemon waits until the reservation fits in what is left of the\nbudget, and holds it until its process exits.\n\nUnlike `cpu_limit` and `memory_limit`, a reservation only decides when the\ndaemon may start: nothing is stopped for using more than it reserved.\n\n```toml\n[daemons.app-tests]\nrun = \"bun run test:app\"\noneshot = true\nresources = { cpu = 10, memory = \"8GB\" }\n```",
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "description": "CPU cores to reserve (e.g. 4, 0.5)",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuCores"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memory": {
+          "description": "Memory to reserve (e.g. \"8GB\", \"512MiB\")",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryLimit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "Retry": {
       "description": "Retry: true = indefinite, false/0 = none, number = count",
@@ -1795,6 +1840,9 @@
             "null"
           ]
         },
+        "resources": {
+          "$ref": "#/$defs/SettingsSupervisorResourcesPartial"
+        },
         "restart_delay": {
           "description": "Delay between stop and start during restart",
           "type": [
@@ -1825,6 +1873,27 @@
         },
         "watch_poll_interval": {
           "description": "Polling watcher filesystem scan interval",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "SettingsSupervisorResourcesPartial": {
+      "description": "Partial mirror of [`SettingsSupervisorResources`].",
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "description": "CPU cores that resource reservations may share",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "memory": {
+          "description": "Memory that resource reservations may share",
           "type": [
             "string",
             "null"

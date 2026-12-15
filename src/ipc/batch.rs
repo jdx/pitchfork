@@ -1470,6 +1470,15 @@ impl IpcClient {
                 })
                 .map(|(id, _)| id.clone()),
         );
+        // A start waiting for resources has no PID yet either. Stopping the
+        // daemon calls that start off. A supervisor that predates
+        // reservations answers with an error, and has no such starts.
+        if let Ok(snapshot) = self.get_resources().await {
+            running_daemons.extend(snapshot.queued.into_iter().filter_map(|r| match r.holder {
+                crate::resources::Holder::Daemon(id) => Some(id),
+                crate::resources::Holder::Exec { .. } => None,
+            }));
+        }
 
         // Filter to only running daemons
         let requested_ids: Vec<DaemonId> = ids

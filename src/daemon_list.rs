@@ -237,6 +237,7 @@ pub fn build_placeholder_daemon(
         proxy: None,
         memory_limit: daemon_config.memory_limit,
         cpu_limit: daemon_config.cpu_limit,
+        resources: daemon_config.resources,
         // Carried so `status` can show the schedule for a cron daemon the
         // supervisor has not registered into state yet. There is no timing to
         // show alongside it, which is exactly right: it has never run, and

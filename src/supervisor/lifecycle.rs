@@ -1578,6 +1578,25 @@ impl Supervisor {
         if let Some(response) = self.reject_unsupported_windows_options(&opts).await? {
             return Ok(response);
         }
+        // Wait for the daemon's share of `supervisor.resources`, before
+        // anything else is claimed for it (ports) so a waiting start holds
+        // nothing another could use. Held until the process exits. The wait
+        // is under the daemon's stop lock, so `stop`, `disable` and shutdown
+        // call it off rather than waiting for it.
+        let resource_lease = match opts.resources.filter(|r| !r.is_empty()) {
+            Some(resources) => {
+                match crate::resources::acquire_for_daemon(id, resources, &self.shutting_down).await
+                {
+                    Some(lease) => Some(lease),
+                    None => {
+                        return Ok(IpcResponse::DaemonFailed {
+                            error: "start called off while waiting for resources".to_string(),
+                        });
+                    }
+                }
+            }
+            None => None,
+        };
         let original_cmd = opts.cmd.clone(); // Save original command for persistence
         // Read before the process is spawned, so an edit made while it starts
         // up counts as a change. Once recorded, restarts and later starts keep
@@ -2216,6 +2235,8 @@ impl Supervisor {
             // them one at a time) is handed to another start; released as
             // soon as its exit is observed, or when this task ends.
             let mut port_claim = port_claim;
+            // Likewise the daemon's share of `supervisor.resources`.
+            let mut resource_lease = resource_lease;
 
             // Merge all output sources (PTY master OR stdout+stderr, or a
             // sink's IPC reports) into a single channel.
@@ -2500,6 +2521,7 @@ impl Supervisor {
                         // Process exited - save exit status and notify if not ready yet
                         exit_status = Some(result);
                         port_claim.take();
+                        resource_lease.take();
                         debug!("daemon {id} process exited, exit_status: {exit_status:?}");
                         if !ready_notified {
                             // Check if process exited successfully
@@ -3080,8 +3102,10 @@ impl Supervisor {
                 let result = kill.await.into_diagnostic().and_then(|result| result);
                 let failure = match result {
                     Ok(_) => {
-                        // The process is gone; free its ports before the drain.
+                        // The process is gone; free its ports and its share
+                        // of the resource budget before the drain.
                         port_claim.take();
+                        resource_lease.take();
                         ReadyFailure::TimedOut {
                             reason: cmd_timeout_reason.take(),
                         }
@@ -3396,12 +3420,25 @@ impl Supervisor {
 
     /// Stop a running daemon
     pub async fn stop(&self, id: &DaemonId) -> Result<IpcResponse> {
+        // A start waiting for resources holds the stop lock; call it off so
+        // the stop does not wait for capacity to free up.
+        let cancel = crate::resources::cancel_daemon(id);
         // Hold the daemon's stop lock for the whole stop (including the
         // whole-group termination wait) so starts and concurrent stops of the
         // same daemon serialize against it instead of racing the Stopping window.
         let lock = self.stop_lock(id).await;
         let _guard = lock.lock().await;
-        self.stop_locked(id).await
+        let called_off_start = cancel.cancelled_a_start();
+        drop(cancel);
+        match self.stop_locked(id).await? {
+            // Nothing was running, but a start was waiting for resources and
+            // will not happen now: that is what the stop was for.
+            IpcResponse::DaemonNotRunning | IpcResponse::DaemonNotFound if called_off_start => {
+                info!("daemon {id}: called off its start, which was waiting for resources");
+                Ok(IpcResponse::Ok)
+            }
+            response => Ok(response),
+        }
     }
 
     /// Stop a running daemon that is about to be started again (a file-watch
@@ -3411,8 +3448,10 @@ impl Supervisor {
     /// The caller must start the daemon again, or settle the record with
     /// [`Self::settle_restarting`] if it cannot.
     pub(crate) async fn stop_for_restart(&self, id: &DaemonId) -> Result<IpcResponse> {
+        let cancel = crate::resources::cancel_daemon(id);
         let lock = self.stop_lock(id).await;
         let _guard = lock.lock().await;
+        drop(cancel);
         self.stop_locked_with(id, true).await
     }
 

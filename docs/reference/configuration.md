@@ -13,7 +13,7 @@ logging and dashboard ports, see [settings](/reference/settings).
 | --- | --- |
 | Run a command | [`run`](#run-required), [`dir`](#dir), [`env`](#env), [`env_file`](#env-file), [`mise`](#mise), [`user`](#user), [`pty`](#pty) |
 | Order startup | [`depends`](#depends), [`oneshot`](#oneshot), [`ready_delay`](#ready-delay), [`ready_output`](#ready-output), [`ready_http`](#ready-http), [`ready_port`](#ready-port), [`ready_cmd`](#ready-cmd) |
-| Recover and monitor | [`retry`](#retry), [`health_cmd`](#health-cmd), [`health_http`](#health-http), [`health_port`](#health-port), [`memory_limit`](#memory-limit), [`cpu_limit`](#cpu-limit) |
+| Recover and monitor | [`retry`](#retry), [`health_cmd`](#health-cmd), [`health_http`](#health-http), [`health_port`](#health-port), [`memory_limit`](#memory-limit), [`cpu_limit`](#cpu-limit), [`resources`](#resources) |
 | Automate the lifecycle | [`auto`](#auto), [`watch`](#watch), [`watch_mode`](#watch-mode), [`boot_start`](#boot-start), [`cron`](#cron), [`hooks`](#hooks), [`stop_signal`](#stop-signal), [`proxy_idle_timeout`](#proxy-idle-timeout), [`proxy_auto_start`](#proxy-auto-start) |
 | Configure ports and logs | [`port`](#port), [`logs`](#logs) |
 | Share project configuration | [Environment defaults](#shared-environment), [groups](#daemon-groups), [namespace registry](#namespace-registry), [proxy slugs](#global-config-slug-registry) |
@@ -1053,6 +1053,27 @@ cpu_limit = 200    # Up to 2 CPU cores
 - For multi-process daemons (e.g. gunicorn workers, nginx workers), CPU usage is aggregated across the root process and all its descendants, consistent with the process-group kill used for enforcement
 - Only affects the daemon's process group, not the pitchfork supervisor itself
 - Default: no limit
+
+### `resources`
+
+Capacity to reserve from the machine-wide budget in
+[`settings.supervisor.resources`](/cli/configuration) before the daemon starts.
+The start waits until the reservation fits in what other daemons and
+`pitchfork exec` commands have left, and holds it until the process exits.
+
+```toml
+[daemons.app-tests]
+run = "bun run test:app"
+oneshot = true
+resources = { cpu = 10, memory = "8GB" }
+```
+
+- `cpu`: cores to reserve, a non-negative number (e.g. `4`, `0.5`)
+- `memory`: bytes to reserve, in the same formats as `memory_limit`
+
+A reservation only decides when the daemon starts. Unlike `memory_limit` and
+`cpu_limit`, nothing is stopped for using more than it reserved. With no budget
+set, it never waits. See [Resource reservations](/guides/resource-reservations).
 
 ### `stop_signal`
 

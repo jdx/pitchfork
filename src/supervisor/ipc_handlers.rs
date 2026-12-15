@@ -225,6 +225,43 @@ impl Supervisor {
                 self.claim_daemons(&ids).await;
                 IpcResponse::Ok
             }
+            IpcRequest::AcquireResources {
+                lease,
+                pid,
+                label,
+                request,
+            } => {
+                use crate::resources::ExecAnswer;
+                // The first answer comes at once, so the client can say it is
+                // waiting. Later ones wait for a grant, well inside the
+                // client's request timeout so it does not give up first.
+                let wait = if lease.is_none() {
+                    std::time::Duration::ZERO
+                } else {
+                    (crate::settings::settings().ipc_request_timeout() / 2)
+                        .min(std::time::Duration::from_secs(2))
+                };
+                // Ledger only: nothing to flush.
+                return Ok(
+                    match crate::resources::acquire_for_exec(lease, pid, label, request, wait).await
+                    {
+                        ExecAnswer::Granted { lease } => IpcResponse::ResourcesGranted { lease },
+                        ExecAnswer::Queued { lease, ahead } => {
+                            IpcResponse::ResourcesQueued { lease, ahead }
+                        }
+                        ExecAnswer::Gone => IpcResponse::Error(
+                            "the resource reservation no longer exists".to_string(),
+                        ),
+                    },
+                );
+            }
+            IpcRequest::ReleaseResources { lease } => {
+                crate::resources::release(lease);
+                return Ok(IpcResponse::Ok);
+            }
+            IpcRequest::GetResources => {
+                return Ok(IpcResponse::Resources(crate::resources::snapshot()));
+            }
         };
         // Ensure state is flushed to disk before returning the response
         // so that CLI commands reading StateFile::get() see fresh data.

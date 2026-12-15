@@ -137,11 +137,13 @@ impl Settings {
 }
 
 /// The setting's type as the old SETTINGS_META spelled it, for output
-/// compatibility ("Bool", "Integer", "String", "Duration", "Path").
+/// compatibility ("Bool", "Integer", "String", "Duration", "Path"), plus
+/// "Float" for the number settings added since.
 fn legacy_type(meta: &PropMeta) -> &'static str {
     match meta.ty.inner() {
         Ty::Bool => "Bool",
         Ty::Int | Ty::Uint => "Integer",
+        Ty::Float => "Float",
         Ty::Duration => "Duration",
         Ty::Path => "Path",
         _ => "String",
@@ -411,6 +413,9 @@ fn validate_setting_value(key: &str, value: &str) -> Result<()> {
         "Integer" if value.parse::<i64>().is_err() => {
             bail!("invalid integer value '{value}' for '{key}'. Expected a number");
         }
+        "Float" if !value.parse::<f64>().is_ok_and(f64::is_finite) => {
+            bail!("invalid number value '{value}' for '{key}'. Expected a number");
+        }
         "Duration" if humantime::parse_duration(value).is_err() => {
             bail!(
                 "invalid duration value '{value}' for '{key}'. Expected a duration like '10s', '5m', '1h', '500ms'"
@@ -454,6 +459,15 @@ fn apply_setting_to_partial(partial: &mut SettingsPartial, key: &str, value: &st
             "Integer" => toml::Value::Integer(value.parse::<i64>().map_err(|_| {
                 miette::miette!("invalid integer value '{value}'. Expected a number")
             })?),
+            "Float" => toml::Value::Float(
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .ok_or_else(|| {
+                        miette::miette!("invalid number value '{value}'. Expected a number")
+                    })?,
+            ),
             _ => toml::Value::String(value.to_string()),
         };
 

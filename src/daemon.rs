@@ -3,7 +3,7 @@ use crate::daemon_id::DaemonId;
 use crate::daemon_status::DaemonStatus;
 use crate::pitchfork_toml::{
     CpuLimit, CronRetrigger, Dir, HealthCmd, HealthHttp, HealthPort, MemoryLimit, PortConfig,
-    ReadyCmd, ReadyHttp, ReadyOutput, ReadyPort, Retry, StopConfig, WatchMode,
+    ReadyCmd, ReadyHttp, ReadyOutput, ReadyPort, Resources, Retry, StopConfig, WatchMode,
 };
 use indexmap::IndexMap;
 use std::fmt::Display;
@@ -222,6 +222,9 @@ pub struct Daemon {
     /// once a start has asked for `--if-changed`, since it reads every file.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub files_hash: Option<String>,
+    /// Capacity reserved from `supervisor.resources` before each start.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub resources: Option<Resources>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -369,6 +372,10 @@ pub struct RunOptions {
     /// daemon that has no config, such as an ad-hoc one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_hash: Option<String>,
+    /// Capacity to reserve from `supervisor.resources` before the process is
+    /// started. Ignored by a supervisor that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
     /// Set by the supervisor on a start a client asked for over IPC; never
     /// sent. See `Daemon::scheduled_from_config`.
     #[serde(skip)]
@@ -496,6 +503,7 @@ impl Daemon {
             user: self.user.clone(),
             memory_limit: self.memory_limit,
             cpu_limit: self.cpu_limit,
+            resources: self.resources,
             stop_signal: self.stop_signal,
             archive_hook: self.archive_hook.clone(),
             log_format: self.log_format.clone(),

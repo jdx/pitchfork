@@ -21,7 +21,7 @@ pub use crate::config_types::{
     CpuLimit, CronRetrigger, Dir, HealthCmd, HealthHttp, HealthPort, MemoryLimit, OnOutputHook,
     PitchforkTomlAuto, PitchforkTomlCron, PitchforkTomlHooks, PortBump, PortConfig, ProxyConfig,
     ProxyIdleTimeout, ProxyProtocol, ProxyTlsMode, ReadyCmd, ReadyHttp, ReadyOutput, ReadyPort,
-    Retry, StopConfig, StopSignal, WatchMode,
+    Resources, Retry, StopConfig, StopSignal, WatchMode,
 };
 
 /// Raw slug entry as read from TOML (uses String for dir path).
@@ -550,6 +550,9 @@ struct PitchforkTomlDaemonRaw {
     /// CPU usage limit as a percentage (e.g. 80 for 80%, 200 for 2 cores)
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub cpu_limit: Option<CpuLimit>,
+    /// Capacity to reserve from `settings.supervisor.resources` before starting
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub resources: Option<Resources>,
     /// Unix signal to send for graceful shutdown (default: SIGTERM)
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub stop_signal: Option<StopConfig>,
@@ -990,6 +993,7 @@ fn daemon_from_raw(
         user: raw_daemon.user,
         memory_limit: raw_daemon.memory_limit,
         cpu_limit: raw_daemon.cpu_limit,
+        resources: raw_daemon.resources,
         stop_signal: raw_daemon.stop_signal,
         pty: raw_daemon.pty,
         time_retention: raw_daemon.time_retention,
@@ -1087,6 +1091,7 @@ fn daemon_to_raw(daemon: &PitchforkTomlDaemon, config_namespace: &str) -> Pitchf
         user: daemon.user.clone(),
         memory_limit: daemon.memory_limit,
         cpu_limit: daemon.cpu_limit,
+        resources: daemon.resources,
         stop_signal: daemon.stop_signal,
         pty: daemon.pty,
         time_retention: daemon.time_retention.clone(),
@@ -3378,6 +3383,10 @@ pub struct PitchforkTomlDaemon {
     /// CPU usage limit as a percentage (e.g. 80 for 80%, 200 for 2 cores).
     /// The supervisor periodically monitors CPU usage and kills the process if it exceeds the limit.
     pub cpu_limit: Option<CpuLimit>,
+    /// Capacity to reserve from `settings.supervisor.resources` before starting.
+    /// The daemon waits until the reservation fits in what is left of the budget,
+    /// and holds it until its process exits. Nothing is stopped for using more.
+    pub resources: Option<Resources>,
     /// Stop signal and optional per-daemon timeout. Accepts a signal name string
     /// or `{ signal = "...", timeout = "..." }` object.
     pub stop_signal: Option<StopConfig>,
@@ -3532,6 +3541,7 @@ impl PitchforkTomlDaemon {
             user: self.user.clone(),
             memory_limit: self.memory_limit,
             cpu_limit: self.cpu_limit,
+            resources: self.resources,
             stop_signal: self.stop_signal,
             archive_hook: self
                 .logs

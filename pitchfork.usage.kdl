@@ -390,6 +390,37 @@ Examples:
     flag "-h --help" help="Print help" action=help builtin=#true
     arg <ID> help="Name of the daemon to enable"
 }
+cmd exec help="Run a command in the foreground once resources are free" {
+    long_help #"""
+Run a command in the foreground once resources are free
+
+Reserves CPU cores and memory from the supervisor's budget
+(`settings.supervisor.resources`), waits while they are in use by daemons or by
+other `pitchfork exec` commands, then runs the command here. Its output, input,
+signals and exit status are its own; pitchfork only decides when it starts.
+
+The reservation is released when the command exits, or by the supervisor if
+this process dies first. Reservations are admitted in the order they were made.
+A reservation does not limit what the command uses.
+
+Examples:
+
+    pitchfork exec --cpu 8 -- bun run test
+                                  Wait for 8 free cores, then run the tests
+    pitchfork exec --cpu 4 --memory 8GB -- cargo build
+                                  Reserve both cores and memory
+    pitchfork resources           Show the budget and who holds it
+"""#
+    flag --cpu help="CPU cores to reserve (e.g. 8, 0.5)" {
+        arg <CPU>
+    }
+    flag --memory help="Memory to reserve (e.g. 8GB, 512MiB)" {
+        arg <MEMORY>
+    }
+    flag "-q --quiet" help="Do not report waiting for resources on stderr"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[COMMAND]..." help="Command and arguments to run (after --)" double_dash=required
+}
 cmd interrupt help="Sends Ctrl+C to the console of a daemon being stopped (Windows)" hide=#true effect=write {
     long_help #"""
 Sends Ctrl+C to the console of a daemon being stopped (Windows)
@@ -931,6 +962,31 @@ Example:
         flag --json help="Output in JSON format"
         flag "-h --help" help="Print help" action=help builtin=#true
     }
+}
+cmd resources help="Show the resource budget and who holds or waits for it" effect=read {
+    long_help #"""
+Show the resource budget and who holds or waits for it
+
+Lists the supervisor's budget (`settings.supervisor.resources`), what is
+reserved from it, the daemons and `pitchfork exec` commands holding
+reservations, and those waiting in the order they will be admitted.
+
+Example:
+
+    pitchfork resources
+
+Output:
+
+    Budget: 14 cpu, 48.0 GB memory
+    In use: 10 cpu, 8.0 GB memory
+
+    Holding:
+      app/tests                       10 cpu, 8.0 GB memory  since 14:02:11
+    Waiting:
+      1. exec bun run test (pid 4242) 8 cpu                  since 14:03:40
+"""#
+    flag --json help="Output in JSON format"
+    flag "-h --help" help="Print help" action=help builtin=#true
 }
 cmd restart help="Restarts a daemon (stops then starts it)" {
     long_help #"""
@@ -1585,6 +1641,12 @@ config {
     }
     prop "proxy.wildcard" type="bool" default=#true help="Enable wildcard subdomain matching for proxy routes" long_help="Enable wildcard subdomain matching for proxy routes\n\nWhen enabled (default), extra labels to the left of a daemon's hostname route to that same daemon.\n\nFor example, with a daemon reachable at `api.myproject.localhost`:\n\n- `api.myproject.localhost` → exact match (always works)\n\n- `tenant.api.myproject.localhost` → wildcard fallback to the same daemon\n\nThe same holds for a legacy slug, where `tenant.myapp.localhost` falls back to the slug `myapp`.\n\nThis is useful for multi-tenant apps where each tenant gets a unique subdomain (e.g. `acme.myapp.localhost`, `globex.myapp.localhost`) but all share the same backend server.\n\nSet to `false` to require exact hostname matches only." {
         env "PITCHFORK_PROXY_WILDCARD"
+    }
+    prop "supervisor.resources.cpu" type="float" default=0.0 help="CPU cores that resource reservations may share" long_help="CPU cores that resource reservations may share\n\nThe machine-wide CPU budget, in cores, for daemons that set `resources.cpu` and for commands run with `pitchfork exec --cpu`. A daemon or command whose reservation does not fit in what is left waits until enough is released. Reservations are admitted in the order they were made.\n\nA reservation only decides when work may start. Nothing is killed for using more than it reserved; use `cpu_limit` for that.\n\n`0` (the default) leaves CPU unbudgeted. A reservation larger than the whole budget is reduced to the budget, so it runs alone rather than never.\n\n```toml\n[settings.supervisor.resources]\ncpu = 14\nmemory = \"48GB\"\n```" {
+        env "PITCHFORK_RESOURCES_CPU"
+    }
+    prop "supervisor.resources.memory" type="string" default="" help="Memory that resource reservations may share" long_help="Memory that resource reservations may share\n\nThe machine-wide memory budget (e.g. `\"48GB\"`, `\"32GiB\"`) for daemons that set `resources.memory` and for commands run with `pitchfork exec --memory`. Works like `supervisor.resources.cpu`.\n\nEmpty (the default) leaves memory unbudgeted." {
+        env "PITCHFORK_RESOURCES_MEMORY"
     }
     prop "supervisor.auto_start" type="bool" default=#true help="Automatically start the supervisor when a client command needs it" long_help="Automatically start the supervisor when a client command needs it\n\nWhen enabled (default), commands such as `pitchfork start`, `pitchfork list`, the TUI, and shell activation start a background supervisor automatically when one is not already running.\n\nDisable this when the supervisor is managed by systemd, launchd, or another service manager:\n\n```toml\n[settings.supervisor]\nauto_start = false\n```\n\nWith auto-start disabled, client commands wait for the configured IPC connection attempts and then fail with an actionable error instead of spawning an unmanaged supervisor. Explicit `pitchfork supervisor start` and `pitchfork supervisor run` commands are unaffected." {
         env "PITCHFORK_SUPERVISOR_AUTO_START"

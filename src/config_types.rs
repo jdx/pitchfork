@@ -232,6 +232,74 @@ impl JsonSchema for CpuLimit {
 }
 
 // ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+/// A number of CPU cores to reserve (e.g. `4`, `0.5`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Serialize, Deserialize, derive_more::Into, derive_more::Display,
+)]
+#[into(f64)]
+#[serde(try_from = "f64")]
+pub struct CpuCores(pub f64);
+
+impl TryFrom<f64> for CpuCores {
+    type Error = String;
+
+    fn try_from(v: f64) -> std::result::Result<Self, Self::Error> {
+        if !v.is_finite() || v < 0.0 {
+            return Err("resources.cpu must be a non-negative number of cores".into());
+        }
+        Ok(Self(v))
+    }
+}
+
+impl JsonSchema for CpuCores {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CpuCores")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "number",
+            "description": "Number of CPU cores to reserve (e.g. 4 or 0.5)",
+            "minimum": 0
+        })
+    }
+}
+
+/// Capacity a daemon reserves from `settings.supervisor.resources` before it
+/// starts. The daemon waits until the reservation fits in what is left of the
+/// budget, and holds it until its process exits.
+///
+/// Unlike `cpu_limit` and `memory_limit`, a reservation only decides when the
+/// daemon may start: nothing is stopped for using more than it reserved.
+///
+/// ```toml
+/// [daemons.app-tests]
+/// run = "bun run test:app"
+/// oneshot = true
+/// resources = { cpu = 10, memory = "8GB" }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    /// CPU cores to reserve (e.g. 4, 0.5)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuCores>,
+    /// Memory to reserve (e.g. "8GB", "512MiB")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryLimit>,
+}
+
+impl Resources {
+    /// Whether this reserves anything at all.
+    pub fn is_empty(&self) -> bool {
+        self.cpu.is_none_or(|c| c.0 == 0.0) && self.memory.is_none_or(|m| m.0 == 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ReadyHttp
 // ---------------------------------------------------------------------------
 

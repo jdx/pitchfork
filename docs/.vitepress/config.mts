@@ -80,6 +80,7 @@ export default defineConfig({
           { text: "Automatic retries", link: "/guides/auto-restart" },
           { text: "Health checks", link: "/guides/health-checks" },
           { text: "Daemon templates", link: "/guides/daemon-templates" },
+          { text: "Resource reservations", link: "/guides/resource-reservations" },
           { text: "Ports & local URLs", link: "/guides/port-management" },
           { text: "Namespaces & worktrees", link: "/concepts/namespaces" },
         ],

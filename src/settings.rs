@@ -761,10 +761,49 @@ pub struct SettingsProxy {
     pub wildcard: bool,
 }
 
+/// The `supervisor.resources.*` settings.
+#[derive(usage_rs::Config, Debug, Clone, PartialEq)]
+#[usage(prefix = "supervisor.resources")]
+pub struct SettingsSupervisorResources {
+    /// CPU cores that resource reservations may share
+    ///
+    /// The machine-wide CPU budget, in cores, for daemons that set `resources.cpu` and
+    /// for commands run with `pitchfork exec --cpu`. A daemon or command whose
+    /// reservation does not fit in what is left waits until enough is released.
+    /// Reservations are admitted in the order they were made.
+    ///
+    /// A reservation only decides when work may start. Nothing is killed for using
+    /// more than it reserved; use `cpu_limit` for that.
+    ///
+    /// `0` (the default) leaves CPU unbudgeted. A reservation larger than the whole
+    /// budget is reduced to the budget, so it runs alone rather than never.
+    ///
+    /// ```toml
+    /// [settings.supervisor.resources]
+    /// cpu = 14
+    /// memory = "48GB"
+    /// ```
+    #[usage(env = "PITCHFORK_RESOURCES_CPU", default = 0.0)]
+    pub cpu: f64,
+
+    /// Memory that resource reservations may share
+    ///
+    /// The machine-wide memory budget (e.g. `"48GB"`, `"32GiB"`) for daemons that set
+    /// `resources.memory` and for commands run with `pitchfork exec --memory`. Works
+    /// like `supervisor.resources.cpu`.
+    ///
+    /// Empty (the default) leaves memory unbudgeted.
+    #[usage(env = "PITCHFORK_RESOURCES_MEMORY", default = "")]
+    pub memory: String,
+}
+
 /// The `supervisor.*` settings.
 #[derive(usage_rs::Config, Debug, Clone, PartialEq)]
 #[usage(prefix = "supervisor")]
 pub struct SettingsSupervisor {
+    #[usage(flatten)]
+    pub resources: SettingsSupervisorResources,
+
     /// Automatically start the supervisor when a client command needs it
     ///
     /// When enabled (default), commands such as `pitchfork start`, `pitchfork list`,
@@ -2111,8 +2150,19 @@ settings_partial! {
 }
 
 settings_partial! {
+    /// Partial mirror of [`SettingsSupervisorResources`].
+    SettingsSupervisorResourcesPartial {
+        /// CPU cores that resource reservations may share
+        cpu: f64,
+        /// Memory that resource reservations may share
+        memory: String,
+    }
+}
+
+settings_partial! {
     /// Partial mirror of [`SettingsSupervisor`].
     SettingsSupervisorPartial {
+        @group resources: SettingsSupervisorResourcesPartial,
         /// Automatically start the supervisor when a client command needs it
         auto_start: bool,
         /// Reconcile orphaned daemon processes when supervisor starts
@@ -2231,6 +2281,7 @@ impl_has_any_set!(
     SettingsLogsPartial,
     SettingsProxyPartial,
     SettingsSupervisorPartial,
+    SettingsSupervisorResourcesPartial,
     SettingsTuiPartial,
     SettingsWebPartial,
 );
@@ -2537,8 +2588,11 @@ mod tests {
             .collect();
         // 75 before either change, plus `supervisor.oneshot_timeout` from main,
         // `proxy.dns` / `proxy.dns_port`, `proxy.idle_timeout`, `boot.executable`, `tui.theme`, `tui.light_theme`, `tui.dark_theme`,
-        // `web.tls_cert` / `web.tls_key`, and `tui.compact`.
-        assert_eq!(keys.len(), 86, "{keys:?}");
+        // `web.tls_cert` / `web.tls_key`, `tui.compact`, and
+        // `supervisor.resources.cpu` / `supervisor.resources.memory`.
+        assert_eq!(keys.len(), 88, "{keys:?}");
+        assert!(keys.contains(&"supervisor.resources.cpu"));
+        assert!(keys.contains(&"supervisor.resources.memory"));
         assert!(keys.contains(&"web.tls_cert"));
         assert!(keys.contains(&"web.tls_key"));
         assert!(keys.contains(&"boot.executable"));
@@ -2595,6 +2649,7 @@ mod tests {
             let value = match meta.ty.inner() {
                 Ty::Bool => toml::Value::Boolean(true),
                 Ty::Int | Ty::Uint => toml::Value::Integer(1),
+                Ty::Float => toml::Value::Float(1.5),
                 _ => toml::Value::String("x".to_string()),
             };
             let parts: Vec<&str> = meta.key.split('.').collect();
