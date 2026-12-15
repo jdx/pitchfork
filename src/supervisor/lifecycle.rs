@@ -1640,8 +1640,8 @@ impl Supervisor {
         // is under the daemon's stop lock, so `stop`, `disable` and shutdown
         // call it off rather than waiting for it.
         // A reservation restored at startup for this daemon's previous
-        // process goes: that process was stopped above or is gone, and this
-        // start reserves its own.
+        // process goes if that process is gone (stopped above, or exited):
+        // this start reserves its own. One still running keeps its share.
         crate::resources::forget_restored(id);
         let resource_lease = match opts.resources.filter(|r| !r.is_empty()) {
             Some(resources) => {

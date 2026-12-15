@@ -64,7 +64,7 @@ waiting for capacity holds up those after it.
 
 If the supervisor stops and daemons it started keep running, the next
 supervisor restores their reservations at startup, before it admits anything
-new, and holds them until those processes exit or are replaced.
+new, and holds each one until that process exits.
 
 The time a `oneshot` task spends waiting counts toward
 `supervisor.oneshot_timeout`.

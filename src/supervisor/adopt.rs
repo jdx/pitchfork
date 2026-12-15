@@ -474,12 +474,12 @@ impl Supervisor {
         let hook_retry_count = daemon.retry_count;
         let is_oneshot = daemon.oneshot;
         // The share of `supervisor.resources` the previous supervisor granted
-        // this run, back in the ledger for as long as the process lives, so
-        // new work cannot be granted it as well.
-        let resource_lease = daemon.resources.filter(|r| !r.is_empty()).map(|r| {
-            crate::resources::take_restored(&id, pid)
-                .unwrap_or_else(|| crate::resources::restore_for_daemon(&id, r))
-        });
+        // this run, restored at startup, held for as long as the process
+        // lives so new work cannot be granted it as well.
+        // Only the one restored at startup: none means it was released
+        // already (its process gone or replaced), and granting another
+        // would count this run twice.
+        let resource_lease = crate::resources::take_restored(&id, pid);
 
         tokio::spawn(async move {
             let token = guard.token();

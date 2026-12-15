@@ -431,11 +431,9 @@ fn with_ledger<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
     result
 }
 
-/// Put back the reservation of a daemon a previous supervisor started,
-/// which is still running and has just been adopted. It is granted without
-/// waiting, since the daemon already runs, and held until the returned
-/// lease is dropped.
-pub fn restore_for_daemon(id: &DaemonId, resources: Resources) -> Lease {
+/// Record daemon `id`'s reservation as granted without waiting: it was
+/// granted by a previous supervisor, and the daemon still runs.
+fn restore_for_daemon(id: &DaemonId, resources: Resources) -> Lease {
     let request = ResourceRequest::from(resources);
     Lease(with_ledger(|l| {
         l.insert_granted(Holder::Daemon(id.clone()), request)
@@ -483,14 +481,40 @@ pub fn take_restored(id: &DaemonId, pid: u32) -> Option<Lease> {
     }
 }
 
-/// Drop the reservation restored for daemon `id`: a new start of it is
-/// about to reserve its own, the old process having been stopped or gone.
+/// Drop the reservation restored for daemon `id` if its process is gone: a
+/// new start of the daemon is about to reserve its own. One whose process
+/// still runs (not yet adopted or cleaned up) keeps its share, and the new
+/// start waits for it like for anyone else's.
 pub fn forget_restored(id: &DaemonId) {
-    let old = RESTORED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(id);
+    let old = {
+        let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+        match restored.get(id) {
+            Some((pid, start_time, _)) if !process_alive(*pid, *start_time) => restored.remove(id),
+            _ => None,
+        }
+    };
     drop(old);
+}
+
+/// Drop the restored reservations whose processes are gone. Run by every
+/// waiter as well as periodically, so capacity a dead process held is free
+/// at once rather than on the next interval.
+fn reap_restored() {
+    // Cheap when, as usual, nothing was restored.
+    let gone: Vec<_> = {
+        let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+        if restored.is_empty() {
+            return;
+        }
+        let dead: Vec<DaemonId> = restored
+            .iter()
+            .filter(|(_, (pid, start_time, _))| !process_alive(*pid, *start_time))
+            .map(|(id, _)| id.clone())
+            .collect();
+        dead.iter().filter_map(|id| restored.remove(id)).collect()
+    };
+    // Released outside the lock: dropping a lease takes the ledger's.
+    drop(gone);
 }
 
 /// The budget, what is in use, and who holds and waits for it.
@@ -532,6 +556,7 @@ pub async fn acquire_for_daemon(
     loop {
         // Seen before looking, so a change from here on wakes the wait below.
         changed.borrow_and_update();
+        reap_restored();
         if is_cancelling(id) {
             info!("daemon {id}: start called off while waiting for resources");
             return None;
@@ -672,6 +697,7 @@ pub async fn acquire_for_exec(
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         changed.borrow_and_update();
+        reap_restored();
         match with_ledger(|l| l.state(lease)) {
             LeaseState::Granted => return ExecAnswer::Granted { lease },
             LeaseState::Gone => return ExecAnswer::Gone,
@@ -697,17 +723,7 @@ pub fn release(lease: u64) {
 /// periodically by the supervisor.
 pub fn reap() {
     with_ledger(|l| l.reap(process_alive, EXEC_STALE_AFTER));
-    // Released outside the lock: dropping a lease takes the ledger's.
-    let gone: Vec<_> = {
-        let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
-        let dead: Vec<DaemonId> = restored
-            .iter()
-            .filter(|(_, (pid, start_time, _))| !process_alive(*pid, *start_time))
-            .map(|(id, _)| id.clone())
-            .collect();
-        dead.iter().filter_map(|id| restored.remove(id)).collect()
-    };
-    drop(gone);
+    reap_restored();
 }
 
 /// Whether `pid` still runs and, if its start token was recorded, is still
@@ -951,11 +967,15 @@ mod tests {
         let dead = DaemonId::try_new("proj", "dead").unwrap();
         let replaced = DaemonId::try_new("proj", "replaced").unwrap();
         let me = std::process::id();
+        let mut old_run = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         restore_surviving([
             (alive.clone(), me, None, cpu(2.0)),
             // No such process: nothing to restore.
             (dead.clone(), u32::MAX - 1, None, cpu(2.0)),
-            (replaced.clone(), me, None, cpu(1.0)),
+            (replaced.clone(), old_run.id(), None, cpu(1.0)),
         ]);
         let holders = |s: ResourceSnapshot| -> Vec<Holder> {
             s.granted.into_iter().map(|r| r.holder).collect()
@@ -968,6 +988,12 @@ mod tests {
         // Adoption takes the lease only for the same process.
         assert!(take_restored(&alive, me + 1).is_none());
         let adopted = take_restored(&alive, me).expect("restored lease");
+        // A new start keeps the share of a previous run still going...
+        forget_restored(&replaced);
+        assert!(holders(snapshot()).contains(&Holder::Daemon(replaced.clone())));
+        // ...and drops it once that run is gone.
+        old_run.kill().unwrap();
+        old_run.wait().unwrap();
         forget_restored(&replaced);
         let held = holders(snapshot());
         assert!(held.contains(&Holder::Daemon(alive.clone())));
