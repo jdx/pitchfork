@@ -64,9 +64,10 @@ waiting for capacity holds up those after it.
 
 If the supervisor stops and daemons it started keep running, the next
 supervisor restores their reservations at startup, before it admits anything
-new, and holds each one until that process exits. A new start of such a
-daemon while its old process still runs takes over that reservation rather
-than waiting for it.
+new, and holds each one until that process exits. Until the supervisor has
+adopted or stopped such a process (within seconds of starting), a new start
+of that daemon fails and names the process, rather than running a second copy
+beside it.
 
 The time a `oneshot` task spends waiting counts toward
 `supervisor.oneshot_timeout`.

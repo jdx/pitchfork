@@ -267,17 +267,6 @@ impl Ledger {
         lease
     }
 
-    /// Change what a granted reservation is for, as when a new run of a
-    /// daemon takes over the one its previous run held.
-    fn resize(&mut self, lease: u64, request: ResourceRequest) {
-        if let Some(entry) = self.granted.get_mut(&lease)
-            && entry.request != request
-        {
-            entry.request = request;
-            self.version += 1;
-        }
-    }
-
     fn new_lease(&mut self) -> u64 {
         self.version += 1;
         self.next_lease += 1;
@@ -507,26 +496,14 @@ pub fn forget_restored(id: &DaemonId) {
     drop(old);
 }
 
-/// Take over the reservation restored for daemon `id` while the process it
-/// was restored for still runs, for a new start of the daemon, resized to
-/// `resources`. The new start must not wait for that share: it holds the
-/// daemon's lock, which cleaning up or adopting the old process needs, so
-/// it would wait forever. Until the old process is gone, the two runs share
-/// one reservation. A share whose process is gone is not taken over: it is
-/// free, and the new start queues like everyone else ([`forget_restored`]).
-pub fn take_over_restored(id: &DaemonId, resources: Resources) -> Option<Lease> {
-    let lease = {
-        let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
-        match restored.get(id) {
-            Some((pid, start_time, _)) if process_alive(*pid, *start_time) => {
-                restored.remove(id).map(|(_, _, lease)| lease)
-            }
-            _ => None,
-        }
-    }?;
-    let request = ResourceRequest::from(resources);
-    with_ledger(|l| l.resize(lease.0, request));
-    Some(lease)
+/// The PID of daemon `id`'s previous process, if a reservation was
+/// restored for it at startup and it still runs. A new start of the daemon
+/// must not run beside it, nor wait for its share: it would hold the
+/// daemon's lock, which cleaning up or adopting that process needs.
+pub fn restored_still_running(id: &DaemonId) -> Option<u32> {
+    let restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+    let (pid, start_time, _) = restored.get(id)?;
+    process_alive(*pid, *start_time).then_some(*pid)
 }
 
 /// Drop the restored reservations whose processes are gone. Run by every
@@ -1045,7 +1022,7 @@ mod tests {
     // Uses `sleep` for a second process.
     #[cfg(unix)]
     #[test]
-    fn a_new_start_takes_over_a_live_previous_run_s_share_but_not_a_dead_one() {
+    fn a_previous_run_still_going_is_reported_and_keeps_its_share() {
         let cpu = |n: f64| Resources {
             cpu: Some(crate::config_types::CpuCores(n)),
             memory: None,
@@ -1067,18 +1044,21 @@ mod tests {
         gone_run.kill().unwrap();
         gone_run.wait().unwrap();
 
-        // The live run's share passes to the new start, resized.
-        let lease = take_over_restored(&live, cpu(3.0)).expect("taken over");
-        let s = snapshot();
-        let mine = s.granted.iter().find(|r| r.lease == lease.0).unwrap();
-        assert_eq!(mine.holder, Holder::Daemon(live.clone()));
-        assert_eq!(mine.request.cpu, 3.0);
-        // A dead run's share is free: nothing to take over.
-        assert!(take_over_restored(&gone, cpu(2.0)).is_none());
+        assert_eq!(restored_still_running(&live), Some(live_run.id()));
+        assert_eq!(restored_still_running(&gone), None);
+        // A new start's `forget_restored` leaves the live run's share alone.
+        forget_restored(&live);
+        assert!(
+            snapshot()
+                .granted
+                .iter()
+                .any(|r| r.holder == Holder::Daemon(live.clone()))
+        );
 
-        drop(lease);
         live_run.kill().unwrap();
         live_run.wait().unwrap();
+        forget_restored(&live);
+        assert_eq!(restored_still_running(&live), None);
     }
 
     #[cfg(unix)]
