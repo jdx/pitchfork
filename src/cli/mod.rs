@@ -15,6 +15,7 @@ mod config;
 mod daemons;
 mod disable;
 mod enable;
+mod exec;
 mod interactive;
 mod interrupt;
 pub mod json_output;
@@ -24,6 +25,7 @@ pub mod logs;
 mod mcp;
 mod project;
 mod proxy;
+mod resources;
 mod restart;
 mod run;
 mod schema;
@@ -73,6 +75,7 @@ enum Commands {
     Disable(disable::Disable),
     #[usage(alias = "e")]
     Enable(enable::Enable),
+    Exec(exec::Exec),
     #[usage(hide)]
     Interrupt(interrupt::Interrupt),
     #[usage(alias = "ls")]
@@ -84,6 +87,7 @@ enum Commands {
     Mcp(mcp::Mcp),
     Proxy(proxy::Proxy),
     Project(project::Project),
+    Resources(resources::Resources),
     Restart(restart::Restart),
     #[usage(alias = "r")]
     Run(run::Run),
@@ -199,6 +203,7 @@ async fn dispatch(command: Commands) -> Result<()> {
         Commands::Config(config) => config.run().await,
         Commands::Disable(disable) => disable.run().await,
         Commands::Enable(enable) => enable.run().await,
+        Commands::Exec(exec) => exec.run().await,
         Commands::Interrupt(interrupt) => interrupt.run().await,
         Commands::List(list) => list.run().await,
         Commands::LogSink(log_sink) => log_sink.run().await,
@@ -206,6 +211,7 @@ async fn dispatch(command: Commands) -> Result<()> {
         Commands::Mcp(mcp) => mcp.run().await,
         Commands::Proxy(proxy) => proxy.run().await,
         Commands::Project(project) => project.run().await,
+        Commands::Resources(resources) => resources.run().await,
         Commands::Restart(restart) => restart.run().await,
         Commands::Run(run) => run.run().await,
         Commands::ApiSchema(api_schema) => api_schema.run().await,

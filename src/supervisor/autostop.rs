@@ -316,6 +316,10 @@ impl Supervisor {
             run_opts.autostop = false; // Boot daemons should not autostop
             run_opts.wait_ready = false; // Don't block on boot daemons
 
+            // In order, even when this waits for resources: a later boot
+            // daemon may depend on this one (its ports, in templates). This
+            // runs after startup, in the background, so it holds up nothing
+            // else.
             match self.run(run_opts).await {
                 Ok(IpcResponse::DaemonStart { .. }) | Ok(IpcResponse::DaemonReady { .. }) => {
                     info!("Successfully started boot daemon: {id}");

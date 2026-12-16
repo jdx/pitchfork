@@ -137,6 +137,8 @@ pub(crate) struct UpsertDaemonOpts {
     pub memory_limit: Option<MemoryLimit>,
     /// CPU usage limit as a percentage
     pub cpu_limit: Option<CpuLimit>,
+    /// Capacity reserved from `supervisor.resources` before each start
+    pub resources: Option<crate::config_types::Resources>,
     /// Unix signal to send for graceful shutdown
     pub stop_signal: Option<StopConfig>,
     /// Archive hook command invoked before retention prunes this daemon's logs.
@@ -237,6 +239,7 @@ impl UpsertDaemonOpts {
             o.user = opts.user.clone();
             o.memory_limit = opts.memory_limit;
             o.cpu_limit = opts.cpu_limit;
+            o.resources = opts.resources;
             o.stop_signal = opts.stop_signal;
             o.pty = opts.pty;
             o.archive_hook = opts.archive_hook.clone();
@@ -558,6 +561,7 @@ impl Supervisor {
                 .memory_limit
                 .or(configured.and_then(|d| d.memory_limit)),
             cpu_limit: opts.cpu_limit.or(configured.and_then(|d| d.cpu_limit)),
+            resources: opts.resources.or(configured.and_then(|d| d.resources)),
             stop_signal: opts.stop_signal.or(configured.and_then(|d| d.stop_signal)),
             archive_hook: opts
                 .archive_hook
@@ -610,10 +614,13 @@ impl Supervisor {
         {
             return Err(not_found());
         }
+        // A start waiting for resources holds the stop lock: call it off.
+        let cancel = crate::resources::cancel_daemon(id);
         // Taken before the state file, in `run_inner`'s order, so a retry
         // that has already checked the disabled set finishes its start first.
         let lock = self.stop_lock(id).await;
         let _guard = lock.lock().await;
+        drop(cancel);
         let mut state_file = self.state_file.lock().await;
         let exists = state_file.daemons.contains_key(id) || config.daemons.contains_key(id);
         if !exists {

@@ -53,6 +53,8 @@ pub const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("project enter", Write),
     ("project leave", Write),
     ("project list", Read),
+    // Lists the resource budget and the reservations against it.
+    ("resources", Read),
     ("proxy", Read),
     ("proxy add", Write),
     // Deletes a slug mapping the user wrote into the global config.
@@ -98,6 +100,7 @@ pub const UNCLASSIFIED: &[(&str, &str)] = &[
     ("mcp", "serves tools that start and stop daemons on request"),
     ("restart", "stops then reruns a user-configured daemon"),
     ("run", "runs a one-off command as a daemon"),
+    ("exec", "runs the user's command once resources are free"),
     ("start", "runs a user-configured daemon"),
     ("supervisor run", "supervises user-configured daemons"),
     ("supervisor start", "supervises user-configured daemons"),

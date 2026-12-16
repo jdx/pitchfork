@@ -26,6 +26,7 @@ pub mod pitchfork_toml;
 pub mod procs;
 pub mod program_status;
 pub mod proxy;
+pub mod resources;
 pub mod settings;
 pub mod shell;
 pub mod state_file;

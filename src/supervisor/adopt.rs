@@ -473,10 +473,18 @@ impl Supervisor {
         let hook_retry = daemon.retry;
         let hook_retry_count = daemon.retry_count;
         let is_oneshot = daemon.oneshot;
+        // The share of `supervisor.resources` the previous supervisor granted
+        // this run, restored at startup, held for as long as the process
+        // lives so new work cannot be granted it as well.
+        // Only the one restored at startup: none means it was released
+        // already (its process gone or replaced), and granting another
+        // would count this run twice.
+        let resource_lease = crate::resources::take_restored(&id, pid);
 
         tokio::spawn(async move {
             let token = guard.token();
             let _guard = guard;
+            let _resource_lease = resource_lease;
 
             let outcome = loop {
                 time::sleep(POLL_INTERVAL).await;
@@ -503,8 +511,10 @@ impl Supervisor {
                     // OS recycled its PID: treat as death, and never touch
                     // the unrelated new process.
                     let was_stopping = current.status.is_stopping_or_restarting();
-                    PROCS.refresh_pids(&[pid]);
-                    if !PROCS.is_running(pid) {
+                    // Live, not merely present: an exited process left
+                    // unreaped (a zombie) keeps its PID and start token,
+                    // and would otherwise hold its reservation forever.
+                    if !PROCS.is_live(pid) {
                         break PollOutcome::ProcessDied { was_stopping };
                     }
                     match PROCS.start_time(pid) {

@@ -786,6 +786,20 @@ impl Supervisor {
         // meantime, and boot daemons start after cleanup completes so they
         // cannot observe an orphan as "already running".
         let boot_after_cleanup = is_boot;
+        // Daemons a previous supervisor left running keep their share of
+        // `supervisor.resources`, from before anything (the first cron check,
+        // IPC) can ask for one until each is adopted, replaced or gone.
+        // Done here rather than by the cleanup below, which can wait on a
+        // start that is itself waiting for resources.
+        {
+            let state_file = self.state_file.lock().await;
+            crate::resources::restore_surviving(
+                state_file
+                    .daemons
+                    .iter()
+                    .filter_map(|(id, d)| Some((id.clone(), d.pid?, d.start_time, d.resources?))),
+            );
+        }
         tokio::spawn(async move {
             cleanup_orphaned_daemons(&SUPERVISOR, unclean).await;
             if boot_after_cleanup {
@@ -1569,6 +1583,8 @@ impl Supervisor {
         // Set by `close()` too, but this may run first: from now on a start
         // that takes its daemon's lock does not spawn (see `run_once`).
         self.shutting_down.store(true, atomic::Ordering::Release);
+        // A start waiting for resources gives up on seeing the flag.
+        crate::resources::wake_all();
         warn!("received another signal while stopping; killing the remaining daemons and exiting");
         let mut killed = HashSet::new();
         self.kill_active_daemons(&mut killed).await;
@@ -1676,6 +1692,8 @@ impl Supervisor {
     /// `Shutdown` reply until those stops end.
     async fn freeze_starts(&self) {
         self.shutting_down.store(true, atomic::Ordering::Release);
+        // A start waiting for resources gives up on seeing the flag.
+        crate::resources::wake_all();
         self.starts_frozen
             .get_or_init(|| async {
                 let locks: Vec<_> = self.stop_locks.lock().await.values().cloned().collect();
@@ -1712,6 +1730,8 @@ impl Supervisor {
 
     pub(crate) async fn close(&self) {
         self.shutting_down.store(true, atomic::Ordering::Release);
+        // A start waiting for resources gives up on seeing the flag.
+        crate::resources::wake_all();
         // Signal the proxy server to stop accepting new connections
         // and drain in-flight ones, *before* stopping daemons so the
         // proxy has time to finish forwarding active requests.

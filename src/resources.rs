@@ -1,0 +1,1085 @@
+//! Cooperative resource reservations.
+//!
+//! `settings.supervisor.resources` sets a machine-wide budget of CPU cores and
+//! memory. Daemons that set `resources`, and commands run with
+//! `pitchfork exec --cpu/--memory`, reserve part of it before they start and
+//! wait while what they ask for does not fit in what is left.
+//!
+//! The supervisor keeps the ledger: what is granted and who is waiting.
+//! Waiters are admitted strictly in the order they asked, so a large
+//! reservation is never starved by a stream of small ones. A reservation
+//! larger than the whole budget is reduced to the budget, so it runs alone
+//! rather than never.
+//!
+//! A reservation decides only when work may start. Nothing here measures or
+//! limits what the work then uses; `cpu_limit` and `memory_limit` do that.
+
+use crate::config_types::Resources;
+use crate::daemon_id::DaemonId;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How much of each resource a reservation asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ResourceRequest {
+    /// CPU cores.
+    pub cpu: f64,
+    /// Memory in bytes.
+    pub memory: u64,
+}
+
+impl From<Resources> for ResourceRequest {
+    fn from(r: Resources) -> Self {
+        Self {
+            cpu: r.cpu.map(|c| c.0).unwrap_or(0.0),
+            memory: r.memory.map(|m| m.0).unwrap_or(0),
+        }
+    }
+}
+
+impl ResourceRequest {
+    fn add(self, other: Self) -> Self {
+        Self {
+            cpu: self.cpu + other.cpu,
+            memory: self.memory.saturating_add(other.memory),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cpu <= 0.0 && self.memory == 0
+    }
+}
+
+impl std::fmt::Display for ResourceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if self.cpu > 0.0 {
+            parts.push(format!("{} cpu", format_cores(self.cpu)));
+        }
+        if self.memory > 0 {
+            parts.push(format!("{} memory", format_bytes(self.memory)));
+        }
+        if parts.is_empty() {
+            write!(f, "nothing")
+        } else {
+            write!(f, "{}", parts.join(", "))
+        }
+    }
+}
+
+/// Format a number of cores without a pointless `.0`.
+pub fn format_cores(cores: f64) -> String {
+    if cores.fract() == 0.0 {
+        format!("{cores:.0}")
+    } else {
+        format!("{cores:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    crate::config_types::MemoryLimit(bytes).to_string()
+}
+
+/// The machine-wide budget. `None` leaves a resource unbudgeted: any amount
+/// of it fits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Budget {
+    pub cpu: Option<f64>,
+    pub memory: Option<u64>,
+}
+
+impl Budget {
+    /// The budget configured in `settings.supervisor.resources`.
+    pub fn from_settings() -> Self {
+        let s = crate::settings::settings();
+        let r = &s.supervisor.resources;
+        let cpu = (r.cpu.is_finite() && r.cpu > 0.0).then_some(r.cpu);
+        let memory = parse_memory(&r.memory);
+        Self { cpu, memory }
+    }
+
+    /// Whether no resource is budgeted, so every reservation is admitted at
+    /// once.
+    pub fn is_unlimited(&self) -> bool {
+        self.cpu.is_none() && self.memory.is_none()
+    }
+
+    /// `request` cut down to fit the whole budget, so a reservation larger
+    /// than the machine can still run, alone.
+    fn clamp(&self, request: ResourceRequest) -> ResourceRequest {
+        ResourceRequest {
+            cpu: self.cpu.map_or(request.cpu, |b| request.cpu.min(b)),
+            memory: self
+                .memory
+                .map_or(request.memory, |b| request.memory.min(b)),
+        }
+    }
+
+    /// Whether `request` fits beside what is already `used`.
+    fn fits(&self, used: ResourceRequest, request: ResourceRequest) -> bool {
+        // A small tolerance so fractional cores that add up exactly fit.
+        let cpu_ok = self
+            .cpu
+            .is_none_or(|b| request.cpu <= 0.0 || used.cpu + request.cpu <= b + 1e-9);
+        let memory_ok = self
+            .memory
+            .is_none_or(|b| request.memory == 0 || used.memory.saturating_add(request.memory) <= b);
+        cpu_ok && memory_ok
+    }
+}
+
+/// Parse a memory budget such as `"48GB"`. Empty or `0` is no budget; an
+/// invalid value is warned about and treated as no budget.
+fn parse_memory(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match text.parse::<crate::config_types::MemoryLimit>() {
+        Ok(m) if m.0 > 0 => Some(m.0),
+        Ok(_) => None,
+        Err(e) => {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                warn!("ignoring invalid settings.supervisor.resources.memory {text:?}: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// Who holds or waits for a reservation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Holder {
+    /// A daemon the supervisor is starting.
+    Daemon(DaemonId),
+    /// A `pitchfork exec` process, which runs its command itself.
+    Exec { pid: u32, label: String },
+}
+
+impl std::fmt::Display for Holder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Holder::Daemon(id) => write!(f, "{id}"),
+            Holder::Exec { pid, label } => write!(f, "exec {label} (pid {pid})"),
+        }
+    }
+}
+
+/// A reservation as shown by `pitchfork resources`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReservationInfo {
+    pub lease: u64,
+    pub holder: Holder,
+    /// What was asked for, before any reduction to the budget.
+    pub request: ResourceRequest,
+    /// When it was asked for, as seconds since the Unix epoch.
+    pub since: u64,
+}
+
+/// The budget, what is in use, and who holds and waits for it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ResourceSnapshot {
+    pub budget: Budget,
+    pub used: ResourceRequest,
+    pub granted: Vec<ReservationInfo>,
+    /// In the order they will be admitted.
+    pub queued: Vec<ReservationInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    holder: Holder,
+    request: ResourceRequest,
+    since: SystemTime,
+    /// When an `exec` waiter last asked about its place, so one whose client
+    /// has gone quiet can be dropped.
+    last_seen: Instant,
+    /// The `exec` process's start token ([`crate::procs::Procs::start_time`]),
+    /// so a PID the OS has since given to another process is not mistaken
+    /// for it.
+    start_time: Option<u64>,
+}
+
+/// Where a reservation stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LeaseState {
+    Granted,
+    /// Waiting, with this many reservations ahead of it.
+    Queued {
+        ahead: usize,
+    },
+    /// Released or cancelled: it no longer exists.
+    Gone,
+}
+
+/// Granted reservations and the queue of waiters.
+#[derive(Debug, Default)]
+pub struct Ledger {
+    /// Bumped by every change that can affect who is admitted, so waiters
+    /// are woken only when there is something new to see.
+    version: u64,
+    next_lease: u64,
+    granted: BTreeMap<u64, Entry>,
+    queue: VecDeque<(u64, Entry)>,
+}
+
+impl Ledger {
+    /// What the granted reservations use, each reduced to `budget`.
+    pub fn used(&self, budget: &Budget) -> ResourceRequest {
+        self.granted
+            .values()
+            .fold(ResourceRequest::default(), |acc, e| {
+                acc.add(budget.clamp(e.request))
+            })
+    }
+
+    /// Ask for `request`, joining the back of the queue. Returns the lease
+    /// that names the reservation from now on.
+    pub fn enqueue(&mut self, holder: Holder, request: ResourceRequest) -> u64 {
+        self.enqueue_exec(holder, request, None)
+    }
+
+    /// [`Self::enqueue`], recording an `exec` process's start token.
+    fn enqueue_exec(
+        &mut self,
+        holder: Holder,
+        request: ResourceRequest,
+        start_time: Option<u64>,
+    ) -> u64 {
+        let lease = self.new_lease();
+        self.queue
+            .push_back((lease, Entry::new(holder, request, start_time)));
+        lease
+    }
+
+    /// Record a reservation as granted without waiting for it to fit: one a
+    /// daemon already held when a previous supervisor ran it.
+    pub fn insert_granted(&mut self, holder: Holder, request: ResourceRequest) -> u64 {
+        let lease = self.new_lease();
+        self.granted
+            .insert(lease, Entry::new(holder, request, None));
+        lease
+    }
+
+    fn new_lease(&mut self) -> u64 {
+        self.version += 1;
+        self.next_lease += 1;
+        self.next_lease
+    }
+
+    /// Grant waiters from the front of the queue for as long as they fit.
+    /// Strictly in order: one that does not fit holds back those behind it.
+    /// Returns whether anything was granted.
+    pub fn admit(&mut self, budget: &Budget) -> bool {
+        let mut changed = false;
+        let mut used = self.used(budget);
+        while let Some((_, front)) = self.queue.front() {
+            let request = budget.clamp(front.request);
+            if !budget.fits(used, request) {
+                break;
+            }
+            let (lease, entry) = self.queue.pop_front().expect("front exists");
+            used = used.add(request);
+            self.granted.insert(lease, entry);
+            changed = true;
+        }
+        if changed {
+            self.version += 1;
+        }
+        changed
+    }
+
+    pub fn state(&self, lease: u64) -> LeaseState {
+        if self.granted.contains_key(&lease) {
+            return LeaseState::Granted;
+        }
+        match self.queue.iter().position(|(l, _)| *l == lease) {
+            Some(ahead) => LeaseState::Queued { ahead },
+            None => LeaseState::Gone,
+        }
+    }
+
+    /// Note that a waiter is still interested.
+    pub fn touch(&mut self, lease: u64) {
+        if let Some((_, e)) = self.queue.iter_mut().find(|(l, _)| *l == lease) {
+            e.last_seen = Instant::now();
+        }
+    }
+
+    /// Drop a reservation, granted or waiting. Returns whether it existed.
+    pub fn release(&mut self, lease: u64) -> bool {
+        let before = self.granted.len() + self.queue.len();
+        self.granted.remove(&lease);
+        self.queue.retain(|(l, _)| *l != lease);
+        self.changed_if(before)
+    }
+
+    /// Bump the version if the number of reservations is no longer
+    /// `before`. Returns whether it changed.
+    fn changed_if(&mut self, before: usize) -> bool {
+        let changed = before != self.granted.len() + self.queue.len();
+        if changed {
+            self.version += 1;
+        }
+        changed
+    }
+
+    /// Drop the waiters (not the granted reservations) `holder_matches`
+    /// selects. Returns how many were dropped.
+    pub fn cancel_waiting(&mut self, holder_matches: impl Fn(&Holder) -> bool) -> usize {
+        let before = self.queue.len();
+        self.queue.retain(|(_, e)| !holder_matches(&e.holder));
+        let dropped = before - self.queue.len();
+        if dropped > 0 {
+            self.version += 1;
+        }
+        dropped
+    }
+
+    /// Drop every reservation, granted or waiting, of an `exec` process
+    /// that `alive` says is gone, and every `exec` waiter that has not asked
+    /// about its place within `stale_after`. Returns whether anything was
+    /// dropped.
+    ///
+    /// `alive` is given the PID and the start token recorded for it, and
+    /// says whether that same process is still running.
+    pub fn reap(
+        &mut self,
+        alive: impl Fn(u32, Option<u64>) -> bool,
+        stale_after: Duration,
+    ) -> bool {
+        let dead = |e: &Entry| match &e.holder {
+            Holder::Exec { pid, .. } => !alive(*pid, e.start_time),
+            Holder::Daemon(_) => false,
+        };
+        let before = self.granted.len() + self.queue.len();
+        self.granted.retain(|_, e| !dead(e));
+        let now = Instant::now();
+        self.queue.retain(|(_, e)| {
+            let stale = matches!(e.holder, Holder::Exec { .. })
+                && now.duration_since(e.last_seen) >= stale_after;
+            !dead(e) && !stale
+        });
+        self.changed_if(before)
+    }
+
+    pub fn snapshot(&self, budget: &Budget) -> ResourceSnapshot {
+        let info = |lease: u64, e: &Entry| ReservationInfo {
+            lease,
+            holder: e.holder.clone(),
+            request: e.request,
+            since: e
+                .since
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        ResourceSnapshot {
+            budget: *budget,
+            used: self.used(budget),
+            granted: self.granted.iter().map(|(l, e)| info(*l, e)).collect(),
+            queued: self.queue.iter().map(|(l, e)| info(*l, e)).collect(),
+        }
+    }
+}
+
+impl Entry {
+    fn new(holder: Holder, request: ResourceRequest, start_time: Option<u64>) -> Self {
+        Self {
+            holder,
+            request,
+            since: SystemTime::now(),
+            last_seen: Instant::now(),
+            start_time,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The supervisor's ledger
+// ---------------------------------------------------------------------------
+
+static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(|| Mutex::new(Ledger::default()));
+
+/// Bumped whenever the ledger changes, so waiters re-check where they stand.
+static CHANGED: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// How long an `exec` waiter may go without asking about its place before it
+/// is dropped from the queue.
+const EXEC_STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// Run `f` on the ledger, then admit whoever now fits under the current
+/// budget, and wake the waiters if anything changed.
+fn with_ledger<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
+    let budget = Budget::from_settings();
+    let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    let before = ledger.version;
+    let result = f(&mut ledger);
+    ledger.admit(&budget);
+    let changed = ledger.version != before;
+    drop(ledger);
+    if changed {
+        wake_all();
+    }
+    result
+}
+
+/// Record daemon `id`'s reservation as granted without waiting: it was
+/// granted by a previous supervisor, and the daemon still runs.
+fn restore_for_daemon(id: &DaemonId, resources: Resources) -> Lease {
+    let request = ResourceRequest::from(resources);
+    Lease(with_ledger(|l| {
+        l.insert_granted(Holder::Daemon(id.clone()), request)
+    }))
+}
+
+/// Reservations put back at startup for daemons a previous supervisor left
+/// running, until each is adopted ([`take_restored`]), replaced by a new
+/// start of the daemon ([`forget_restored`]), or its process is gone
+/// ([`reap`]). Each with the process it belongs to: PID and start token.
+static RESTORED: LazyLock<Mutex<std::collections::HashMap<DaemonId, Restored>>> =
+    LazyLock::new(Default::default);
+
+/// A restored reservation: the process's PID and start token, and the lease.
+type Restored = (u32, Option<u64>, Lease);
+
+/// Put back the reservations of daemons a previous supervisor left
+/// running, as `(id, pid, start token, resources)`. Called at startup
+/// before anything can ask for a reservation, so new work is never granted
+/// a share such a daemon still uses, whether or not it ends up adopted.
+pub fn restore_surviving(
+    daemons: impl IntoIterator<Item = (DaemonId, u32, Option<u64>, Resources)>,
+) {
+    for (id, pid, start_time, resources) in daemons {
+        if resources.is_empty() || !process_alive(pid, start_time) {
+            continue;
+        }
+        let lease = restore_for_daemon(&id, resources);
+        let old = RESTORED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (pid, start_time, lease));
+        drop(old);
+    }
+}
+
+/// The reservation restored at startup for daemon `id`'s process `pid`,
+/// for the supervisor that adopts it to hold until the process exits.
+pub fn take_restored(id: &DaemonId, pid: u32) -> Option<Lease> {
+    let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+    if restored.get(id).is_some_and(|(p, _, _)| *p == pid) {
+        restored.remove(id).map(|(_, _, lease)| lease)
+    } else {
+        None
+    }
+}
+
+/// Drop the reservation restored for daemon `id` if its process is gone: a
+/// new start of the daemon is about to reserve its own. One whose process
+/// still runs (not yet adopted or cleaned up) keeps its share, and the new
+/// start waits for it like for anyone else's.
+pub fn forget_restored(id: &DaemonId) {
+    let old = {
+        let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+        match restored.get(id) {
+            Some((pid, start_time, _)) if !process_alive(*pid, *start_time) => restored.remove(id),
+            _ => None,
+        }
+    };
+    drop(old);
+}
+
+/// The PID of daemon `id`'s previous process, if a reservation was
+/// restored for it at startup and it still runs. A new start of the daemon
+/// must not run beside it, nor wait for its share: it would hold the
+/// daemon's lock, which cleaning up or adopting that process needs.
+pub fn restored_still_running(id: &DaemonId) -> Option<u32> {
+    let restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+    let (pid, start_time, _) = restored.get(id)?;
+    process_alive(*pid, *start_time).then_some(*pid)
+}
+
+/// Drop the restored reservations whose processes are gone. Run by every
+/// waiter as well as periodically, so capacity a dead process held is free
+/// at once rather than on the next interval.
+fn reap_restored() {
+    // Cheap when, as usual, nothing was restored.
+    let gone: Vec<_> = {
+        let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+        if restored.is_empty() {
+            return;
+        }
+        let dead: Vec<DaemonId> = restored
+            .iter()
+            .filter(|(_, (pid, start_time, _))| !process_alive(*pid, *start_time))
+            .map(|(id, _)| id.clone())
+            .collect();
+        dead.iter().filter_map(|id| restored.remove(id)).collect()
+    };
+    // Released outside the lock: dropping a lease takes the ledger's.
+    drop(gone);
+}
+
+/// The budget, what is in use, and who holds and waits for it.
+pub fn snapshot() -> ResourceSnapshot {
+    let budget = Budget::from_settings();
+    LEDGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot(&budget)
+}
+
+/// A reservation held in the supervisor's ledger; released on drop.
+#[derive(Debug)]
+pub struct Lease(u64);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let lease = self.0;
+        with_ledger(|l| l.release(lease));
+    }
+}
+
+/// Reserve `resources` for daemon `id`, waiting until they fit.
+///
+/// Returns `None` without a reservation when the wait is called off: the
+/// daemon was stopped or disabled ([`cancel_daemon`]), or `shutting_down`
+/// was set. The reservation is held until the returned lease is dropped.
+pub async fn acquire_for_daemon(
+    id: &DaemonId,
+    resources: Resources,
+    shutting_down: &AtomicBool,
+) -> Option<Lease> {
+    let request = ResourceRequest::from(resources);
+    let mut changed = CHANGED.subscribe();
+    let lease = Lease(with_ledger(|l| {
+        l.enqueue(Holder::Daemon(id.clone()), request)
+    }));
+    let mut announced = false;
+    loop {
+        // Seen before looking, so a change from here on wakes the wait below.
+        changed.borrow_and_update();
+        reap_restored();
+        if is_cancelling(id) {
+            info!("daemon {id}: start called off while waiting for resources");
+            return None;
+        }
+        // Re-admitted each time round: the budget may have been raised by a
+        // settings reload, which nothing else wakes the queue for.
+        match with_ledger(|l| l.state(lease.0)) {
+            LeaseState::Granted => {
+                // Granted just now, perhaps by the reaping above, after the
+                // shutdown check below last ran: nothing may start now.
+                if shutting_down.load(Ordering::Acquire) {
+                    return None;
+                }
+                if announced {
+                    info!("daemon {id}: reserved {request}, starting");
+                }
+                return Some(lease);
+            }
+            LeaseState::Gone => {
+                info!("daemon {id}: start called off while waiting for resources");
+                // Already out of the ledger; dropping the lease is a no-op.
+                return None;
+            }
+            LeaseState::Queued { ahead } => {
+                if !announced {
+                    announced = true;
+                    let s = snapshot();
+                    info!(
+                        "daemon {id}: waiting for {request} ({} in use of {}; {ahead} ahead)",
+                        s.used,
+                        budget_display(&s.budget)
+                    );
+                }
+            }
+        }
+        if shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        tokio::select! {
+            _ = changed.changed() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+/// Daemons with a stop (or disable) on its way: a start of one waiting for
+/// resources gives up, whether it joined the queue before the stop asked or
+/// after. Counted, since two stops can be on their way at once.
+static CANCELLING: LazyLock<Mutex<std::collections::HashMap<DaemonId, usize>>> =
+    LazyLock::new(Default::default);
+
+fn is_cancelling(id: &DaemonId) -> bool {
+    CANCELLING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(id)
+}
+
+/// Call off any start of daemon `id` that is waiting for resources, for as
+/// long as the returned guard is held. A stop holds it until it has the
+/// daemon's stop lock, which a waiting start holds and gives up once called
+/// off. A granted reservation of a running daemon is left alone: that is
+/// released when its process exits.
+#[must_use = "starts are called off only while the guard is held"]
+pub fn cancel_daemon(id: &DaemonId) -> CancelGuard {
+    *CANCELLING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(id.clone())
+        .or_default() += 1;
+    let cancelled =
+        with_ledger(|l| l.cancel_waiting(|h| matches!(h, Holder::Daemon(d) if d == id)));
+    CancelGuard {
+        id: id.clone(),
+        cancelled,
+    }
+}
+
+/// See [`cancel_daemon`].
+pub struct CancelGuard {
+    id: DaemonId,
+    cancelled: usize,
+}
+
+impl CancelGuard {
+    /// Whether a start that was waiting for resources was called off.
+    pub fn cancelled_a_start(&self) -> bool {
+        self.cancelled > 0
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let mut cancelling = CANCELLING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = cancelling.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                cancelling.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// Wake every waiter, so one waiting for a daemon start notices shutdown.
+pub fn wake_all() {
+    CHANGED.send_modify(|g| *g = g.wrapping_add(1));
+}
+
+/// Answer to an `exec` process asking for, or about, its reservation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecAnswer {
+    Granted { lease: u64 },
+    Queued { lease: u64, ahead: usize },
+    Gone,
+}
+
+/// Reserve `request` for `pitchfork exec` process `pid`, or ask how an
+/// earlier reservation `lease` is doing. Waits up to `wait` for it to be
+/// granted before answering, so a client polling in a loop sees a grant
+/// promptly without holding one request open past its IPC timeout.
+pub async fn acquire_for_exec(
+    lease: Option<u64>,
+    pid: u32,
+    label: String,
+    request: ResourceRequest,
+    wait: Duration,
+) -> ExecAnswer {
+    let mut changed = CHANGED.subscribe();
+    let start_time = match lease {
+        Some(_) => None,
+        None => crate::procs::PROCS.start_time(pid),
+    };
+    let lease = with_ledger(|l| {
+        l.reap(process_alive, EXEC_STALE_AFTER);
+        match lease {
+            Some(lease) => {
+                l.touch(lease);
+                lease
+            }
+            None => l.enqueue_exec(Holder::Exec { pid, label }, request, start_time),
+        }
+    });
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        changed.borrow_and_update();
+        reap_restored();
+        match with_ledger(|l| l.state(lease)) {
+            LeaseState::Granted => return ExecAnswer::Granted { lease },
+            LeaseState::Gone => return ExecAnswer::Gone,
+            LeaseState::Queued { ahead } => {
+                if tokio::time::Instant::now() >= deadline {
+                    return ExecAnswer::Queued { lease, ahead };
+                }
+            }
+        }
+        tokio::select! {
+            _ = changed.changed() => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+}
+
+/// Release an `exec` process's reservation.
+pub fn release(lease: u64) {
+    with_ledger(|l| l.release(lease));
+}
+
+/// Drop the reservations of `exec` processes that have gone away. Called
+/// periodically by the supervisor.
+pub fn reap() {
+    with_ledger(|l| l.reap(process_alive, EXEC_STALE_AFTER));
+    reap_restored();
+}
+
+/// Whether `pid` still runs and, if its start token was recorded, is still
+/// the same process. A process that has exited but not been reaped (a
+/// zombie, which keeps its PID and start token) does not count. A token
+/// that cannot be read right now is no evidence either way, so liveness
+/// decides.
+fn process_alive(pid: u32, start_time: Option<u64>) -> bool {
+    let procs = &crate::procs::PROCS;
+    if !procs.is_live(pid) {
+        return false;
+    }
+    match (start_time, procs.start_time(pid)) {
+        (Some(recorded), Some(current)) => recorded == current,
+        _ => true,
+    }
+}
+
+/// A budget for messages, e.g. `14 cpu, 48GB memory`.
+pub fn budget_display(budget: &Budget) -> String {
+    let mut parts = Vec::new();
+    if let Some(cpu) = budget.cpu {
+        parts.push(format!("{} cpu", format_cores(cpu)));
+    }
+    if let Some(memory) = budget.memory {
+        parts.push(format!("{} memory", format_bytes(memory)));
+    }
+    if parts.is_empty() {
+        "an unlimited budget".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1_000_000_000;
+
+    fn req(cpu: f64, memory: u64) -> ResourceRequest {
+        ResourceRequest { cpu, memory }
+    }
+
+    fn exec(pid: u32) -> Holder {
+        Holder::Exec {
+            pid,
+            label: format!("job{pid}"),
+        }
+    }
+
+    fn budget(cpu: f64, memory: u64) -> Budget {
+        Budget {
+            cpu: Some(cpu),
+            memory: Some(memory),
+        }
+    }
+
+    #[test]
+    fn reservations_that_fit_are_granted_together() {
+        let b = budget(14.0, 48 * GB);
+        let mut l = Ledger::default();
+        let a = l.enqueue(exec(1), req(4.0, 8 * GB));
+        let c = l.enqueue(exec(2), req(10.0, 8 * GB));
+        l.admit(&b);
+        assert_eq!(l.state(a), LeaseState::Granted);
+        assert_eq!(l.state(c), LeaseState::Granted);
+        assert_eq!(l.used(&b), req(14.0, 16 * GB));
+    }
+
+    #[test]
+    fn a_reservation_that_does_not_fit_waits_for_a_release() {
+        let b = budget(14.0, 48 * GB);
+        let mut l = Ledger::default();
+        let a = l.enqueue(exec(1), req(10.0, 0));
+        let c = l.enqueue(exec(2), req(10.0, 0));
+        l.admit(&b);
+        assert_eq!(l.state(a), LeaseState::Granted);
+        assert_eq!(l.state(c), LeaseState::Queued { ahead: 0 });
+        assert!(l.release(a));
+        l.admit(&b);
+        assert_eq!(l.state(c), LeaseState::Granted);
+    }
+
+    #[test]
+    fn memory_is_budgeted_separately_from_cpu() {
+        let b = budget(14.0, 16 * GB);
+        let mut l = Ledger::default();
+        let a = l.enqueue(exec(1), req(1.0, 12 * GB));
+        let c = l.enqueue(exec(2), req(1.0, 8 * GB));
+        l.admit(&b);
+        assert_eq!(l.state(a), LeaseState::Granted);
+        assert_eq!(l.state(c), LeaseState::Queued { ahead: 0 });
+    }
+
+    #[test]
+    fn waiters_are_admitted_strictly_in_order() {
+        let b = budget(14.0, 48 * GB);
+        let mut l = Ledger::default();
+        let running = l.enqueue(exec(1), req(10.0, 0));
+        l.admit(&b);
+        let big = l.enqueue(exec(2), req(10.0, 0));
+        // Fits beside `running`, but must not jump ahead of `big`.
+        let small = l.enqueue(exec(3), req(2.0, 0));
+        l.admit(&b);
+        assert_eq!(l.state(big), LeaseState::Queued { ahead: 0 });
+        assert_eq!(l.state(small), LeaseState::Queued { ahead: 1 });
+        l.release(running);
+        l.admit(&b);
+        assert_eq!(l.state(big), LeaseState::Granted);
+        assert_eq!(l.state(small), LeaseState::Granted);
+    }
+
+    #[test]
+    fn a_reservation_larger_than_the_budget_runs_alone() {
+        let b = budget(8.0, 48 * GB);
+        let mut l = Ledger::default();
+        let huge = l.enqueue(exec(1), req(32.0, 0));
+        let next = l.enqueue(exec(2), req(1.0, 0));
+        l.admit(&b);
+        assert_eq!(l.state(huge), LeaseState::Granted);
+        assert_eq!(l.state(next), LeaseState::Queued { ahead: 0 });
+        assert_eq!(l.used(&b), req(8.0, 0));
+    }
+
+    #[test]
+    fn an_unbudgeted_resource_never_holds_anything_back() {
+        let b = Budget {
+            cpu: Some(4.0),
+            memory: None,
+        };
+        let mut l = Ledger::default();
+        let a = l.enqueue(exec(1), req(1.0, 1000 * GB));
+        let c = l.enqueue(exec(2), req(1.0, 1000 * GB));
+        l.admit(&b);
+        assert_eq!(l.state(a), LeaseState::Granted);
+        assert_eq!(l.state(c), LeaseState::Granted);
+        assert!(Budget::default().is_unlimited());
+    }
+
+    #[test]
+    fn a_reservation_of_nothing_is_granted_even_when_the_budget_is_full() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        l.enqueue(exec(1), req(4.0, 0));
+        let none = l.enqueue(exec(2), req(0.0, 0));
+        l.admit(&b);
+        assert_eq!(l.state(none), LeaseState::Granted);
+    }
+
+    #[test]
+    fn cancelling_a_daemon_drops_only_its_waiting_reservation() {
+        let b = budget(4.0, 0);
+        let id = DaemonId::try_new("proj", "tests").unwrap();
+        let other = DaemonId::try_new("proj", "web").unwrap();
+        let mut l = Ledger::default();
+        let running = l.enqueue(Holder::Daemon(id.clone()), req(4.0, 0));
+        l.admit(&b);
+        let waiting = l.enqueue(Holder::Daemon(id.clone()), req(4.0, 0));
+        let other_waiting = l.enqueue(Holder::Daemon(other), req(4.0, 0));
+        l.cancel_waiting(|h| matches!(h, Holder::Daemon(d) if *d == id));
+        assert_eq!(l.state(running), LeaseState::Granted);
+        assert_eq!(l.state(waiting), LeaseState::Gone);
+        assert_eq!(l.state(other_waiting), LeaseState::Queued { ahead: 0 });
+    }
+
+    #[test]
+    fn reaping_frees_the_reservations_of_exec_processes_that_are_gone() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        let dead = l.enqueue(exec(1), req(4.0, 0));
+        l.admit(&b);
+        let alive = l.enqueue(exec(2), req(4.0, 0));
+        assert!(l.reap(|pid, _| pid == 2, Duration::from_secs(30)));
+        l.admit(&b);
+        assert_eq!(l.state(dead), LeaseState::Gone);
+        assert_eq!(l.state(alive), LeaseState::Granted);
+    }
+
+    #[test]
+    fn reaping_drops_exec_waiters_that_stopped_asking() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        l.enqueue(exec(1), req(4.0, 0));
+        l.admit(&b);
+        let quiet = l.enqueue(exec(2), req(4.0, 0));
+        l.reap(|_, _| true, Duration::ZERO);
+        assert_eq!(l.state(quiet), LeaseState::Gone);
+    }
+
+    #[test]
+    fn only_changes_move_the_version_that_wakes_waiters() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        l.enqueue(exec(1), req(4.0, 0));
+        l.admit(&b);
+        let waiting = l.enqueue(exec(2), req(4.0, 0));
+        let v = l.version;
+        // Looking, and a waiter checking in, change nothing for anyone.
+        l.state(waiting);
+        l.touch(waiting);
+        assert!(!l.admit(&b));
+        assert!(!l.release(999));
+        assert!(!l.reap(|_, _| true, Duration::from_secs(30)));
+        assert_eq!(l.version, v);
+        assert!(l.release(waiting));
+        assert_ne!(l.version, v);
+    }
+
+    #[test]
+    fn reaping_frees_an_exec_reservation_whose_pid_was_reused() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        let reused = l.enqueue_exec(exec(1), req(4.0, 0), Some(100));
+        l.admit(&b);
+        // PID 1 runs, but it is another process: its start token differs.
+        let alive = |pid: u32, start: Option<u64>| pid == 1 && start.is_none_or(|t| t == 200);
+        assert!(l.reap(alive, Duration::from_secs(30)));
+        assert_eq!(l.state(reused), LeaseState::Gone);
+    }
+
+    #[test]
+    fn a_restored_reservation_counts_against_the_budget_at_once() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        let id = DaemonId::try_new("proj", "tests").unwrap();
+        let restored = l.insert_granted(Holder::Daemon(id), req(4.0, 0));
+        let next = l.enqueue(exec(1), req(1.0, 0));
+        l.admit(&b);
+        assert_eq!(l.state(restored), LeaseState::Granted);
+        assert_eq!(l.state(next), LeaseState::Queued { ahead: 0 });
+    }
+
+    // Uses `sleep` for a second process.
+    #[cfg(unix)]
+    #[test]
+    fn surviving_daemons_keep_their_reservations_until_adopted_or_replaced() {
+        let cpu = |n: f64| Resources {
+            cpu: Some(crate::config_types::CpuCores(n)),
+            memory: None,
+        };
+        let alive = DaemonId::try_new("proj", "alive").unwrap();
+        let dead = DaemonId::try_new("proj", "dead").unwrap();
+        let replaced = DaemonId::try_new("proj", "replaced").unwrap();
+        let me = std::process::id();
+        let mut old_run = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        restore_surviving([
+            (alive.clone(), me, None, cpu(2.0)),
+            // No such process: nothing to restore.
+            (dead.clone(), u32::MAX - 1, None, cpu(2.0)),
+            (replaced.clone(), old_run.id(), None, cpu(1.0)),
+        ]);
+        let holders = |s: ResourceSnapshot| -> Vec<Holder> {
+            s.granted.into_iter().map(|r| r.holder).collect()
+        };
+        let held = holders(snapshot());
+        assert!(held.contains(&Holder::Daemon(alive.clone())));
+        assert!(held.contains(&Holder::Daemon(replaced.clone())));
+        assert!(!held.contains(&Holder::Daemon(dead)));
+
+        // Adoption takes the lease only for the same process.
+        assert!(take_restored(&alive, me + 1).is_none());
+        let adopted = take_restored(&alive, me).expect("restored lease");
+        // A new start keeps the share of a previous run still going...
+        forget_restored(&replaced);
+        assert!(holders(snapshot()).contains(&Holder::Daemon(replaced.clone())));
+        // ...and drops it once that run is gone.
+        old_run.kill().unwrap();
+        old_run.wait().unwrap();
+        forget_restored(&replaced);
+        let held = holders(snapshot());
+        assert!(held.contains(&Holder::Daemon(alive.clone())));
+        assert!(!held.contains(&Holder::Daemon(replaced)));
+        drop(adopted);
+        assert!(!holders(snapshot()).contains(&Holder::Daemon(alive)));
+    }
+
+    // Uses `sleep` for a second process.
+    #[cfg(unix)]
+    #[test]
+    fn a_previous_run_still_going_is_reported_and_keeps_its_share() {
+        let cpu = |n: f64| Resources {
+            cpu: Some(crate::config_types::CpuCores(n)),
+            memory: None,
+        };
+        let live = DaemonId::try_new("proj", "live").unwrap();
+        let gone = DaemonId::try_new("proj", "gone").unwrap();
+        let mut live_run = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut gone_run = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        restore_surviving([
+            (live.clone(), live_run.id(), None, cpu(2.0)),
+            (gone.clone(), gone_run.id(), None, cpu(2.0)),
+        ]);
+        gone_run.kill().unwrap();
+        gone_run.wait().unwrap();
+
+        assert_eq!(restored_still_running(&live), Some(live_run.id()));
+        assert_eq!(restored_still_running(&gone), None);
+        // A new start's `forget_restored` leaves the live run's share alone.
+        forget_restored(&live);
+        assert!(
+            snapshot()
+                .granted
+                .iter()
+                .any(|r| r.holder == Holder::Daemon(live.clone()))
+        );
+
+        live_run.kill().unwrap();
+        live_run.wait().unwrap();
+        forget_restored(&live);
+        assert_eq!(restored_still_running(&live), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_but_unreaped_process_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let start_time = crate::procs::PROCS.start_time(pid);
+        // Not waited for, so it lingers as a zombie with its PID and token.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(pid, start_time) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!process_alive(pid, start_time));
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn cores_are_shown_without_trailing_zeros() {
+        assert_eq!(format_cores(4.0), "4");
+        assert_eq!(format_cores(0.5), "0.5");
+        assert_eq!(format_cores(1.25), "1.25");
+    }
+}

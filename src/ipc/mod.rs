@@ -134,6 +134,25 @@ pub enum IpcRequest {
         token: u64,
         status: Option<crate::program_status::ProgramStatus>,
     },
+    /// Reserve part of `supervisor.resources` for a `pitchfork exec` process,
+    /// or, with `lease`, ask how an earlier reservation is doing. Answered
+    /// with `ResourcesGranted`, or `ResourcesQueued` after a short wait; the
+    /// client asks again until granted. Appended to preserve the wire
+    /// indexes of existing variants.
+    AcquireResources {
+        lease: Option<u64>,
+        /// The `exec` process, whose exit frees the reservation.
+        pid: u32,
+        /// What it runs, for `pitchfork resources`.
+        label: String,
+        request: crate::resources::ResourceRequest,
+    },
+    /// Release a reservation made with `AcquireResources`.
+    ReleaseResources {
+        lease: u64,
+    },
+    /// The resource budget, what is in use, and who holds and waits for it.
+    GetResources,
     /// Invalid request (failed to deserialize)
     #[serde(skip)]
     Invalid {
@@ -236,6 +255,17 @@ pub enum IpcResponse {
     },
     /// Records answering `GetDaemons`.
     Daemons(Vec<Daemon>),
+    /// The reservation `lease` is granted.
+    ResourcesGranted {
+        lease: u64,
+    },
+    /// The reservation `lease` is waiting, behind `ahead` others.
+    ResourcesQueued {
+        lease: u64,
+        ahead: usize,
+    },
+    /// Answer to `GetResources`.
+    Resources(crate::resources::ResourceSnapshot),
 }
 
 /// Bytes a socket path may occupy in `sockaddr_un.sun_path` on this platform

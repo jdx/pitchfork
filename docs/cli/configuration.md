@@ -862,6 +862,37 @@ How often to poll when checking if a daemon is ready using: - `ready_http` - HTT
 
 Lower values detect readiness faster but use more resources.
 
+## `supervisor.resources.cpu`
+
+- **Type:** `float`
+- **Default:** `0.0`
+- **Set with:** `PITCHFORK_RESOURCES_CPU`
+
+CPU cores that resource reservations may share
+
+The machine-wide CPU budget, in cores, for daemons that set `resources.cpu` and for commands run with `pitchfork exec --cpu`. A daemon or command whose reservation does not fit in what is left waits until enough is released. Reservations are admitted in the order they were made.
+
+A reservation only decides when work may start. Nothing is killed for using more than it reserved; use `cpu_limit` for that.
+
+`0` (the default) leaves CPU unbudgeted. A reservation larger than the whole budget is reduced to the budget, so it runs alone rather than never.
+
+```toml
+[settings.supervisor.resources]
+cpu = 14
+memory = "48GB"
+```
+
+## `supervisor.resources.memory`
+
+- **Type:** `string`
+- **Set with:** `PITCHFORK_RESOURCES_MEMORY`
+
+Memory that resource reservations may share
+
+The machine-wide memory budget (e.g. `"48GB"`, `"32GiB"`) for daemons that set `resources.memory` and for commands run with `pitchfork exec --memory`. Works like `supervisor.resources.cpu`.
+
+Empty (the default) leaves memory unbudgeted.
+
 ## `supervisor.restart_delay`
 
 - **Type:** `duration`

@@ -345,7 +345,9 @@ impl IpcClient {
             opts.oneshot_wait
                 .unwrap_or_else(|| settings().supervisor_oneshot_wait())
                 .duration()
-        } else if opts.wait_ready {
+        } else if opts.wait_ready || opts.resources.is_some_and(|r| !r.is_empty()) {
+            // A start that reserves resources may wait for them first, for
+            // as long as the work holding them takes.
             None
         } else {
             Some(settings().ipc_request_timeout())
@@ -721,6 +723,53 @@ impl IpcClient {
         match rsp {
             IpcResponse::ProjectSessions(sessions) => Ok(sessions),
             rsp => Err(Self::unexpected_response("ProjectSessions", &rsp).into()),
+        }
+    }
+
+    /// Reserve `request` for `pitchfork exec` process `pid`, or ask about
+    /// reservation `lease`. Returns the lease and, while it waits, how many
+    /// are ahead of it (`None` once granted).
+    pub async fn acquire_resources(
+        &self,
+        lease: Option<u64>,
+        pid: u32,
+        label: String,
+        request: crate::resources::ResourceRequest,
+    ) -> Result<(u64, Option<usize>)> {
+        let rsp = self
+            .request(IpcRequest::AcquireResources {
+                lease,
+                pid,
+                label,
+                request,
+            })
+            .await?;
+        match rsp {
+            IpcResponse::ResourcesGranted { lease } => Ok((lease, None)),
+            IpcResponse::ResourcesQueued { lease, ahead } => Ok((lease, Some(ahead))),
+            IpcResponse::Error(e) => Err(miette::miette!(
+                "{e}\nThe supervisor may predate resource reservations; restart it with `pitchfork supervisor start --force`."
+            )),
+            rsp => Err(Self::unexpected_response("ResourcesGranted", &rsp).into()),
+        }
+    }
+
+    /// Release a reservation made with [`Self::acquire_resources`].
+    pub async fn release_resources(&self, lease: u64) -> Result<()> {
+        match self.request(IpcRequest::ReleaseResources { lease }).await? {
+            IpcResponse::Ok => Ok(()),
+            rsp => Err(Self::unexpected_response("Ok", &rsp).into()),
+        }
+    }
+
+    /// The resource budget, what is in use, and who holds and waits for it.
+    pub async fn get_resources(&self) -> Result<crate::resources::ResourceSnapshot> {
+        match self.request(IpcRequest::GetResources).await? {
+            IpcResponse::Resources(snapshot) => Ok(snapshot),
+            IpcResponse::Error(e) => Err(miette::miette!(
+                "{e}\nThe supervisor may predate resource reservations; restart it with `pitchfork supervisor start --force`."
+            )),
+            rsp => Err(Self::unexpected_response("Resources", &rsp).into()),
         }
     }
 

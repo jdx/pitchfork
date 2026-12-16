@@ -1567,6 +1567,106 @@
         "examples": [],
         "headings": []
       },
+      "exec": {
+        "full_cmd": [
+          "exec"
+        ],
+        "usage": "exec [FLAGS] [-- COMMAND]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "COMMAND",
+            "usage": "[-- COMMAND]…",
+            "help": "Command and arguments to run (after --)",
+            "help_first_line": "Command and arguments to run (after --)",
+            "required": false,
+            "double_dash": "Required",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "cpu",
+            "usage": "--cpu <CPU>",
+            "help": "CPU cores to reserve (e.g. 8, 0.5)",
+            "help_first_line": "CPU cores to reserve (e.g. 8, 0.5)",
+            "short": [],
+            "long": [
+              "cpu"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "CPU",
+              "usage": "<CPU>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "memory",
+            "usage": "--memory <MEMORY>",
+            "help": "Memory to reserve (e.g. 8GB, 512MiB)",
+            "help_first_line": "Memory to reserve (e.g. 8GB, 512MiB)",
+            "short": [],
+            "long": [
+              "memory"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "MEMORY",
+              "usage": "<MEMORY>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "quiet",
+            "usage": "-q --quiet",
+            "help": "Do not report waiting for resources on stderr",
+            "help_first_line": "Do not report waiting for resources on stderr",
+            "short": [
+              "q"
+            ],
+            "long": [
+              "quiet"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Run a command in the foreground once resources are free",
+        "help_long": "Run a command in the foreground once resources are free\n\nReserves CPU cores and memory from the supervisor's budget\n(`settings.supervisor.resources`), waits while they are in use by daemons or by\nother `pitchfork exec` commands, then runs the command here. Its output, input,\nsignals and exit status are its own; pitchfork only decides when it starts.\n\nThe reservation is released when the command exits, or by the supervisor if\nthis process dies first. Reservations are admitted in the order they were made.\nA reservation does not limit what the command uses.\n\nExamples:\n\n    pitchfork exec --cpu 8 -- bun run test\n                                  Wait for 8 free cores, then run the tests\n    pitchfork exec --cpu 4 --memory 8GB -- cargo build\n                                  Reserve both cores and memory\n    pitchfork resources           Show the budget and who holds it",
+        "name": "exec",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
       "interrupt": {
         "full_cmd": [
           "interrupt"
@@ -3120,6 +3220,56 @@
         "args_override_self": true,
         "help": "Project session management for IDE and workspace integrations.",
         "name": "project",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "resources": {
+        "full_cmd": [
+          "resources"
+        ],
+        "usage": "resources [--json]",
+        "subcommands": {},
+        "args": [],
+        "flags": [
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Output in JSON format",
+            "help_first_line": "Output in JSON format",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "read",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Show the resource budget and who holds or waits for it",
+        "help_long": "Show the resource budget and who holds or waits for it\n\nLists the supervisor's budget (`settings.supervisor.resources`), what is\nreserved from it, the daemons and `pitchfork exec` commands holding\nreservations, and those waiting in the order they will be admitted.\n\nExample:\n\n    pitchfork resources\n\nOutput:\n\n    Budget: 14 cpu, 48.0 GB memory\n    In use: 10 cpu, 8.0 GB memory\n\n    Holding:\n      app/tests                       10 cpu, 8.0 GB memory  since 14:02:11\n    Waiting:\n      1. exec bun run test (pid 4242) 8 cpu                  since 14:03:40",
+        "name": "resources",
         "aliases": [],
         "hidden_aliases": [],
         "examples": [],
@@ -7421,6 +7571,70 @@
         "bindings": {},
         "help": "Interval between ready checks (HTTP, TCP, command)",
         "long_help": "Interval between ready checks (HTTP, TCP, command)\n\nHow often to poll when checking if a daemon is ready using: - `ready_http` - HTTP health endpoint - `ready_port` - TCP port listening - `ready_cmd` - Shell command exit code\n\nLower values detect readiness faster but use more resources.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "supervisor.resources.cpu": {
+        "default": 0.0,
+        "default_note": null,
+        "data_type": "float",
+        "value_type": {
+          "kind": "base",
+          "of": "float"
+        },
+        "env": "PITCHFORK_RESOURCES_CPU",
+        "envs": [
+          "PITCHFORK_RESOURCES_CPU"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "CPU cores that resource reservations may share",
+        "long_help": "CPU cores that resource reservations may share\n\nThe machine-wide CPU budget, in cores, for daemons that set `resources.cpu` and for commands run with `pitchfork exec --cpu`. A daemon or command whose reservation does not fit in what is left waits until enough is released. Reservations are admitted in the order they were made.\n\nA reservation only decides when work may start. Nothing is killed for using more than it reserved; use `cpu_limit` for that.\n\n`0` (the default) leaves CPU unbudgeted. A reservation larger than the whole budget is reduced to the budget, so it runs alone rather than never.\n\n```toml\n[settings.supervisor.resources]\ncpu = 14\nmemory = \"48GB\"\n```",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "supervisor.resources.memory": {
+        "default": "",
+        "default_note": null,
+        "data_type": "string",
+        "value_type": {
+          "kind": "base",
+          "of": "string"
+        },
+        "env": "PITCHFORK_RESOURCES_MEMORY",
+        "envs": [
+          "PITCHFORK_RESOURCES_MEMORY"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Memory that resource reservations may share",
+        "long_help": "Memory that resource reservations may share\n\nThe machine-wide memory budget (e.g. `\"48GB\"`, `\"32GiB\"`) for daemons that set `resources.memory` and for commands run with `pitchfork exec --memory`. Works like `supervisor.resources.cpu`.\n\nEmpty (the default) leaves memory unbudgeted.",
         "help_heading": null,
         "choices": [],
         "merge": "replace",
