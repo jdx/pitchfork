@@ -9,6 +9,7 @@ Show the resource budget and who holds or waits for it
 Lists the supervisor's budget (`settings.supervisor.resources`), what is
 reserved from it, the daemons and `pitchfork exec` commands holding
 reservations, and those waiting in the order they will be admitted.
+Times are how long each reservation has been held or waiting.
 
 Example:
 
@@ -18,11 +19,13 @@ Output:
 
     Budget: 14 cpu, 48.0 GB memory
     In use: 10 cpu, 8.0 GB memory
+    Free: 4 cpu, 40.0 GB memory
 
     Holding:
-      app/tests                       10 cpu, 8.0 GB memory  since 14:02:11
+      app/tests                       10 cpu, 8.0 GB memory  01:23:45
     Waiting:
-      1. exec bun run test (pid 4242) 8 cpu                  since 14:03:40
+      1. exec bun run test (pid 4242) 8 cpu                  01:12
+    Queue: #1 needs 8 cpu, 4 available.
 
 ## Flags
 - **`--json`** — Output in JSON format

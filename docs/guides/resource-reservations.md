@@ -81,7 +81,10 @@ moving the command into pitchfork:
 ```sh
 pitchfork exec --cpu 8 -- bun run test
 pitchfork exec --cpu 4 --memory 8GB -- cargo build
+pitchfork exec --name octalog-next/wt2/app-tests --cpu 8 -- bun run test:app
 ```
+
+`--name` is the label shown by `pitchfork resources` and the TUI resources view. Without it, those views use the command line.
 
 The command runs in your terminal once its reservation is granted. It keeps its
 own output, input and exit status. Until then, `exec` prints where it stands:
@@ -110,14 +113,25 @@ pitchfork resources
 ```text
 Budget: 14 cpu, 48.0 GB memory
 In use: 10 cpu, 8.0 GB memory
+CPU 10/14  Memory 8.0 GB/48.0 GB
+Free: 4 cpu, 40.0 GB memory
 
 Holding:
-  app/app-tests                    10 cpu, 8.0 GB memory  since 14:02:11
+  app/app-tests                    10 cpu, 8.0 GB memory  01:23:45
 Waiting:
-  1. exec bun run test (pid 4242)  8 cpu                  since 14:03:40
+  1. exec bun run test (pid 4242)  8 cpu                  01:12
+Queue: #1 needs 8 cpu, 4 available.
 ```
 
-`--json` prints the same information as JSON.
+Times are how long each reservation has been held or waiting. `--json` prints the snapshot as JSON.
+
+For a live view in a short terminal pane:
+
+```sh
+pitchfork tui --compact --resources
+```
+
+Press `b` from the dashboard to open the same view.
 
 ## How reservations are admitted
 

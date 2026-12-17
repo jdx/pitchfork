@@ -145,6 +145,9 @@ pub enum IpcRequest {
         pid: u32,
         /// What it runs, for `pitchfork resources`.
         label: String,
+        /// Optional display name from `pitchfork exec --name`.
+        #[serde(default)]
+        name: Option<String>,
         request: crate::resources::ResourceRequest,
     },
     /// Release a reservation made with `AcquireResources`.

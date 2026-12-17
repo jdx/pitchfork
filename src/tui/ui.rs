@@ -1,6 +1,7 @@
 use crate::daemon_id::DaemonId;
 use crate::daemon_status::DaemonStatus;
 use crate::pitchfork_toml::{CronRetrigger, PitchforkToml, PitchforkTomlAuto};
+use crate::resources::{capacity_display, elapsed_display, unix_now};
 use crate::tui::app::{
     App, EditMode, FormFieldValue, PendingAction, SortColumn, StatsHistory, View,
 };
@@ -194,6 +195,7 @@ fn draw_main(f: &mut Frame, area: Rect, app: &mut App) {
         | View::ConfigFileSelect => draw_daemon_table(f, area, app),
         View::Logs => draw_logs(f, area, app),
         View::Network => draw_network(f, area, app),
+        View::Resources => draw_resources(f, area, app),
         View::Help => draw_daemon_table(f, area, app), // Help is an overlay
     }
 }
@@ -647,6 +649,145 @@ fn draw_logs(f: &mut Frame, area: Rect, app: &App) {
         };
 
         draw_log_panel(f, logs_area, app, daemon_id);
+    }
+}
+
+fn draw_resources(f: &mut Frame, area: Rect, app: &App) {
+    if let Some(err) = &app.resource_error {
+        let block = Paragraph::new(err.as_str())
+            .style(Style::default().fg(theme().red))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Resources ")
+                    .border_style(Style::default().fg(theme().red)),
+            );
+        f.render_widget(block, area);
+        return;
+    }
+
+    let Some(snapshot) = &app.resource_snapshot else {
+        let loading = Paragraph::new("Loading resource reservations...").block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Resources ")
+                .border_style(Style::default().fg(theme().muted)),
+        );
+        f.render_widget(loading, area);
+        return;
+    };
+
+    let now = unix_now();
+    let header = if snapshot.budget.is_unlimited() {
+        format!("{} — reservations do not wait", capacity_display(snapshot))
+    } else {
+        capacity_display(snapshot)
+    };
+
+    let reason_height = if snapshot.queued.is_empty() { 0 } else { 1 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(reason_height),
+        ])
+        .split(area);
+
+    let title = Paragraph::new(header)
+        .style(Style::default().fg(theme().orange).bold())
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(theme().muted)),
+        );
+    f.render_widget(title, chunks[0]);
+
+    let granted_rows = snapshot.granted.len();
+    let mut rows = Vec::new();
+    rows.push(Row::new(vec![
+        Cell::from("Running").style(Style::default().fg(theme().green).bold()),
+        Cell::from("CPU"),
+        Cell::from("MEM"),
+        Cell::from("Duration"),
+    ]));
+    for (i, r) in snapshot.granted.iter().enumerate() {
+        rows.push(resource_row(
+            r.holder.to_string(),
+            r,
+            now,
+            app.resource_selected == i,
+        ));
+    }
+    if snapshot.granted.is_empty() {
+        rows.push(Row::new(vec![Cell::from("(none)")]));
+    }
+    rows.push(Row::new(vec![
+        Cell::from("Waiting").style(Style::default().fg(theme().yellow).bold()),
+        Cell::from("CPU"),
+        Cell::from("MEM"),
+        Cell::from("Waiting"),
+    ]));
+    for (i, r) in snapshot.queued.iter().enumerate() {
+        rows.push(resource_row(
+            format!("{}. {}", i + 1, r.holder),
+            r,
+            now,
+            app.resource_selected == granted_rows + i,
+        ));
+    }
+    if snapshot.queued.is_empty() {
+        rows.push(Row::new(vec![Cell::from("(none)")]));
+    }
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(16),
+            Constraint::Length(8),
+            Constraint::Length(10),
+            Constraint::Length(10),
+        ],
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme().muted)),
+    );
+    f.render_widget(table, chunks[1]);
+
+    if let Some(reason) = snapshot.queue_reason() {
+        let line = Paragraph::new(reason).style(Style::default().fg(theme().yellow));
+        f.render_widget(line, chunks[2]);
+    }
+}
+
+fn resource_row(
+    name: String,
+    reservation: &crate::resources::ReservationInfo,
+    now: u64,
+    selected: bool,
+) -> Row<'static> {
+    let cpu = if reservation.request.cpu > 0.0 {
+        crate::resources::format_cores(reservation.request.cpu)
+    } else {
+        "-".to_string()
+    };
+    let memory = if reservation.request.memory > 0 {
+        crate::resources::format_bytes(reservation.request.memory)
+    } else {
+        "-".to_string()
+    };
+    let row = Row::new(vec![
+        Cell::from(name),
+        Cell::from(cpu),
+        Cell::from(memory),
+        Cell::from(elapsed_display(reservation.since, now)),
+    ]);
+    if selected {
+        row.style(theme().selection)
+    } else {
+        row
     }
 }
 
@@ -1375,10 +1516,10 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             "Space:toggle  Ctrl+A:all  c:clear  s:start  x:stop  Del:remove  r:restart  d:disable  e:enable"
         }
         View::Dashboard if !app.search_query.is_empty() => {
-            "/:search  q/Esc:clear  j/k:nav  Space:select  s:start  a:toggle-avail  p:ports  ?:help"
+            "/:search  q/Esc:clear  j/k:nav  Space:select  s:start  a:toggle-avail  p:ports  b:resources  ?:help"
         }
         View::Dashboard => {
-            "/:search  q/Esc:quit  j/k:nav  Space:select  s:start  a:toggle-avail  p:ports  ?:help"
+            "/:search  q/Esc:quit  j/k:nav  Space:select  s:start  a:toggle-avail  p:ports  b:resources  ?:help"
         }
         View::Logs if app.log_search_active => "Type to search  Enter:finish  Esc:clear",
         View::Logs if !app.log_search_query.is_empty() => {
@@ -1395,6 +1536,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             "/:search  q/Esc:back  j/k:nav  g/G:top/btm  r:refresh"
         }
         View::Network => "/:search  q/Esc:back  j/k:nav  g/G:top/btm  r:refresh",
+        View::Resources => "q/Esc:back  j/k:nav  g/G:top/btm  r:refresh",
         View::Help => "q/Esc/?:close",
         View::Confirm => "y/Enter:confirm  n/Esc:cancel",
         View::Details => "q/Esc/i:close",
@@ -1470,6 +1612,7 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App) {
             Style::default().fg(theme().red).bold(),
         )]),
         Line::from("  p           Show network ports view"),
+        Line::from("  b           Show resource reservations"),
         Line::from("  ?           Toggle this help"),
         Line::from("  q           Quit / Go back"),
         Line::from("  Ctrl+C      Force quit"),
@@ -1494,6 +1637,15 @@ fn draw_help_overlay(f: &mut Frame, app: &mut App) {
         Line::from("  j / k       Navigate up/down"),
         Line::from("  g / G       Go to top/bottom"),
         Line::from("  /           Search/filter processes"),
+        Line::from("  r           Refresh list"),
+        Line::from("  q / Esc     Return to dashboard"),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "Resources View",
+            Style::default().fg(theme().red).bold(),
+        )]),
+        Line::from("  j / k       Navigate up/down"),
+        Line::from("  g / G       Go to top/bottom"),
         Line::from("  r           Refresh list"),
         Line::from("  q / Esc     Return to dashboard"),
     ];
@@ -2348,10 +2500,62 @@ mod tests {
     fn clicked_rows_follow_the_scroll_offset() {
         let mut app = compact_app(20);
         app.selected = 19;
+
         let lines = render(&mut app, 10);
         let first = format!("d{:02}", app.table_offset);
         assert!(app.table_offset > 0);
         let row = usize::from(app.table_rows_area.y);
         assert!(lines[row].contains(&first), "{lines:#?}");
+    }
+
+    #[test]
+    fn resources_view_shows_holders_waiters_and_queue_reason() {
+        theme_init();
+        let mut app = App::new(NamespaceFilter::default());
+        app.compact = true;
+        app.view = View::Resources;
+        app.resource_snapshot = Some(crate::resources::ResourceSnapshot {
+            budget: crate::resources::Budget {
+                cpu: Some(14.0),
+                memory: None,
+            },
+            used: crate::resources::ResourceRequest {
+                cpu: 12.0,
+                memory: 0,
+            },
+            granted: vec![crate::resources::ReservationInfo {
+                lease: 1,
+                holder: crate::resources::Holder::Exec {
+                    pid: 11,
+                    label: "bun run test:app".to_string(),
+                    name: Some("wt2/app-tests".to_string()),
+                },
+                request: crate::resources::ResourceRequest {
+                    cpu: 12.0,
+                    memory: 0,
+                },
+                since: crate::resources::unix_now(),
+            }],
+            queued: vec![crate::resources::ReservationInfo {
+                lease: 2,
+                holder: crate::resources::Holder::Daemon(
+                    crate::daemon_id::DaemonId::try_new("app", "tests").unwrap(),
+                ),
+                request: crate::resources::ResourceRequest {
+                    cpu: 8.0,
+                    memory: 0,
+                },
+                since: crate::resources::unix_now(),
+            }],
+        });
+        let screen = render(&mut app, 16).join("\n");
+        assert!(screen.contains("CPU 12/14"), "{screen}");
+        assert!(screen.contains("wt2/app-tests (pid 11)"), "{screen}");
+        assert!(screen.contains("1. app/tests"), "{screen}");
+        assert!(
+            screen.contains("Queue: #1 needs 8 cpu, 2 available."),
+            "{screen}"
+        );
+        assert!(screen.contains("q/Esc:back"), "{screen}");
     }
 }

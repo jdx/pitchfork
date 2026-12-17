@@ -77,9 +77,10 @@ enum TaskResult {
         clears_in_flight: bool,
     },
     RefreshNetwork(Vec<listeners::Listener>),
+    RefreshResources(crate::Result<crate::resources::ResourceSnapshot>),
 }
 
-pub async fn run(namespace_filter: NamespaceFilter, compact: bool) -> Result<()> {
+pub async fn run(namespace_filter: NamespaceFilter, compact: bool, resources: bool) -> Result<()> {
     // Resolve before touching the terminal so a bad theme is reported normally.
     // Before raw mode: the background query manages the terminal mode itself.
     let tui = &settings().tui;
@@ -109,7 +110,7 @@ pub async fn run(namespace_filter: NamespaceFilter, compact: bool) -> Result<()>
     let mut terminal = Terminal::new(backend).into_diagnostic()?;
 
     // Run with cleanup guaranteed
-    let result = run_with_cleanup(&mut terminal, namespace_filter, compact).await;
+    let result = run_with_cleanup(&mut terminal, namespace_filter, compact, resources).await;
 
     // Restore terminal (always runs)
     let _ = disable_raw_mode();
@@ -130,6 +131,7 @@ async fn run_with_cleanup(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     namespace_filter: NamespaceFilter,
     compact: bool,
+    resources: bool,
 ) -> Result<()> {
     // Connect to supervisor (auto-start if needed)
     let client = Arc::new(IpcClient::connect(true).await?);
@@ -138,6 +140,10 @@ async fn run_with_cleanup(
     let mut app = App::new(namespace_filter);
     app.compact = compact || settings().tui.compact;
     app.refresh(&client).await?;
+    if resources {
+        app.view = app::View::Resources;
+        app.apply_resource_refresh(client.get_resources().await);
+    }
 
     // Run main loop
     run_app(terminal, &mut app, &client).await
@@ -386,6 +392,9 @@ async fn run_app(
                 TaskResult::RefreshNetwork(listeners) => {
                     app.apply_network_refresh(listeners);
                 }
+                TaskResult::RefreshResources(result) => {
+                    app.apply_resource_refresh(result);
+                }
             }
         }
 
@@ -464,6 +473,9 @@ async fn run_app(
                         true,
                         app.namespace_filter.clone(),
                     );
+                }
+                event::Action::RefreshResources => {
+                    spawn_resource_refresh(Arc::clone(client), tx.clone());
                 }
                 event::Action::OpenEditorNew => {
                     app.open_file_selector();
@@ -628,6 +640,7 @@ async fn run_app(
         // Auto-refresh daemon list (skip if IPC operation in flight)
         if last_refresh.elapsed() >= refresh_rate && !in_flight {
             let is_network = app.view == app::View::Network;
+            let is_resources = app.view == app::View::Resources;
             let client_ref = Arc::clone(client);
             let tx_ref = tx.clone();
             let ns_filter = app.namespace_filter.clone();
@@ -647,6 +660,10 @@ async fn run_app(
                     .unwrap_or_default();
                     let _ = tx_ref.send(TaskResult::RefreshNetwork(listeners));
                 }
+                if is_resources {
+                    let snapshot = client_ref.get_resources().await;
+                    let _ = tx_ref.send(TaskResult::RefreshResources(snapshot));
+                }
             });
             // Optimistically advance the timer so we don't spam refreshes
             last_refresh = std::time::Instant::now();
@@ -654,6 +671,16 @@ async fn run_app(
     }
 
     Ok(())
+}
+
+fn spawn_resource_refresh(
+    client: Arc<IpcClient>,
+    tx: tokio::sync::mpsc::UnboundedSender<TaskResult>,
+) {
+    tokio::spawn(async move {
+        let snapshot = client.get_resources().await;
+        let _ = tx.send(TaskResult::RefreshResources(snapshot));
+    });
 }
 
 fn spawn_refresh(

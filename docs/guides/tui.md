@@ -40,6 +40,7 @@ In a short terminal pane, such as a split next to your editor, start the table o
 
 ```bash
 pitchfork tui --compact
+pitchfork tui --compact --resources
 ```
 
 This drops the title and totals above the table and the key hints below the dashboard. The totals move into the table's border title (`Daemons — myproject · 6 running`), and `?` lists the keys. In the help view, `j` / `k` scroll.
@@ -67,6 +68,12 @@ compact = true
 - Edit existing daemon configurations
 - Delete daemons from config files
 - Validation for required fields and formats
+
+### Resources View
+
+Press `b` on the dashboard, or start with `pitchfork tui --resources`. The view covers every project sharing the supervisor, including other namespaces. It shows reserved vs free CPU and memory, who holds a reservation, who is waiting and for how long, and why the head of the queue is waiting.
+
+`pitchfork exec --name` labels a foreground command in this view and in `pitchfork resources`. Combine with `--compact` to keep the view in a short terminal pane.
 
 ### Log Viewer
 
@@ -106,6 +113,7 @@ The TUI uses familiar vim keybindings for efficient navigation.
 | `E` | Edit selected daemon config |
 | `?` | Show help |
 | `p` | Show network ports view |
+| `b` | Show resource reservations |
 | `q` / `Esc` | Quit |
 
 ### Config Editor
@@ -135,6 +143,17 @@ The TUI uses familiar vim keybindings for efficient navigation.
 | `/` | Search in logs |
 | `n` | Next search match |
 | `N` | Previous search match |
+| `q` / `Esc` | Back to dashboard |
+
+### Resources View
+
+| Key | Action |
+|-----|--------|
+| `j` / `↓` | Move down |
+| `k` / `↑` | Move up |
+| `g` | Jump to top |
+| `G` | Jump to bottom |
+| `r` | Refresh |
 | `q` / `Esc` | Back to dashboard |
 
 ## Multi-Select Operations

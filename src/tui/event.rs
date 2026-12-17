@@ -9,6 +9,7 @@ pub enum Action {
     Start(DaemonId),
     Enable(DaemonId),
     Refresh,
+    RefreshResources,
     ConfirmPending,
     // Batch actions (operate on multi-select)
     BatchStart(Vec<DaemonId>),
@@ -37,6 +38,7 @@ pub fn handle_event(app: &mut App) -> Result<Option<Action>> {
                 View::Dashboard => handle_dashboard_event(app, key.code, key.modifiers),
                 View::Logs => handle_logs_event(app, key.code, key.modifiers),
                 View::Network => handle_network_event(app, key.code, key.modifiers),
+                View::Resources => handle_resources_event(app, key.code),
                 View::Help => handle_help_event(app, key.code),
                 View::Confirm => handle_confirm_event(app, key.code),
                 View::Details => handle_details_event(app, key.code),
@@ -70,7 +72,9 @@ pub fn handle_event(app: &mut App) -> Result<Option<Action>> {
                     }
                     Ok(None)
                 }
-                View::Network | View::ConfigEditor | View::ConfigFileSelect => Ok(None),
+                View::Network | View::Resources | View::ConfigEditor | View::ConfigFileSelect => {
+                    Ok(None)
+                }
             }
         }
         _ => Ok(None),
@@ -336,6 +340,12 @@ fn handle_dashboard_event(
             app.prev_view = View::Dashboard;
             Ok(None)
         }
+        // Resource reservations view
+        KeyCode::Char('b') => {
+            app.view = View::Resources;
+            app.prev_view = View::Dashboard;
+            Ok(Some(Action::RefreshResources))
+        }
         _ => Ok(None),
     }
 }
@@ -486,6 +496,40 @@ fn handle_log_search_input(app: &mut App, key: KeyCode) -> Result<Option<Action>
             app.log_search_push(c);
             Ok(None)
         }
+        _ => Ok(None),
+    }
+}
+
+fn handle_resources_event(app: &mut App, key: KeyCode) -> Result<Option<Action>> {
+    let total = app.resource_row_count();
+    match key {
+        KeyCode::Char('q') | KeyCode::Esc => {
+            app.back_to_dashboard();
+            Ok(None)
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            if total > 0 && app.resource_selected < total - 1 {
+                app.resource_selected += 1;
+            }
+            Ok(None)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if app.resource_selected > 0 {
+                app.resource_selected -= 1;
+            }
+            Ok(None)
+        }
+        KeyCode::Char('g') => {
+            app.resource_selected = 0;
+            Ok(None)
+        }
+        KeyCode::Char('G') => {
+            if total > 0 {
+                app.resource_selected = total - 1;
+            }
+            Ok(None)
+        }
+        KeyCode::Char('r') => Ok(Some(Action::RefreshResources)),
         _ => Ok(None),
     }
 }

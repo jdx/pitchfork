@@ -11,6 +11,7 @@ use crate::pitchfork_toml::{
     RunCommand, namespace_from_path,
 };
 use crate::procs::{PROCS, ProcessStats};
+use crate::resources::ResourceSnapshot;
 use crate::settings::settings;
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -87,6 +88,7 @@ pub enum View {
     Dashboard,
     Logs,
     Network,
+    Resources,
     Help,
     Confirm,
     Details,
@@ -1170,6 +1172,10 @@ pub struct App {
     pub editor_state: Option<EditorState>,
     // Config file selector state
     pub file_selector: Option<ConfigFileSelector>,
+    // Resource reservations view
+    pub resource_snapshot: Option<ResourceSnapshot>,
+    pub resource_selected: usize,
+    pub resource_error: Option<String>,
     // Network view state
     pub network_listeners: Vec<Listener>,
     pub network_search_query: String,
@@ -1228,6 +1234,9 @@ impl App {
             show_available: true, // Show available daemons by default
             editor_state: None,
             file_selector: None,
+            resource_snapshot: None,
+            resource_selected: 0,
+            resource_error: None,
             network_listeners: Vec::new(),
             network_search_query: String::new(),
             network_search_active: false,
@@ -1564,6 +1573,31 @@ impl App {
     }
 
     /// Apply network listener data fetched by a background task.
+    pub fn apply_resource_refresh(&mut self, result: crate::Result<ResourceSnapshot>) {
+        match result {
+            Ok(snapshot) => {
+                let count = snapshot.granted.len() + snapshot.queued.len();
+                if count == 0 {
+                    self.resource_selected = 0;
+                } else if self.resource_selected >= count {
+                    self.resource_selected = count - 1;
+                }
+                self.resource_snapshot = Some(snapshot);
+                self.resource_error = None;
+            }
+            Err(e) => {
+                self.resource_error = Some(e.to_string());
+            }
+        }
+    }
+
+    pub fn resource_row_count(&self) -> usize {
+        self.resource_snapshot
+            .as_ref()
+            .map(|s| s.granted.len() + s.queued.len())
+            .unwrap_or(0)
+    }
+
     pub fn apply_network_refresh(&mut self, listeners: Vec<Listener>) {
         self.network_listeners = listeners;
 

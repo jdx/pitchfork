@@ -409,6 +409,8 @@ Examples:
                                   Wait for 8 free cores, then run the tests
     pitchfork exec --cpu 4 --memory 8GB -- cargo build
                                   Reserve both cores and memory
+    pitchfork exec --name wt2/app-tests --cpu 8 -- bun run test:app
+                                  Reserve under a name shown by pitchfork resources
     pitchfork resources           Show the budget and who holds it
 """#
     flag --cpu help="CPU cores to reserve (e.g. 8, 0.5)" {
@@ -418,6 +420,9 @@ Examples:
         arg <MEMORY>
     }
     flag "-q --quiet" help="Do not report waiting for resources on stderr"
+    flag --name help="Name shown in `pitchfork resources` and the TUI instead of the command line" {
+        arg <NAME>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[COMMAND]..." help="Command and arguments to run (after --)" double_dash=required
 }
@@ -970,6 +975,7 @@ Show the resource budget and who holds or waits for it
 Lists the supervisor's budget (`settings.supervisor.resources`), what is
 reserved from it, the daemons and `pitchfork exec` commands holding
 reservations, and those waiting in the order they will be admitted.
+Times are how long each reservation has been held or waiting.
 
 Example:
 
@@ -979,11 +985,13 @@ Output:
 
     Budget: 14 cpu, 48.0 GB memory
     In use: 10 cpu, 8.0 GB memory
+    Free: 4 cpu, 40.0 GB memory
 
     Holding:
-      app/tests                       10 cpu, 8.0 GB memory  since 14:02:11
+      app/tests                       10 cpu, 8.0 GB memory  01:23:45
     Waiting:
-      1. exec bun run test (pid 4242) 8 cpu                  since 14:03:40
+      1. exec bun run test (pid 4242) 8 cpu                  01:12
+    Queue: #1 needs 8 cpu, 4 available.
 """#
     flag --json help="Output in JSON format"
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -1415,6 +1423,7 @@ Example:
                                     Show only daemons in the 'frontend' namespace
     pitchfork tui --project         Show only the current project's daemons
     pitchfork tui --compact         Fit more daemons into a short terminal pane
+    pitchfork tui --resources       Open the live resource reservations view
 """#
     flag --namespace help="Only show daemons in this namespace (repeatable for OR logic)" var=#true {
         arg <NAMESPACE>
@@ -1431,6 +1440,13 @@ The namespace is resolved from the current directory the same way short daemon I
 Start the table on the first row, for short terminal panes
 
 Drops the title and totals above the table and the key hints below the dashboard. The totals move into the table's border title, and `?` lists the keys. Set `tui.compact` to make this the default.
+"""#
+    }
+    flag --resources help="Open on the resource reservations view" {
+        long_help #"""
+Open on the resource reservations view
+
+Shows the machine-wide CPU and memory budget, who holds a reservation, and who is waiting. Same view as `b` on the dashboard. Combine with `--compact` for a short terminal pane.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true

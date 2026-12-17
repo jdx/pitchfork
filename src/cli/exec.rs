@@ -27,6 +27,8 @@ Examples:
                                   Wait for 8 free cores, then run the tests
     pitchfork exec --cpu 4 --memory 8GB -- cargo build
                                   Reserve both cores and memory
+    pitchfork exec --name wt2/app-tests --cpu 8 -- bun run test:app
+                                  Reserve under a name shown by pitchfork resources
     pitchfork resources           Show the budget and who holds it"
 )]
 pub struct Exec {
@@ -39,6 +41,9 @@ pub struct Exec {
     /// Do not report waiting for resources on stderr
     #[usage(short, long)]
     quiet: bool,
+    /// Name shown in `pitchfork resources` and the TUI instead of the command line
+    #[usage(long)]
+    name: Option<String>,
     /// Command and arguments to run (after --)
     #[usage(double_dash = "required")]
     command: Vec<String>,
@@ -101,6 +106,15 @@ impl Exec {
     async fn reserve(&self, ipc: &IpcClient, request: ResourceRequest) -> Result<Option<u64>> {
         let pid = std::process::id();
         let label = shell_words::join(&self.command);
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        if self.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
+            bail!("--name must not be empty");
+        }
         let mut lease = None;
         let mut reported_ahead = None;
         // One listener for the whole wait, the pauses between requests
@@ -109,7 +123,7 @@ impl Exec {
         let interrupted = tokio::signal::ctrl_c();
         tokio::pin!(interrupted);
         loop {
-            let ask = ipc.acquire_resources(lease, pid, label.clone(), request);
+            let ask = ipc.acquire_resources(lease, pid, label.clone(), name.clone(), request);
             // Biased, interrupt first: when it and the answer are both
             // ready, the interrupt wins and the command does not start.
             let answer = tokio::select! {
@@ -270,6 +284,7 @@ mod tests {
             cpu,
             memory: memory.map(str::to_string),
             quiet: false,
+            name: None,
             command: vec!["true".to_string()],
         }
     }
