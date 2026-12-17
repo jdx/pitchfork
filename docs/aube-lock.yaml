@@ -13,7 +13,7 @@ importers:
         version: 2.6.2
       marked:
         specifier: ^18.0.0
-        version: 18.4.1
+        version: 18.4.2
       sharp:
         specifier: ^0.35.4
         version: 0.35.6
@@ -22,12 +22,12 @@ importers:
         version: 1.9.1
       vitepress:
         specifier: ^1.5.0
-        version: 1.6.4(@algolia/client-search@5.67.0)(postcss@8.5.35)(search-insights@2.17.3)
+        version: 1.6.4(@algolia/client-search@5.68.0)(postcss@8.5.35)(search-insights@2.17.3)
 
 packages:
 
-  '@algolia/abtesting@1.33.0':
-    resolution: {integrity: sha512-81yiwtzZ7XxXegwPct9fudBPQwU1wJrKrKa+P1RPVtAQPzQBra/MT4etg4hsFtBR1NJ5k4go5iNZC1su8CScxQ==}
+  '@algolia/abtesting@1.34.0':
+    resolution: {integrity: sha512-WAYJ70l3zp5G/GOcvQIMcCehLrFmMP6v3D2lbf+Ha28ZfWw/c9CwovW8HHiS3dSdEbTVRwNmkB+ZJzqEvAWkNA==}
     engines: {node: '>= 14.0.0'}
 
   '@algolia/autocomplete-core@1.17.7':
@@ -50,73 +50,73 @@ packages:
       '@algolia/client-search': '>= 4.9.1 < 6'
       algoliasearch: '>= 4.9.1 < 6'
 
-  '@algolia/client-abtesting@5.67.0':
-    resolution: {integrity: sha512-tnk5BQ5WcalYhs23DSXjJ/bZElehuQ8zVOJEjv94VmtGJlfCW7wFWiv8Drvk3RSyM2UhGxZ5MBkYcsF2VbUI+g==}
+  '@algolia/client-abtesting@5.68.0':
+    resolution: {integrity: sha512-NeqC+pnImECl5G0pJ4K1Ya61ALl5eBbvBnmn4S3QPUJrmY2VRYlTSYQ0oEw7Z/iuaNi14beRVBcabDe8qzZd+A==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/client-analytics@5.67.0':
-    resolution: {integrity: sha512-mG73sF2jXdLpgnWfkUAs71YLVFuyZ29kFcJ/9wK1rsbcNmWMd/BJWNXw3EHO3alM55fXFl5ncnxbCraEQNSzkQ==}
+  '@algolia/client-analytics@5.68.0':
+    resolution: {integrity: sha512-LARj4Xpp4yhsVmIeWvCKLnaGQawrid4xrTDtIPk1HV8pmq3R7U4uwaUuTU5awcaUJ0u7vF23RyV3gxn2om5NzQ==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/client-common@5.67.0':
-    resolution: {integrity: sha512-DBaGnpsk9LvqAioiv5lPEgc2l88fNuNpPP++LH/igfWevpBGJoebptvzrUXo5Ng/GQ1rUP/OWgw/FcQ33fbpcA==}
+  '@algolia/client-common@5.68.0':
+    resolution: {integrity: sha512-VtowrtGGnEG4xRQ/qPvNBmBJBNHq4GIHW4nwWBEylcCiiX5bBfy+Mp38DMYcEeCpW146FUPibGhla1UXRTAZkQ==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/client-insights@5.67.0':
-    resolution: {integrity: sha512-vZiNnammhAXRTl/rMKBN+Vf+KFbgfMa3d9yKlvYOsJ9wqYSz1dM2iOVCJd105GL1mgfwCUr0b4wtgNDdnMgEew==}
+  '@algolia/client-insights@5.68.0':
+    resolution: {integrity: sha512-0GPZBwC/iWFFYXbE22SzIvUMdwYgN6k4aIGQoF6lLlD+m73TnvTDZPEuwgdqsFkAMN+e/3vNsZeuRzGarjHq8Q==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/client-personalization@5.67.0':
-    resolution: {integrity: sha512-Co2gw8ECETHZ1FwM2BOH6NwYei9nG4hc6iWaykF7tyi5y6ZFE+sXvt+esOUej8TFMbfw/LFi83+nM2OauVOsuQ==}
+  '@algolia/client-personalization@5.68.0':
+    resolution: {integrity: sha512-fe1BECr0+jE27mVu24KLsFkF5+WgS2hm1pzyHQiabaSUOiYs7ternWPGFbgnk6e6vND5WJ2LxL8cPPrSCHKvtQ==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/client-query-suggestions@5.67.0':
-    resolution: {integrity: sha512-/I2zTx97ik5Curp1xmKzC9k3GSU9p9d7ugAQ50eK/ATdHtLNOu11xdBZoOvi7Kw2IkUHJnbknoIH1okD7QHhaQ==}
+  '@algolia/client-query-suggestions@5.68.0':
+    resolution: {integrity: sha512-tt4YBB9MgqHSfYiID6Baxa51f50iQNG9ryMdAa6BxCMHA4+s3sgi/KVJM5UeEuF1aubtM3XwhB0lY9zPo9kuVw==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/client-search@5.67.0':
-    resolution: {integrity: sha512-u0+T5I/CtGcjvQtxbbHCdGzANXSenaQ7WH4f7crGxEAE0bn+YQxvg9XTSHG6G/WBNoLPif3LgN6NINn5iqvelQ==}
+  '@algolia/client-search@5.68.0':
+    resolution: {integrity: sha512-uJ2kfSIGW2PpWiWpC4qd5n8FUVtWvJRt/GlJD9z3Wz4WLDVA7Xr1wopQgBLDaMRBZZ8jTkrUKj2qbIKEjbsvVA==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/ingestion@1.67.0':
-    resolution: {integrity: sha512-ryOxcE5Zu29kA4WjMUa81ZQG4Knz4a0Vosxco+Yfd2wWJ24prh0G1HmgQIUfE5wGUizBpXskaj2Lh8ADOoFsPQ==}
+  '@algolia/ingestion@1.68.0':
+    resolution: {integrity: sha512-xPJ2Mfpix7o7JDE3DqM0b1CSNUsugbzAA3Oh9tuWFAZXdczr1J+7+LQ6rmDMBXDtmcnDJ53OoCC0eTo/uApcug==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/monitoring@1.67.0':
-    resolution: {integrity: sha512-Z/vMk7Rkt1xEzeYPFhK4xBKB0pdfO/7MMWxnUHqi3RDWynTY8/AL6Y+Iq4YtMU/5qnxkNpqP8oV8bD0GG/zYJA==}
+  '@algolia/monitoring@1.68.0':
+    resolution: {integrity: sha512-W1XpDAzOa7E7qQkFVf0JGLjW1VzMJgT2N30oB1O47jIvS0kbsW9wYrChW2R9HowIPRJolNFKWW+pQRnsw6Kufg==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/recommend@5.67.0':
-    resolution: {integrity: sha512-O9yBtj7sb1Juh6pK4PUQQFF+57p4DeJ5Tm6OpApeBYs51uMstXGr/Z0hWpyxIXARA3TARfb3isThD6CedjVvFQ==}
+  '@algolia/recommend@5.68.0':
+    resolution: {integrity: sha512-GMDmnPinErpETS1Hfi0/RyM6Cfuh3B+g0VSXV1F5zkVtmML6DVdndIZs3nD8XlSXgsIi4YTu/WCw/Svhw+a6lA==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/requester-browser-xhr@5.67.0':
-    resolution: {integrity: sha512-i5RGzvCwegGoh+MGtA1fBvzjtVhyP/illfwMjVOmEHheoxi6OLA7T6B7TjzJwXdomUBExqtycvY2Rmy0nlEehg==}
+  '@algolia/requester-browser-xhr@5.68.0':
+    resolution: {integrity: sha512-X3OgUn/nE/lI6he139mDN3qhTb/o/NB3y5Iw551h2v89AI9NKuFwMq6PB9SlUtpHxCRY/uHW9cVh02BUxetCig==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/requester-fetch@5.67.0':
-    resolution: {integrity: sha512-4BO+J4g9T6PBp8n0xR+8j91UnDEvPBc+yPeVlfFncXIptX5KAver+OZJxHKy2YXwqtGgNiWy6V2EJNkatv5kVw==}
+  '@algolia/requester-fetch@5.68.0':
+    resolution: {integrity: sha512-5unSrtKT4Nm4eYAOhb0LHIjbIxscQcu/bLwuZXHj1zi3tP3PqGDnCeJK1Es6Xpl5awf/j5EZEU5LxP7aXenIVA==}
     engines: {node: '>= 14.0.0'}
 
-  '@algolia/requester-node-http@5.67.0':
-    resolution: {integrity: sha512-L2/WJasQ+7ypioVOW8Y33cff+gtxiJaZEgzW8M4602qAUFwzIiuolzVv157mU1JToKMVLRzP9La3Kbb11xOqUg==}
+  '@algolia/requester-node-http@5.68.0':
+    resolution: {integrity: sha512-snOYQEV3H6J0CRcrIFXwMeDs+KhlCV8zBAW4bcupCE+JpxqaOE6OhGPQP4Q+xUH3sv7Gv5ZfMnJR0bfmmAtgrA==}
     engines: {node: '>= 14.0.0'}
 
-  '@babel/helper-string-parser@7.29.17':
-    resolution: {integrity: sha512-iY5lvqFhfgMXp4o4zWads4NvQZXizBxzCoADPOgFMcMwk1XefAdBJbc9i1y94aflY57lokjOjRTa3AOOW9R7BQ==}
+  '@babel/helper-string-parser@7.29.20':
+    resolution: {integrity: sha512-sPRQqeKNPZPktD7DhGmytVyH0Ay2SSAMww5db18ElaHSYjeQAJU6sDteBQSNRK9lJyOMPReVD5AzsFDAE2vhew==}
     engines: {node: '>=6.9.0'}
 
-  '@babel/helper-validator-identifier@7.29.17':
-    resolution: {integrity: sha512-AG+olLB+teKhkQ2WYJeaZqJwNLjtWTz1waQIP/tEYITzVzpdHLP7IXx2c/bH2JTsNCgvWlkqdCv91xcb8lul8Q==}
+  '@babel/helper-validator-identifier@7.29.20':
+    resolution: {integrity: sha512-k1kpe/n+l8pQW3pgxjRZQbnesfk1DSQpVV7pQ98VEe0EtK4LD79cFg576z6epzA/5WsKv5Gm866TD2tkH2+kvA==}
     engines: {node: '>=6.9.0'}
 
-  '@babel/parser@7.29.19':
-    resolution: {integrity: sha512-zLFoY8ICIT25yZLAN+y6TwE6B2tCqS0N68EKlsIIaF+7l2uYt10aytozcrz8rd3NIyYSJmDPw1cGmsHj0ePprg==}
+  '@babel/parser@7.29.20':
+    resolution: {integrity: sha512-hp/uLQa2Si2A8J2gOh0q6rWHuJq3krhqPS9NiTUKj4VNZrnvNd+Dicy+Ot0uJTVKc63XLZnny0Rg9KdUZLvHKQ==}
     engines: {node: '>=6.0.0'}
     hasBin: true
 
-  '@babel/types@7.29.18':
-    resolution: {integrity: sha512-mE7CnaDw8d6YZeACu9N6OVAI/XJ0G4QmWGBfQ0jC+1UOvZheAwPeygLhDZ1sCce9lR4q/NuCfa4r6Jqs86Mgcg==}
+  '@babel/types@7.29.20':
+    resolution: {integrity: sha512-Ba/6lOf3owPUZdMZL2e28M8VRCJ9MTC8Kni0sIdTAneihvp+frPRIuVDBMktmpx2Wpk74ZH7OYQ+SZq+KN58Kg==}
     engines: {node: '>=6.9.0'}
 
   '@docsearch/css@3.8.2':
@@ -534,146 +534,146 @@ packages:
     resolution: {integrity: sha512-xBaJish5OeGmniDj9cW5PRa/PtmuVU3ziqrbr5xJj901ZDN4TosrVaNZpEiLZAxdfnhAe7uQ7QFWfjPe9d9K2Q==}
     engines: {node: '>= 10'}
 
-  '@rollup/rollup-android-arm-eabi@4.71.0':
-    resolution: {integrity: sha512-/o11tu1olB3S19Qa7gB3lBCxBDgIAftYh1B1xenF0U9yyOKPxnyDhKLnIFFfukovL4v+mgeERFgXngDwfJBrUw==}
+  '@rollup/rollup-android-arm-eabi@4.71.1':
+    resolution: {integrity: sha512-fjrqCsxCK3mDnavo+hryrEbNpQFq2OzxPdYRPbJMnZ6462VKyv2Y+z8fWh/CZq+ET/vFmluDCRn8qkxt3ZpPUQ==}
     cpu: [arm]
     os: [android]
 
-  '@rollup/rollup-android-arm64@4.71.0':
-    resolution: {integrity: sha512-z0FBLOpHvKvjGbEBo6L2Z2/muLUxzCdthJe0L8Gzy8U9Fj7Epifal5w7aKkQ4VaWFm1MDWvD+D17vd0kTAMqEQ==}
+  '@rollup/rollup-android-arm64@4.71.1':
+    resolution: {integrity: sha512-iKhyIycmVFTY0brmT7Ht/LzO4yUQQdKowWI7CXpjGXX4RmD7NpifO158LbEneDuOKVnjXCxbBahuNV/CG+oAdg==}
     cpu: [arm64]
     os: [android]
 
-  '@rollup/rollup-android-x64@4.71.0':
-    resolution: {integrity: sha512-O6CMrN6SWCC1SgdfEMaBWLH/7o0B9Q9qfkqULvm9eiRFJcV8mv0+MXh6o6yWAKFxHXOtwTc7X9yn3m/Z/7PmCA==}
+  '@rollup/rollup-android-x64@4.71.1':
+    resolution: {integrity: sha512-73+KsBIRg5Q7C8G88LV4kyj5ZNKBa7iUim2/GwcsH3rCUIlDQSORU9DfPvjx2NZhVB1fQBoTxrVOUigS3jcjiQ==}
     cpu: [x64]
     os: [android]
 
-  '@rollup/rollup-darwin-arm64@4.71.0':
-    resolution: {integrity: sha512-t9FgScqkvztmhSR/Xh7VJt7NNBYNUa/WsrTbUtleUtic+3HDDE3Wphhb3ITEDjZoCMdPS9WW79HZlyyeGmSUsQ==}
+  '@rollup/rollup-darwin-arm64@4.71.1':
+    resolution: {integrity: sha512-FHyAoBKingANmbD/b0Wjq9MxK4oy3x2j/0ewMthgyG06A44gb7h+BZIVw34hmSvlJdmjxYUWgHfqYSSzw6fqRQ==}
     cpu: [arm64]
     os: [darwin]
 
-  '@rollup/rollup-darwin-x64@4.71.0':
-    resolution: {integrity: sha512-ZbgLtkqI953xkDoIUxsPCADcI6DU7uC/zULd6YW2zokpv1TN63wYOxfDu8ewSGhi5P25GzbnVHEES/YK04nQ9Q==}
+  '@rollup/rollup-darwin-x64@4.71.1':
+    resolution: {integrity: sha512-wliuy7lnWh/x108qibnsa/5uRLKSFUhglV9AKMl8yHCzTpINbj95QjfJXSzsWhrTQQj8mA82lBRukQazRxv3mA==}
     cpu: [x64]
     os: [darwin]
 
-  '@rollup/rollup-freebsd-arm64@4.71.0':
-    resolution: {integrity: sha512-gEaei1SIGmurUoKhS7jSdWVJ5WW2nIVrxT7M1B/2ud7+bDvhdFIV6KyTlGDHfOlFjiD/KzcGkR1fD9EdM6XcLQ==}
+  '@rollup/rollup-freebsd-arm64@4.71.1':
+    resolution: {integrity: sha512-/xJZcBAzP+H60LJ4OjZDvsGUoPsDvGgLsabetXTxyiE7uyPSFEM58A0wCQVIWCBL3093xqQ3WQ+m0tVl4PvdrA==}
     cpu: [arm64]
     os: [freebsd]
 
-  '@rollup/rollup-freebsd-x64@4.71.0':
-    resolution: {integrity: sha512-fcciCrMyU3jAJTe5Pl57LP9F42d/e9CKVwgTa9GSJetGtC90q9g9rxYH32Mz72kQh40WgnuuQW+uqCOxERPJ6Q==}
+  '@rollup/rollup-freebsd-x64@4.71.1':
+    resolution: {integrity: sha512-NteDe2ZJQTNr9zGYnHn/RleLshjjlMp0/aaz9T7PTAl3KnDRx42iSXWqRZrDwJds05y9W3XnaqDii8sox/GAVQ==}
     cpu: [x64]
     os: [freebsd]
 
-  '@rollup/rollup-linux-arm-gnueabihf@4.71.0':
-    resolution: {integrity: sha512-lxaWiLKXNj/p8VGJ9eCG4LIpJ173q/VwFeRSCs5PzdoXhvmZnwChsNW42Kg+iRQBhlM1+IpnHU/X+w5i6mnsfQ==}
+  '@rollup/rollup-linux-arm-gnueabihf@4.71.1':
+    resolution: {integrity: sha512-b3Ac6ceH7MONNLygO0hFACEfm+t4hfquu3Qo9i+Bq34l0Gg1zffBdcut639wx4UhISLnzr+wAN3BmmsWSJcYXw==}
     cpu: [arm]
     os: [linux]
     libc: [glibc]
 
-  '@rollup/rollup-linux-arm-musleabihf@4.71.0':
-    resolution: {integrity: sha512-8V3OzQ3kacAp7XF2bXx+y2x+iOtLsHFWBsnVtrZSs7V90j7cZIzuc/ylkqog0QD4OOAWwHbUpwKjYx4SGlYflw==}
+  '@rollup/rollup-linux-arm-musleabihf@4.71.1':
+    resolution: {integrity: sha512-ehe7bdOI3lF+t0A1MBfKmfJeB1MsA/+iu7NIGwijFRxfXHD018sfnpTSczhlejfeD5gor40jmgxveBdoaXxL4w==}
     cpu: [arm]
     os: [linux]
     libc: [musl]
 
-  '@rollup/rollup-linux-arm64-gnu@4.71.0':
-    resolution: {integrity: sha512-VnrO2laSx0pT2nuE9dJgjF5e5cKIIIDC3dcCyLJaxI066On99l3YxW40qY7t7w/QgHRKjdCNMig6010TKSMP0A==}
+  '@rollup/rollup-linux-arm64-gnu@4.71.1':
+    resolution: {integrity: sha512-6Iwen4xKerrzWHUwwyxIERx8YiPce3KXD0buLNrhyx+ErEFBXS7B/c3sMA5q6C2LBy+Qh3G7SgN7wbWgN5QiOQ==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@rollup/rollup-linux-arm64-musl@4.71.0':
-    resolution: {integrity: sha512-hku/BFEPlW/hjUA3jtmamDiwOU6eBtHnSMFyv8cNIod/bdB57wNa9Eth9peAVwGoSpcHttGudC41usEhDw8HPA==}
+  '@rollup/rollup-linux-arm64-musl@4.71.1':
+    resolution: {integrity: sha512-NA+pAfbiFwYlME7qE/BHKWht7/y3wCxpkwSmiJ5OW2+Ofux2hY0smWbSye42Dby8CggXHIDzghUfcI3cvjtSbg==}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@rollup/rollup-linux-loong64-gnu@4.71.0':
-    resolution: {integrity: sha512-377T6bl43FmAd8hO6p5Ed/0HcMcBR6AKA13zV/r3cq/Kt16m4gYCpKXlv8NeoE6X0XjAObO846IjEUENMbNKuA==}
+  '@rollup/rollup-linux-loong64-gnu@4.71.1':
+    resolution: {integrity: sha512-uJxkfNn9TprNzxdvn1E/0oaYzpAkeu9EfIGK6wsAiZj13Xc0neV3/pyBfGkXfF/Ay+le7qBjfhSMVk/V15X9Xw==}
     cpu: [loong64]
     os: [linux]
     libc: [glibc]
 
-  '@rollup/rollup-linux-loong64-musl@4.71.0':
-    resolution: {integrity: sha512-FD/TT6OJyZ+cl/sZjCi5s0tF7dlyfWc/Swl19L1zB6e8DL2d9CzOXrl4IcFB2uaobzRQNZVbGD5nwGig9fu/UA==}
+  '@rollup/rollup-linux-loong64-musl@4.71.1':
+    resolution: {integrity: sha512-Tzs+MKtKCwKcHLw1Sd3iRJxK3Lb2dqjbkhA2BPvTjph/UvRBhUwqOjo3hzLxT7j2gh87f1G72JGP0kD6x4KH6w==}
     cpu: [loong64]
     os: [linux]
     libc: [musl]
 
-  '@rollup/rollup-linux-ppc64-gnu@4.71.0':
-    resolution: {integrity: sha512-mg0x9GiB9SohpRf58zBIFD6aSUiIn7XINKOQ5Odb2wgDUPy0Fgn77f8IXn0oJuqQ7u2adr2pgWKUqKA/2rvWWA==}
+  '@rollup/rollup-linux-ppc64-gnu@4.71.1':
+    resolution: {integrity: sha512-b8RrQWKF917qd6tiViqEiIJcEEKHKEoHhaErAwgCdyifYRmAZLG/FWyYGyTas0h6Q1lrU1OuSXqQLL1AzY544g==}
     cpu: [ppc64]
     os: [linux]
     libc: [glibc]
 
-  '@rollup/rollup-linux-ppc64-musl@4.71.0':
-    resolution: {integrity: sha512-SreaZc/GiQCuEeOBY8bS8JYa/v0FRinuapFcI/7fochQecL/zF1Obw3JJerlDHSDSUA0xodbNi5oUC167ncxZw==}
+  '@rollup/rollup-linux-ppc64-musl@4.71.1':
+    resolution: {integrity: sha512-VVndaQZhb1ZSOuh/GeHqyRVJJ+ThYkLfY+drKgOuN6cMo1HTBcbLp5o5QiOXcIA87OpcHqqSLJjhOwKXaDSPVw==}
     cpu: [ppc64]
     os: [linux]
     libc: [musl]
 
-  '@rollup/rollup-linux-riscv64-gnu@4.71.0':
-    resolution: {integrity: sha512-/VBptN6fq3JhHZN8kN2AQkGQqBxlpSYPPAqcifhfJwhaukUm/r3ZfJmXuj1SORjB/URX0j8LROlsFtVjZcXFzA==}
+  '@rollup/rollup-linux-riscv64-gnu@4.71.1':
+    resolution: {integrity: sha512-LehnrnI6x2L3afZPZltECU5TBDLR8SDqJ9HcgC2C9dsdDUZsaQUhcMiihSt0c13NLSmhStgA7ENT/jn1nMG8Kw==}
     cpu: [riscv64]
     os: [linux]
     libc: [glibc]
 
-  '@rollup/rollup-linux-riscv64-musl@4.71.0':
-    resolution: {integrity: sha512-f3vBodq7dSFApS00e26SXFaUnguT0VY10A1Fj70kUddXCH68TdQJ0xQVu15qkxt5/9aI/jNiNHBwW/lWlfCvuA==}
+  '@rollup/rollup-linux-riscv64-musl@4.71.1':
+    resolution: {integrity: sha512-20fj2AMKQkY20lD4aS12UndiHHAoruJLRPzeGWAOjXWC7OAMNpXkC3Q1bX9vc2KaoHY7z9URHY0lahp5PEGBTg==}
     cpu: [riscv64]
     os: [linux]
     libc: [musl]
 
-  '@rollup/rollup-linux-s390x-gnu@4.71.0':
-    resolution: {integrity: sha512-P2bfkI3XYtKgy6eGuOYO752lCQegf4Q7XB4aQ9xeanm2loq/zkqX4mv9DBRSWxsTN9+AaNZMh5f86ST8uiWysA==}
+  '@rollup/rollup-linux-s390x-gnu@4.71.1':
+    resolution: {integrity: sha512-HyuWTKxamkXkIsl3tubGd+lrxr3popiJ3v96hYBCHLPTbwGymjVD4d/TC5I6K61R9nxX74L92heFu0lub0s6uA==}
     cpu: [s390x]
     os: [linux]
     libc: [glibc]
 
-  '@rollup/rollup-linux-x64-gnu@4.71.0':
-    resolution: {integrity: sha512-Y3yEqIAo53y1Qgg/r94kBSVxIfbBwS/sGbnJ+sOS0yk75td9nLxASu0b78zUnhCrB3QlnjWOci+DqtMj/MbGYQ==}
+  '@rollup/rollup-linux-x64-gnu@4.71.1':
+    resolution: {integrity: sha512-fY3Xg/5OXMbBVGsVkXfHE5qrVeKOFX02+VXhrU0mYXO2583c4cXYaXYpFLuhNFmuXt2xjff074Vwptb3SrojVg==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@rollup/rollup-linux-x64-musl@4.71.0':
-    resolution: {integrity: sha512-nTkdV047MBqdEBdAVo/ettrNvhNMNf9IZnYOtuVTENKkgCwmLlWa9ZK4uo3gO90ge0IEksqUQ4JduL/QngV49Q==}
+  '@rollup/rollup-linux-x64-musl@4.71.1':
+    resolution: {integrity: sha512-XnU6zgMUGg/Wz17ByU7nvBv2ZZ+ckf4dbjlNHf6VoQGOq/B3/w27KOCE9tAHNdnmV79YnfNpxQc1f8bq34k3Ow==}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@rollup/rollup-openbsd-x64@4.71.0':
-    resolution: {integrity: sha512-hslmeUczSzN+3C6yVb9rq963aKcfx2sVF6x1bkBl9nsNye8sNJ8gcC5jGq/L7YwSS7YODx6V7qNEyH87/5hO0Q==}
+  '@rollup/rollup-openbsd-x64@4.71.1':
+    resolution: {integrity: sha512-zXNu7ZFZpjvGblDH2urAm9Ued6wgY7lULgJ6iQQXljIuT96MkR7aouORtKhq873VWoNwzEMfIA3l2aD9fKSJPQ==}
     cpu: [x64]
     os: [openbsd]
 
-  '@rollup/rollup-openharmony-arm64@4.71.0':
-    resolution: {integrity: sha512-jfIX1Ihs0Q/uWdjYMQ7G4aDs2cSOZOBrIxmBBJaD9deOjYEooh8+hu+lvQcKaO161J1N9666xHldhvx0gaVkXQ==}
+  '@rollup/rollup-openharmony-arm64@4.71.1':
+    resolution: {integrity: sha512-qOCv9tnXy1SMLkojF1h4hLTZB02CorS3mKzN+a7/q5g7iqZBdVTXzlDk/6yPzvJdaMmamRGLnc+O5kx9ulmcPQ==}
     cpu: [arm64]
     os: [openharmony]
 
-  '@rollup/rollup-win32-arm64-msvc@4.71.0':
-    resolution: {integrity: sha512-zbiqbsQeyx2/rQyAlDuUHhufgsKLqpVm5BX3TbeJtpJ2VXTh43QknPlkuS0Id4zg11CeIar5zKmdAoOlSxVRHA==}
+  '@rollup/rollup-win32-arm64-msvc@4.71.1':
+    resolution: {integrity: sha512-VDXSfAHbFtFCVAUSxktlj5fjQEjoEfyp4+waR1t/AGV71hJrm/EFT2q2GwExhS7MZ7nFljMPZnld/WBTKBXePQ==}
     cpu: [arm64]
     os: [win32]
 
-  '@rollup/rollup-win32-ia32-msvc@4.71.0':
-    resolution: {integrity: sha512-knjqNuUZOJ/RjX4raUTAOr2Df04a+uxYpHLu4npqR/C1MDN4/04Wwj9OXwKFkR3nmseSmUMXzgDr+KQe34szig==}
+  '@rollup/rollup-win32-ia32-msvc@4.71.1':
+    resolution: {integrity: sha512-auU34+gvKT+xKM3Z82q3wpBgQwVsD+XGKt7A66tuLZ126vcmrEDHEKK8ml3OOTGai9bnuqcg8z2jngv9e9nSHw==}
     cpu: [ia32]
     os: [win32]
 
-  '@rollup/rollup-win32-x64-gnu@4.71.0':
-    resolution: {integrity: sha512-cY7TocVG/oV/IyYk2uq/UPbnpXgxDH5D8PaEI5K2IMi1JBoh6di+MrC1jofh8ysUKU/1cAWXbpeSaUq4z/AGyQ==}
+  '@rollup/rollup-win32-x64-gnu@4.71.1':
+    resolution: {integrity: sha512-1/uH2o6WnCEvlNDy58H1bxR6MCFECfBxKPTenBgnVoG5EhC15xjsRYiDri+lnZXdxLMNJ2pSEDH85tML5S9WAA==}
     cpu: [x64]
     os: [win32]
 
-  '@rollup/rollup-win32-x64-msvc@4.71.0':
-    resolution: {integrity: sha512-iJMO9SnbBXsasVVjZtHBAF6w+zEVKgJCUXqygaJrhrxzCDhQ1fqFXfhMFxOF9lep3x/OOWYFqZ2GcmsM920pUQ==}
+  '@rollup/rollup-win32-x64-msvc@4.71.1':
+    resolution: {integrity: sha512-YYcodNoko0rmfbnCZIy5m9TXIHNy1c5AxtQBANLZqvUQCVY5EmV4rZNQes15IIk/xJg9ISV0FVie4IzdWTOe8Q==}
     cpu: [x64]
     os: [win32]
 
@@ -821,8 +821,8 @@ packages:
   '@vueuse/shared@12.8.2':
     resolution: {integrity: sha512-dznP38YzxZoNloI0qpEfpkms8knDtaoQ6Y/sfS0L7Yki4zh40LFHEhur0odJC6xTHG5dxWVPiUWBXn+wCG2s5w==}
 
-  algoliasearch@5.67.0:
-    resolution: {integrity: sha512-vbI8aRL52tZD5N2uzBwBtyDoTL9EjqG0ZAMy+7YKW+suQHA7w9RPIWvs9qDxrnGJGdsfmQte+LqbkG3joL37iQ==}
+  algoliasearch@5.68.0:
+    resolution: {integrity: sha512-a+yQLFThLYFkd+VWw8q4Itwk0lIKAaKnAstgow2ogWwtOa9JR0qQP4xMD63aln0Mt4TkntveiGZuYR66ycNfzg==}
     engines: {node: '>= 14.0.0'}
 
   birpc@2.9.0:
@@ -899,8 +899,8 @@ packages:
   mark.js@8.11.1:
     resolution: {integrity: sha512-1I+1qpDt4idfgLQG+BNWmrqku+7/2bi5nLf4YwF8y8zXvmfiTBY3PV3ZibfrjBueCByROpuBjLLFCajqkgYoLQ==}
 
-  marked@18.4.1:
-    resolution: {integrity: sha512-t0LCLuEv9HH38OZDnLhwUQZ/bwCeg0tK8eY3ssZHKEtiYW0nS5CKWqwETSt/pP6OC46Zwa26S1m5bwbjKTJgPA==}
+  marked@18.4.2:
+    resolution: {integrity: sha512-EHujIgGWudiac7qfNcbxZNaxyQej0dGsZhcxGzbnO4HeqaAntrvOnVE5RGrDRMMLjnmooblSINei/xD05Ma0wQ==}
     engines: {node: '>= 20'}
     hasBin: true
 
@@ -969,8 +969,8 @@ packages:
   rfdc@1.4.1:
     resolution: {integrity: sha512-q1b3N5QkRUWUl7iyylaaj3kOpIT0N2i9MqIEQXP73GVsN9cw3fdx8X63cEmWhJGi2PPCF23Ijp7ktmd39rawIA==}
 
-  rollup@4.71.0:
-    resolution: {integrity: sha512-cQt7DdTdN2RZQ7zaGNMh9mJDAo2pP4KoX+WCp7Ud9Cr2I95VQf/WRHBcykiSh2q4lRri8Botoc1hZ1o6hJ17nQ==}
+  rollup@4.71.1:
+    resolution: {integrity: sha512-5Wu/klxqKQmw8Nm0fihfD8bLQjvHMxaqp1sfJlfWg1mMkKpHcvxeBte2r3Jl1H9Dedm+BheVRtF6Arfsy0+0AQ==}
     engines: {node: '>=18.0.0', npm: '>=8.0.0'}
     hasBin: true
 
@@ -1102,136 +1102,136 @@ packages:
 
 snapshots:
 
-  '@algolia/abtesting@1.33.0':
+  '@algolia/abtesting@1.34.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/autocomplete-core@1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)(search-insights@2.17.3)':
+  '@algolia/autocomplete-core@1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)(search-insights@2.17.3)':
     dependencies:
-      '@algolia/autocomplete-plugin-algolia-insights': 1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)(search-insights@2.17.3)
-      '@algolia/autocomplete-shared': 1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)
+      '@algolia/autocomplete-plugin-algolia-insights': 1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)(search-insights@2.17.3)
+      '@algolia/autocomplete-shared': 1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)
     transitivePeerDependencies:
       - '@algolia/client-search'
       - algoliasearch
       - search-insights
 
-  '@algolia/autocomplete-plugin-algolia-insights@1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)(search-insights@2.17.3)':
+  '@algolia/autocomplete-plugin-algolia-insights@1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)(search-insights@2.17.3)':
     dependencies:
-      '@algolia/autocomplete-shared': 1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)
+      '@algolia/autocomplete-shared': 1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)
       search-insights: 2.17.3
     transitivePeerDependencies:
       - '@algolia/client-search'
       - algoliasearch
 
-  '@algolia/autocomplete-preset-algolia@1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)':
+  '@algolia/autocomplete-preset-algolia@1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)':
     dependencies:
-      '@algolia/autocomplete-shared': 1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)
-      '@algolia/client-search': 5.67.0
-      algoliasearch: 5.67.0
+      '@algolia/autocomplete-shared': 1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)
+      '@algolia/client-search': 5.68.0
+      algoliasearch: 5.68.0
 
-  '@algolia/autocomplete-shared@1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)':
+  '@algolia/autocomplete-shared@1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)':
     dependencies:
-      '@algolia/client-search': 5.67.0
-      algoliasearch: 5.67.0
+      '@algolia/client-search': 5.68.0
+      algoliasearch: 5.68.0
 
-  '@algolia/client-abtesting@5.67.0':
+  '@algolia/client-abtesting@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/client-analytics@5.67.0':
+  '@algolia/client-analytics@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/client-common@5.67.0': {}
+  '@algolia/client-common@5.68.0': {}
 
-  '@algolia/client-insights@5.67.0':
+  '@algolia/client-insights@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/client-personalization@5.67.0':
+  '@algolia/client-personalization@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/client-query-suggestions@5.67.0':
+  '@algolia/client-query-suggestions@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/client-search@5.67.0':
+  '@algolia/client-search@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/ingestion@1.67.0':
+  '@algolia/ingestion@1.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/monitoring@1.67.0':
+  '@algolia/monitoring@1.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/recommend@5.67.0':
+  '@algolia/recommend@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
-  '@algolia/requester-browser-xhr@5.67.0':
+  '@algolia/requester-browser-xhr@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
+      '@algolia/client-common': 5.68.0
 
-  '@algolia/requester-fetch@5.67.0':
+  '@algolia/requester-fetch@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
+      '@algolia/client-common': 5.68.0
 
-  '@algolia/requester-node-http@5.67.0':
+  '@algolia/requester-node-http@5.68.0':
     dependencies:
-      '@algolia/client-common': 5.67.0
+      '@algolia/client-common': 5.68.0
 
-  '@babel/helper-string-parser@7.29.17': {}
+  '@babel/helper-string-parser@7.29.20': {}
 
-  '@babel/helper-validator-identifier@7.29.17': {}
+  '@babel/helper-validator-identifier@7.29.20': {}
 
-  '@babel/parser@7.29.19':
+  '@babel/parser@7.29.20':
     dependencies:
-      '@babel/types': 7.29.18
+      '@babel/types': 7.29.20
 
-  '@babel/types@7.29.18':
+  '@babel/types@7.29.20':
     dependencies:
-      '@babel/helper-string-parser': 7.29.17
-      '@babel/helper-validator-identifier': 7.29.17
+      '@babel/helper-string-parser': 7.29.20
+      '@babel/helper-validator-identifier': 7.29.20
 
   '@docsearch/css@3.8.2': {}
 
-  '@docsearch/js@3.8.2(@algolia/client-search@5.67.0)(search-insights@2.17.3)':
+  '@docsearch/js@3.8.2(@algolia/client-search@5.68.0)(search-insights@2.17.3)':
     dependencies:
-      '@docsearch/react': 3.8.2(@algolia/client-search@5.67.0)(search-insights@2.17.3)
+      '@docsearch/react': 3.8.2(@algolia/client-search@5.68.0)(search-insights@2.17.3)
       preact: 10.29.8
     transitivePeerDependencies:
       - '@algolia/client-search'
@@ -1241,12 +1241,12 @@ snapshots:
       - react-dom
       - search-insights
 
-  '@docsearch/react@3.8.2(@algolia/client-search@5.67.0)(search-insights@2.17.3)':
+  '@docsearch/react@3.8.2(@algolia/client-search@5.68.0)(search-insights@2.17.3)':
     dependencies:
-      '@algolia/autocomplete-core': 1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)(search-insights@2.17.3)
-      '@algolia/autocomplete-preset-algolia': 1.17.7(@algolia/client-search@5.67.0)(algoliasearch@5.67.0)
+      '@algolia/autocomplete-core': 1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)(search-insights@2.17.3)
+      '@algolia/autocomplete-preset-algolia': 1.17.7(@algolia/client-search@5.68.0)(algoliasearch@5.68.0)
       '@docsearch/css': 3.8.2
-      algoliasearch: 5.67.0
+      algoliasearch: 5.68.0
     optionalDependencies:
       search-insights: 2.17.3
     transitivePeerDependencies:
@@ -1491,82 +1491,82 @@ snapshots:
       '@resvg/resvg-js-win32-ia32-msvc': 2.6.2
       '@resvg/resvg-js-win32-x64-msvc': 2.6.2
 
-  '@rollup/rollup-android-arm-eabi@4.71.0':
+  '@rollup/rollup-android-arm-eabi@4.71.1':
     optional: true
 
-  '@rollup/rollup-android-arm64@4.71.0':
+  '@rollup/rollup-android-arm64@4.71.1':
     optional: true
 
-  '@rollup/rollup-android-x64@4.71.0':
+  '@rollup/rollup-android-x64@4.71.1':
     optional: true
 
-  '@rollup/rollup-darwin-arm64@4.71.0':
+  '@rollup/rollup-darwin-arm64@4.71.1':
     optional: true
 
-  '@rollup/rollup-darwin-x64@4.71.0':
+  '@rollup/rollup-darwin-x64@4.71.1':
     optional: true
 
-  '@rollup/rollup-freebsd-arm64@4.71.0':
+  '@rollup/rollup-freebsd-arm64@4.71.1':
     optional: true
 
-  '@rollup/rollup-freebsd-x64@4.71.0':
+  '@rollup/rollup-freebsd-x64@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-arm-gnueabihf@4.71.0':
+  '@rollup/rollup-linux-arm-gnueabihf@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-arm-musleabihf@4.71.0':
+  '@rollup/rollup-linux-arm-musleabihf@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-arm64-gnu@4.71.0':
+  '@rollup/rollup-linux-arm64-gnu@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-arm64-musl@4.71.0':
+  '@rollup/rollup-linux-arm64-musl@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-loong64-gnu@4.71.0':
+  '@rollup/rollup-linux-loong64-gnu@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-loong64-musl@4.71.0':
+  '@rollup/rollup-linux-loong64-musl@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-ppc64-gnu@4.71.0':
+  '@rollup/rollup-linux-ppc64-gnu@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-ppc64-musl@4.71.0':
+  '@rollup/rollup-linux-ppc64-musl@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-riscv64-gnu@4.71.0':
+  '@rollup/rollup-linux-riscv64-gnu@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-riscv64-musl@4.71.0':
+  '@rollup/rollup-linux-riscv64-musl@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-s390x-gnu@4.71.0':
+  '@rollup/rollup-linux-s390x-gnu@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-x64-gnu@4.71.0':
+  '@rollup/rollup-linux-x64-gnu@4.71.1':
     optional: true
 
-  '@rollup/rollup-linux-x64-musl@4.71.0':
+  '@rollup/rollup-linux-x64-musl@4.71.1':
     optional: true
 
-  '@rollup/rollup-openbsd-x64@4.71.0':
+  '@rollup/rollup-openbsd-x64@4.71.1':
     optional: true
 
-  '@rollup/rollup-openharmony-arm64@4.71.0':
+  '@rollup/rollup-openharmony-arm64@4.71.1':
     optional: true
 
-  '@rollup/rollup-win32-arm64-msvc@4.71.0':
+  '@rollup/rollup-win32-arm64-msvc@4.71.1':
     optional: true
 
-  '@rollup/rollup-win32-ia32-msvc@4.71.0':
+  '@rollup/rollup-win32-ia32-msvc@4.71.1':
     optional: true
 
-  '@rollup/rollup-win32-x64-gnu@4.71.0':
+  '@rollup/rollup-win32-x64-gnu@4.71.1':
     optional: true
 
-  '@rollup/rollup-win32-x64-msvc@4.71.0':
+  '@rollup/rollup-win32-x64-msvc@4.71.1':
     optional: true
 
   '@shikijs/core@2.5.0':
@@ -1641,7 +1641,7 @@ snapshots:
 
   '@vue/compiler-core@3.5.47':
     dependencies:
-      '@babel/parser': 7.29.19
+      '@babel/parser': 7.29.20
       '@vue/shared': 3.5.47
       entities: 7.0.1
       estree-walker: 2.0.2
@@ -1654,7 +1654,7 @@ snapshots:
 
   '@vue/compiler-sfc@3.5.47':
     dependencies:
-      '@babel/parser': 7.29.19
+      '@babel/parser': 7.29.20
       '@vue/compiler-core': 3.5.47
       '@vue/compiler-dom': 3.5.47
       '@vue/compiler-ssr': 3.5.47
@@ -1738,22 +1738,22 @@ snapshots:
     transitivePeerDependencies:
       - typescript
 
-  algoliasearch@5.67.0:
+  algoliasearch@5.68.0:
     dependencies:
-      '@algolia/abtesting': 1.33.0
-      '@algolia/client-abtesting': 5.67.0
-      '@algolia/client-analytics': 5.67.0
-      '@algolia/client-common': 5.67.0
-      '@algolia/client-insights': 5.67.0
-      '@algolia/client-personalization': 5.67.0
-      '@algolia/client-query-suggestions': 5.67.0
-      '@algolia/client-search': 5.67.0
-      '@algolia/ingestion': 1.67.0
-      '@algolia/monitoring': 1.67.0
-      '@algolia/recommend': 5.67.0
-      '@algolia/requester-browser-xhr': 5.67.0
-      '@algolia/requester-fetch': 5.67.0
-      '@algolia/requester-node-http': 5.67.0
+      '@algolia/abtesting': 1.34.0
+      '@algolia/client-abtesting': 5.68.0
+      '@algolia/client-analytics': 5.68.0
+      '@algolia/client-common': 5.68.0
+      '@algolia/client-insights': 5.68.0
+      '@algolia/client-personalization': 5.68.0
+      '@algolia/client-query-suggestions': 5.68.0
+      '@algolia/client-search': 5.68.0
+      '@algolia/ingestion': 1.68.0
+      '@algolia/monitoring': 1.68.0
+      '@algolia/recommend': 5.68.0
+      '@algolia/requester-browser-xhr': 5.68.0
+      '@algolia/requester-fetch': 5.68.0
+      '@algolia/requester-node-http': 5.68.0
 
   birpc@2.9.0: {}
 
@@ -1844,7 +1844,7 @@ snapshots:
 
   mark.js@8.11.1: {}
 
-  marked@18.4.1: {}
+  marked@18.4.2: {}
 
   mdast-util-to-hast@13.2.2:
     dependencies:
@@ -1913,36 +1913,36 @@ snapshots:
 
   rfdc@1.4.1: {}
 
-  rollup@4.71.0:
+  rollup@4.71.1:
     dependencies:
       '@types/estree': 1.0.11
     optionalDependencies:
-      '@rollup/rollup-android-arm-eabi': 4.71.0
-      '@rollup/rollup-android-arm64': 4.71.0
-      '@rollup/rollup-android-x64': 4.71.0
-      '@rollup/rollup-darwin-arm64': 4.71.0
-      '@rollup/rollup-darwin-x64': 4.71.0
-      '@rollup/rollup-freebsd-arm64': 4.71.0
-      '@rollup/rollup-freebsd-x64': 4.71.0
-      '@rollup/rollup-linux-arm-gnueabihf': 4.71.0
-      '@rollup/rollup-linux-arm-musleabihf': 4.71.0
-      '@rollup/rollup-linux-arm64-gnu': 4.71.0
-      '@rollup/rollup-linux-arm64-musl': 4.71.0
-      '@rollup/rollup-linux-loong64-gnu': 4.71.0
-      '@rollup/rollup-linux-loong64-musl': 4.71.0
-      '@rollup/rollup-linux-ppc64-gnu': 4.71.0
-      '@rollup/rollup-linux-ppc64-musl': 4.71.0
-      '@rollup/rollup-linux-riscv64-gnu': 4.71.0
-      '@rollup/rollup-linux-riscv64-musl': 4.71.0
-      '@rollup/rollup-linux-s390x-gnu': 4.71.0
-      '@rollup/rollup-linux-x64-gnu': 4.71.0
-      '@rollup/rollup-linux-x64-musl': 4.71.0
-      '@rollup/rollup-openbsd-x64': 4.71.0
-      '@rollup/rollup-openharmony-arm64': 4.71.0
-      '@rollup/rollup-win32-arm64-msvc': 4.71.0
-      '@rollup/rollup-win32-ia32-msvc': 4.71.0
-      '@rollup/rollup-win32-x64-gnu': 4.71.0
-      '@rollup/rollup-win32-x64-msvc': 4.71.0
+      '@rollup/rollup-android-arm-eabi': 4.71.1
+      '@rollup/rollup-android-arm64': 4.71.1
+      '@rollup/rollup-android-x64': 4.71.1
+      '@rollup/rollup-darwin-arm64': 4.71.1
+      '@rollup/rollup-darwin-x64': 4.71.1
+      '@rollup/rollup-freebsd-arm64': 4.71.1
+      '@rollup/rollup-freebsd-x64': 4.71.1
+      '@rollup/rollup-linux-arm-gnueabihf': 4.71.1
+      '@rollup/rollup-linux-arm-musleabihf': 4.71.1
+      '@rollup/rollup-linux-arm64-gnu': 4.71.1
+      '@rollup/rollup-linux-arm64-musl': 4.71.1
+      '@rollup/rollup-linux-loong64-gnu': 4.71.1
+      '@rollup/rollup-linux-loong64-musl': 4.71.1
+      '@rollup/rollup-linux-ppc64-gnu': 4.71.1
+      '@rollup/rollup-linux-ppc64-musl': 4.71.1
+      '@rollup/rollup-linux-riscv64-gnu': 4.71.1
+      '@rollup/rollup-linux-riscv64-musl': 4.71.1
+      '@rollup/rollup-linux-s390x-gnu': 4.71.1
+      '@rollup/rollup-linux-x64-gnu': 4.71.1
+      '@rollup/rollup-linux-x64-musl': 4.71.1
+      '@rollup/rollup-openbsd-x64': 4.71.1
+      '@rollup/rollup-openharmony-arm64': 4.71.1
+      '@rollup/rollup-win32-arm64-msvc': 4.71.1
+      '@rollup/rollup-win32-ia32-msvc': 4.71.1
+      '@rollup/rollup-win32-x64-gnu': 4.71.1
+      '@rollup/rollup-win32-x64-msvc': 4.71.1
       fsevents: 2.3.3
 
   search-insights@2.17.3: {}
@@ -2053,14 +2053,14 @@ snapshots:
     dependencies:
       esbuild: 0.21.5
       postcss: 8.5.35
-      rollup: 4.71.0
+      rollup: 4.71.1
     optionalDependencies:
       fsevents: 2.3.3
 
-  vitepress@1.6.4(@algolia/client-search@5.67.0)(postcss@8.5.35)(search-insights@2.17.3):
+  vitepress@1.6.4(@algolia/client-search@5.68.0)(postcss@8.5.35)(search-insights@2.17.3):
     dependencies:
       '@docsearch/css': 3.8.2
-      '@docsearch/js': 3.8.2(@algolia/client-search@5.67.0)(search-insights@2.17.3)
+      '@docsearch/js': 3.8.2(@algolia/client-search@5.68.0)(search-insights@2.17.3)
       '@iconify-json/simple-icons': 1.2.107
       '@shikijs/core': 2.5.0
       '@shikijs/transformers': 2.5.0
