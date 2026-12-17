@@ -56,6 +56,10 @@ pub struct Tui {
 impl Tui {
     pub async fn run(&self) -> Result<()> {
         let filter = NamespaceFilter::from_flags(&self.namespace, self.project)?;
-        crate::tui::run(filter, self.compact, self.resources).await
+        if self.resources {
+            crate::tui::run_with_resources(filter, self.compact).await
+        } else {
+            crate::tui::run(filter, self.compact).await
+        }
     }
 }

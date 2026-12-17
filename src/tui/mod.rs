@@ -80,7 +80,20 @@ enum TaskResult {
     RefreshResources(crate::Result<crate::resources::ResourceSnapshot>),
 }
 
-pub async fn run(namespace_filter: NamespaceFilter, compact: bool, resources: bool) -> Result<()> {
+/// Launch the TUI dashboard.
+///
+/// The two-argument form is the original library entry point. `--resources`
+/// uses [`run_with_resources`].
+pub async fn run(namespace_filter: NamespaceFilter, compact: bool) -> Result<()> {
+    launch(namespace_filter, compact, false).await
+}
+
+/// Launch the TUI on the live resource-reservations view.
+pub async fn run_with_resources(namespace_filter: NamespaceFilter, compact: bool) -> Result<()> {
+    launch(namespace_filter, compact, true).await
+}
+
+async fn launch(namespace_filter: NamespaceFilter, compact: bool, resources: bool) -> Result<()> {
     // Resolve before touching the terminal so a bad theme is reported normally.
     // Before raw mode: the background query manages the terminal mode itself.
     let tui = &settings().tui;
@@ -135,6 +148,10 @@ async fn run_with_cleanup(
 ) -> Result<()> {
     // Connect to supervisor (auto-start if needed)
     let client = Arc::new(IpcClient::connect(true).await?);
+    // Resource snapshots use a second connection. A start that waits for
+    // capacity holds the first connection's exchange lock until it finishes,
+    // and the wire protocol cannot multiplex two in-flight requests.
+    let resource_client = Arc::new(IpcClient::connect(false).await?);
 
     // Create app state
     let mut app = App::new(namespace_filter);
@@ -142,17 +159,18 @@ async fn run_with_cleanup(
     app.refresh(&client).await?;
     if resources {
         app.view = app::View::Resources;
-        app.apply_resource_refresh(client.get_resources().await);
+        app.apply_resource_refresh(resource_client.get_resources().await);
     }
 
     // Run main loop
-    run_app(terminal, &mut app, &client).await
+    run_app(terminal, &mut app, &client, &resource_client).await
 }
 
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     client: &Arc<IpcClient>,
+    resource_client: &Arc<IpcClient>,
 ) -> Result<()> {
     let s = settings();
     let tick_rate = s.tui_tick_rate();
@@ -480,7 +498,7 @@ async fn run_app(
                 }
                 event::Action::RefreshResources if !resource_poll_in_flight => {
                     resource_poll_in_flight = true;
-                    spawn_resource_refresh(Arc::clone(client), tx.clone());
+                    spawn_resource_refresh(Arc::clone(resource_client), tx.clone());
                 }
                 event::Action::OpenEditorNew => {
                     app.open_file_selector();
@@ -676,7 +694,7 @@ async fn run_app(
             && !resource_poll_in_flight
         {
             resource_poll_in_flight = true;
-            spawn_resource_refresh(Arc::clone(client), tx.clone());
+            spawn_resource_refresh(Arc::clone(resource_client), tx.clone());
             last_resource_refresh = std::time::Instant::now();
         }
     }

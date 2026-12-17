@@ -75,6 +75,8 @@ Press `b` on the dashboard, or start with `pitchfork tui --resources`. The view 
 
 `pitchfork exec --name` labels a foreground command in this view and in `pitchfork resources`. Combine with `--compact` to keep the view in a short terminal pane.
 
+The table scrolls so the selected holder or waiter stays on screen. Hold times start when a reservation is granted; wait times start when it joined the queue. After upgrading, restart the supervisor only once any running `pitchfork exec` commands have finished.
+
 ### Log Viewer
 
 - Real-time log streaming

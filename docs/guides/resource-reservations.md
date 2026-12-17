@@ -86,6 +86,8 @@ pitchfork exec --name octalog-next/wt2/app-tests --cpu 8 -- bun run test:app
 
 `--name` is the label shown by `pitchfork resources` and the TUI resources view. Without it, those views use the command line.
 
+If you restart the supervisor after upgrading, wait until any running `pitchfork exec` commands have finished. A replacement supervisor restores daemon reservations, and it does not take over a foreground `exec` reservation that is still running in its terminal.
+
 The command runs in your terminal once its reservation is granted. It keeps its
 own output, input and exit status. Until then, `exec` prints where it stands:
 
