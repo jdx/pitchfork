@@ -199,6 +199,17 @@ pub struct ReservationInfo {
     pub request: ResourceRequest,
     /// When it was asked for, as seconds since the Unix epoch.
     pub since: u64,
+    /// When it was granted, as seconds since the Unix epoch.
+    /// Absent while the reservation is still waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_at: Option<u64>,
+}
+
+impl ReservationInfo {
+    /// Timestamp used for the displayed hold or wait duration.
+    pub fn duration_since(&self) -> u64 {
+        self.granted_at.unwrap_or(self.since)
+    }
 }
 
 /// The budget, what is in use, and who holds and waits for it.
@@ -267,8 +278,11 @@ impl ResourceSnapshot {
 
 /// Seconds since the Unix epoch.
 pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    unix_secs(SystemTime::now())
+}
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
@@ -318,6 +332,9 @@ struct Entry {
     holder: Holder,
     request: ResourceRequest,
     since: SystemTime,
+    /// Set when the reservation is admitted. Holding durations use this, not
+    /// the enqueue time stored in [`Self::since`].
+    granted_at: Option<SystemTime>,
     /// When an `exec` waiter last asked about its place, so one whose client
     /// has gone quiet can be dropped.
     last_seen: Instant,
@@ -383,8 +400,9 @@ impl Ledger {
     /// daemon already held when a previous supervisor ran it.
     pub fn insert_granted(&mut self, holder: Holder, request: ResourceRequest) -> u64 {
         let lease = self.new_lease();
-        self.granted
-            .insert(lease, Entry::new(holder, request, None));
+        let mut entry = Entry::new(holder, request, None);
+        entry.granted_at = Some(SystemTime::now());
+        self.granted.insert(lease, entry);
         lease
     }
 
@@ -405,8 +423,9 @@ impl Ledger {
             if !budget.fits(used, request) {
                 break;
             }
-            let (lease, entry) = self.queue.pop_front().expect("front exists");
+            let (lease, mut entry) = self.queue.pop_front().expect("front exists");
             used = used.add(request);
+            entry.granted_at = Some(SystemTime::now());
             self.granted.insert(lease, entry);
             changed = true;
         }
@@ -495,11 +514,8 @@ impl Ledger {
             lease,
             holder: e.holder.clone(),
             request: e.request,
-            since: e
-                .since
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            since: unix_secs(e.since),
+            granted_at: e.granted_at.map(unix_secs),
         };
         ResourceSnapshot {
             budget: *budget,
@@ -516,6 +532,7 @@ impl Entry {
             holder,
             request,
             since: SystemTime::now(),
+            granted_at: None,
             last_seen: Instant::now(),
             start_time,
         }
@@ -1238,17 +1255,36 @@ mod tests {
                     holder: exec(1),
                     request: req(8.0, 10 * GB),
                     since: 0,
+                    granted_at: None,
                 },
                 ReservationInfo {
                     lease: 2,
                     holder: exec(2),
                     request: req(2.0, 0),
                     since: 0,
+                    granted_at: None,
                 },
             ],
         };
         let reason = snapshot.queue_reason().unwrap();
         assert!(reason.contains("#1 needs 8 cpu, 2 available"), "{reason}");
         assert!(reason.contains("FIFO"), "{reason}");
+    }
+
+    #[test]
+    fn holding_duration_starts_when_the_reservation_is_granted() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        l.enqueue(exec(1), req(4.0, 0));
+        l.admit(&b);
+        let waiting = l.enqueue(exec(2), req(4.0, 0));
+        let queued = l.snapshot(&b);
+        assert!(queued.queued[0].granted_at.is_none());
+        assert!(queued.granted[0].granted_at.is_some());
+        l.release(queued.granted[0].lease);
+        l.admit(&b);
+        let granted = l.snapshot(&b);
+        assert_eq!(granted.granted[0].lease, waiting);
+        assert!(granted.granted[0].granted_at.unwrap() >= granted.granted[0].since);
     }
 }

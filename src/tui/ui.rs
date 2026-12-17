@@ -652,7 +652,7 @@ fn draw_logs(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn draw_resources(f: &mut Frame, area: Rect, app: &App) {
+fn draw_resources(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some(err) = &app.resource_error {
         let block = Paragraph::new(err.as_str())
             .style(Style::default().fg(theme().red))
@@ -666,7 +666,7 @@ fn draw_resources(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let Some(snapshot) = &app.resource_snapshot else {
+    let Some(snapshot) = app.resource_snapshot.clone() else {
         let loading = Paragraph::new("Loading resource reservations...").block(
             Block::default()
                 .borders(Borders::ALL)
@@ -676,15 +676,12 @@ fn draw_resources(f: &mut Frame, area: Rect, app: &App) {
         f.render_widget(loading, area);
         return;
     };
+    let snapshot = &snapshot;
 
     let now = unix_now();
-    let header = if snapshot.budget.is_unlimited() {
-        format!("{} — reservations do not wait", capacity_display(snapshot))
-    } else {
-        capacity_display(snapshot)
-    };
+    let header = resources_header(snapshot);
 
-    let reason_height = if snapshot.queued.is_empty() { 0 } else { 1 };
+    let reason_height = if snapshot.queued.is_empty() { 0 } else { 2 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -696,6 +693,7 @@ fn draw_resources(f: &mut Frame, area: Rect, app: &App) {
 
     let title = Paragraph::new(header)
         .style(Style::default().fg(theme().orange).bold())
+        .wrap(Wrap { trim: true })
         .block(
             Block::default()
                 .borders(Borders::BOTTOM)
@@ -753,13 +751,56 @@ fn draw_resources(f: &mut Frame, area: Rect, app: &App) {
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme().muted)),
-    );
-    f.render_widget(table, chunks[1]);
+    )
+    .row_highlight_style(theme().selection);
+    let selected_row = resource_table_row(snapshot, app.resource_selected);
+    app.resource_table_state.select(Some(selected_row));
+    f.render_stateful_widget(table, chunks[1], &mut app.resource_table_state);
 
     if let Some(reason) = snapshot.queue_reason() {
-        let line = Paragraph::new(reason).style(Style::default().fg(theme().yellow));
+        let line = Paragraph::new(reason)
+            .style(Style::default().fg(theme().yellow))
+            .wrap(Wrap { trim: true });
         f.render_widget(line, chunks[2]);
     }
+}
+
+fn resources_header(snapshot: &crate::resources::ResourceSnapshot) -> String {
+    let mut header = if snapshot.budget.is_unlimited() {
+        format!("{} — reservations do not wait", capacity_display(snapshot))
+    } else {
+        capacity_display(snapshot)
+    };
+    let mut free = Vec::new();
+    if let Some(cpu) = snapshot.remaining_cpu() {
+        free.push(format!("{} cpu", crate::resources::format_cores(cpu)));
+    }
+    if let Some(memory) = snapshot.remaining_memory() {
+        free.push(format!("{} memory", crate::resources::format_bytes(memory)));
+    }
+    if !free.is_empty() {
+        header.push_str("  Free ");
+        header.push_str(&free.join(", "));
+    }
+    header
+}
+
+/// Table row for the selected reservation, skipping section headings and
+/// empty `(none)` rows so `j`/`G` keep the highlight on screen.
+fn resource_table_row(snapshot: &crate::resources::ResourceSnapshot, selected: usize) -> usize {
+    let mut row = 1; // Running heading
+    if snapshot.granted.is_empty() {
+        row += 1;
+    } else if selected < snapshot.granted.len() {
+        return row + selected;
+    } else {
+        row += snapshot.granted.len();
+    }
+    row += 1; // Waiting heading
+    if snapshot.queued.is_empty() {
+        return row;
+    }
+    row + selected.saturating_sub(snapshot.granted.len())
 }
 
 fn resource_row(
@@ -782,7 +823,7 @@ fn resource_row(
         Cell::from(name),
         Cell::from(cpu),
         Cell::from(memory),
-        Cell::from(elapsed_display(reservation.since, now)),
+        Cell::from(elapsed_display(reservation.duration_since(), now)),
     ]);
     if selected {
         row.style(theme().selection)
@@ -2535,6 +2576,7 @@ mod tests {
                     memory: 0,
                 },
                 since: crate::resources::unix_now(),
+                granted_at: Some(crate::resources::unix_now()),
             }],
             queued: vec![crate::resources::ReservationInfo {
                 lease: 2,
@@ -2546,10 +2588,12 @@ mod tests {
                     memory: 0,
                 },
                 since: crate::resources::unix_now(),
+                granted_at: None,
             }],
         });
         let screen = render(&mut app, 16).join("\n");
         assert!(screen.contains("CPU 12/14"), "{screen}");
+        assert!(screen.contains("Free 2 cpu"), "{screen}");
         assert!(screen.contains("wt2/app-tests (pid 11)"), "{screen}");
         assert!(screen.contains("1. app/tests"), "{screen}");
         assert!(
@@ -2557,5 +2601,54 @@ mod tests {
             "{screen}"
         );
         assert!(screen.contains("q/Esc:back"), "{screen}");
+    }
+
+    #[test]
+    fn resources_view_scrolls_the_selected_reservation_into_a_short_pane() {
+        theme_init();
+        let mut app = App::new(NamespaceFilter::default());
+        app.compact = true;
+        app.view = View::Resources;
+        let now = crate::resources::unix_now();
+        app.resource_snapshot = Some(crate::resources::ResourceSnapshot {
+            budget: crate::resources::Budget {
+                cpu: Some(40.0),
+                memory: None,
+            },
+            used: crate::resources::ResourceRequest {
+                cpu: 20.0,
+                memory: 0,
+            },
+            granted: (0..20)
+                .map(|i| crate::resources::ReservationInfo {
+                    lease: i + 1,
+                    holder: crate::resources::Holder::Daemon(
+                        crate::daemon_id::DaemonId::try_new("proj", format!("h{i:02}")).unwrap(),
+                    ),
+                    request: crate::resources::ResourceRequest {
+                        cpu: 1.0,
+                        memory: 0,
+                    },
+                    since: now,
+                    granted_at: Some(now),
+                })
+                .collect(),
+            queued: vec![crate::resources::ReservationInfo {
+                lease: 21,
+                holder: crate::resources::Holder::Daemon(
+                    crate::daemon_id::DaemonId::try_new("proj", "waiter").unwrap(),
+                ),
+                request: crate::resources::ResourceRequest {
+                    cpu: 8.0,
+                    memory: 0,
+                },
+                since: now,
+                granted_at: None,
+            }],
+        });
+        app.resource_selected = app.resource_row_count() - 1;
+        let screen = render(&mut app, 15).join("\n");
+        assert!(screen.contains("1. proj/waiter"), "{screen}");
+        assert!(!screen.contains("proj/h00"), "{screen}");
     }
 }

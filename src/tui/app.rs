@@ -1176,6 +1176,7 @@ pub struct App {
     pub resource_snapshot: Option<ResourceSnapshot>,
     pub resource_selected: usize,
     pub resource_error: Option<String>,
+    pub resource_table_state: ratatui::widgets::TableState,
     // Network view state
     pub network_listeners: Vec<Listener>,
     pub network_search_query: String,
@@ -1237,6 +1238,7 @@ impl App {
             resource_snapshot: None,
             resource_selected: 0,
             resource_error: None,
+            resource_table_state: ratatui::widgets::TableState::default(),
             network_listeners: Vec::new(),
             network_search_query: String::new(),
             network_search_active: false,

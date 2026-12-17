@@ -158,6 +158,8 @@ async fn run_app(
     let tick_rate = s.tui_tick_rate();
     let refresh_rate = s.tui_refresh_rate();
     let mut last_refresh = std::time::Instant::now();
+    let mut last_resource_refresh = std::time::Instant::now();
+    let mut resource_poll_in_flight = false;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TaskResult>();
     // True while an IPC operation (start/stop/etc.) is in flight.
@@ -393,7 +395,9 @@ async fn run_app(
                     app.apply_network_refresh(listeners);
                 }
                 TaskResult::RefreshResources(result) => {
+                    resource_poll_in_flight = false;
                     app.apply_resource_refresh(result);
+                    last_resource_refresh = std::time::Instant::now();
                 }
             }
         }
@@ -474,7 +478,8 @@ async fn run_app(
                         app.namespace_filter.clone(),
                     );
                 }
-                event::Action::RefreshResources => {
+                event::Action::RefreshResources if !resource_poll_in_flight => {
+                    resource_poll_in_flight = true;
                     spawn_resource_refresh(Arc::clone(client), tx.clone());
                 }
                 event::Action::OpenEditorNew => {
@@ -640,7 +645,6 @@ async fn run_app(
         // Auto-refresh daemon list (skip if IPC operation in flight)
         if last_refresh.elapsed() >= refresh_rate && !in_flight {
             let is_network = app.view == app::View::Network;
-            let is_resources = app.view == app::View::Resources;
             let client_ref = Arc::clone(client);
             let tx_ref = tx.clone();
             let ns_filter = app.namespace_filter.clone();
@@ -660,13 +664,20 @@ async fn run_app(
                     .unwrap_or_default();
                     let _ = tx_ref.send(TaskResult::RefreshNetwork(listeners));
                 }
-                if is_resources {
-                    let snapshot = client_ref.get_resources().await;
-                    let _ = tx_ref.send(TaskResult::RefreshResources(snapshot));
-                }
             });
             // Optimistically advance the timer so we don't spam refreshes
             last_refresh = std::time::Instant::now();
+        }
+
+        // Resource polling is independent of daemon start/stop so a live
+        // view keeps updating while a long oneshot holds `in_flight`.
+        if app.view == app::View::Resources
+            && last_resource_refresh.elapsed() >= refresh_rate
+            && !resource_poll_in_flight
+        {
+            resource_poll_in_flight = true;
+            spawn_resource_refresh(Arc::clone(client), tx.clone());
+            last_resource_refresh = std::time::Instant::now();
         }
     }
 

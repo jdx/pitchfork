@@ -86,7 +86,7 @@ fn render(s: &ResourceSnapshot, now: u64) -> String {
         for ((name, want), r) in names.iter().zip(&wants).zip(items) {
             out.push_str(&format!(
                 "  {name:<name_w$}  {want:<want_w$}  {}\n",
-                elapsed_display(r.since, now)
+                elapsed_display(r.duration_since(), now)
             ));
         }
     };
@@ -139,6 +139,7 @@ mod tests {
                     memory: 0,
                 },
                 since: 0,
+                granted_at: Some(10),
             }],
             queued: vec![ReservationInfo {
                 lease: 2,
@@ -152,6 +153,7 @@ mod tests {
                     memory: 0,
                 },
                 since: 10,
+                granted_at: None,
             }],
         };
         let text = render(&snapshot, 82);
@@ -164,7 +166,8 @@ mod tests {
             text.contains("Waiting:\n  1. exec bun run test (pid 42)"),
             "{text}"
         );
-        assert!(text.contains("01:22"), "{text}");
+        assert!(text.contains("01:12"), "{text}");
+        assert!(!text.contains("01:22"), "{text}");
         assert!(
             text.contains("Queue: #1 needs 8 cpu, 4 available."),
             "{text}"
@@ -194,6 +197,7 @@ mod tests {
                     memory: 0,
                 },
                 since: 0,
+                granted_at: Some(0),
             }],
             queued: vec![],
         };
