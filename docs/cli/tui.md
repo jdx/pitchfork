@@ -18,6 +18,7 @@ Example:
                                     Show only daemons in the 'frontend' namespace
     pitchfork tui --project         Show only the current project's daemons
     pitchfork tui --compact         Fit more daemons into a short terminal pane
+    pitchfork tui --resources       Open the live resource reservations view
 
 ## Flags
 - **`--namespace <NAMESPACE>`** — Only show daemons in this namespace (repeatable for OR logic)
@@ -27,4 +28,7 @@ Example:
 - **`--compact`** — Start the table on the first row, for short terminal panes
 
   Drops the title and totals above the table and the key hints below the dashboard. The totals move into the table's border title, and `?` lists the keys. Set `tui.compact` to make this the default.
+- **`--resources`** — Open on the resource reservations view
+
+  Shows the machine-wide CPU and memory budget, who holds a reservation, and who is waiting. Same view as `b` on the dashboard. Combine with `--compact` for a short terminal pane.
 - **`-h --help`** — Print help

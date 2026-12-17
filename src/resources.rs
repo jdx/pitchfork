@@ -111,7 +111,7 @@ impl Budget {
 
     /// `request` cut down to fit the whole budget, so a reservation larger
     /// than the machine can still run, alone.
-    fn clamp(&self, request: ResourceRequest) -> ResourceRequest {
+    pub fn clamp(&self, request: ResourceRequest) -> ResourceRequest {
         ResourceRequest {
             cpu: self.cpu.map_or(request.cpu, |b| request.cpu.min(b)),
             memory: self
@@ -159,15 +159,34 @@ pub enum Holder {
     /// A daemon the supervisor is starting.
     Daemon(DaemonId),
     /// A `pitchfork exec` process, which runs its command itself.
-    Exec { pid: u32, label: String },
+    Exec {
+        pid: u32,
+        /// The command line, used when no `--name` was given.
+        label: String,
+        /// Optional display name from `pitchfork exec --name`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+}
+
+impl Holder {
+    /// The name shown in `pitchfork resources` and the TUI.
+    pub fn display_name(&self) -> String {
+        match self {
+            Holder::Daemon(id) => id.to_string(),
+            Holder::Exec {
+                pid,
+                name: Some(name),
+                ..
+            } if !name.is_empty() => format!("{name} (pid {pid})"),
+            Holder::Exec { pid, label, .. } => format!("exec {label} (pid {pid})"),
+        }
+    }
 }
 
 impl std::fmt::Display for Holder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Holder::Daemon(id) => write!(f, "{id}"),
-            Holder::Exec { pid, label } => write!(f, "exec {label} (pid {pid})"),
-        }
+        f.write_str(&self.display_name())
     }
 }
 
@@ -180,6 +199,17 @@ pub struct ReservationInfo {
     pub request: ResourceRequest,
     /// When it was asked for, as seconds since the Unix epoch.
     pub since: u64,
+    /// When it was granted, as seconds since the Unix epoch.
+    /// Absent while the reservation is still waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_at: Option<u64>,
+}
+
+impl ReservationInfo {
+    /// Timestamp used for the displayed hold or wait duration.
+    pub fn duration_since(&self) -> u64 {
+        self.granted_at.unwrap_or(self.since)
+    }
 }
 
 /// The budget, what is in use, and who holds and waits for it.
@@ -192,11 +222,119 @@ pub struct ResourceSnapshot {
     pub queued: Vec<ReservationInfo>,
 }
 
+impl ResourceSnapshot {
+    /// CPU cores still free, if a CPU budget is set.
+    pub fn remaining_cpu(&self) -> Option<f64> {
+        self.budget
+            .cpu
+            .map(|budget| (budget - self.used.cpu).max(0.0))
+    }
+
+    /// Memory still free, if a memory budget is set.
+    pub fn remaining_memory(&self) -> Option<u64> {
+        self.budget
+            .memory
+            .map(|budget| budget.saturating_sub(self.used.memory))
+    }
+
+    /// Why the head of the queue is waiting, for `pitchfork resources` and
+    /// the TUI. Later waiters are held by FIFO even when they would fit.
+    pub fn queue_reason(&self) -> Option<String> {
+        let first = self.queued.first()?;
+        let request = self.budget.clamp(first.request);
+        let mut why = Vec::new();
+        if let Some(available) = self.remaining_cpu()
+            && request.cpu > 0.0
+            && request.cpu > available + 1e-9
+        {
+            why.push(format!(
+                "needs {} cpu, {} available",
+                format_cores(request.cpu),
+                format_cores(available)
+            ));
+        }
+        if let Some(available) = self.remaining_memory()
+            && request.memory > 0
+            && request.memory > available
+        {
+            why.push(format!(
+                "needs {} memory, {} available",
+                format_bytes(request.memory),
+                format_bytes(available)
+            ));
+        }
+        let head = if why.is_empty() {
+            "waiting for its turn".to_string()
+        } else {
+            why.join("; ")
+        };
+        Some(if self.queued.len() > 1 {
+            format!("Queue: #1 {head}. Later reservations wait in FIFO order.")
+        } else {
+            format!("Queue: #1 {head}.")
+        })
+    }
+}
+
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> u64 {
+    unix_secs(SystemTime::now())
+}
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Elapsed time since `since`, as `MM:SS` or `HH:MM:SS`.
+pub fn elapsed_display(since: u64, now: u64) -> String {
+    format_elapsed(now.saturating_sub(since))
+}
+
+pub fn format_elapsed(secs: u64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Budget and remaining capacity, e.g. `CPU 12/14  Memory 16.0 GB/48.0 GB`.
+pub fn capacity_display(snapshot: &ResourceSnapshot) -> String {
+    let mut parts = Vec::new();
+    if let Some(cpu) = snapshot.budget.cpu {
+        parts.push(format!(
+            "CPU {}/{}",
+            format_cores(snapshot.used.cpu),
+            format_cores(cpu)
+        ));
+    }
+    if let Some(memory) = snapshot.budget.memory {
+        parts.push(format!(
+            "Memory {}/{}",
+            format_bytes(snapshot.used.memory),
+            format_bytes(memory)
+        ));
+    }
+    if parts.is_empty() {
+        "no resource budget".to_string()
+    } else {
+        parts.join("  ")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     holder: Holder,
     request: ResourceRequest,
     since: SystemTime,
+    /// Set when the reservation is admitted. Holding durations use this, not
+    /// the enqueue time stored in [`Self::since`].
+    granted_at: Option<SystemTime>,
     /// When an `exec` waiter last asked about its place, so one whose client
     /// has gone quiet can be dropped.
     last_seen: Instant,
@@ -262,8 +400,9 @@ impl Ledger {
     /// daemon already held when a previous supervisor ran it.
     pub fn insert_granted(&mut self, holder: Holder, request: ResourceRequest) -> u64 {
         let lease = self.new_lease();
-        self.granted
-            .insert(lease, Entry::new(holder, request, None));
+        let mut entry = Entry::new(holder, request, None);
+        entry.granted_at = Some(SystemTime::now());
+        self.granted.insert(lease, entry);
         lease
     }
 
@@ -284,8 +423,9 @@ impl Ledger {
             if !budget.fits(used, request) {
                 break;
             }
-            let (lease, entry) = self.queue.pop_front().expect("front exists");
+            let (lease, mut entry) = self.queue.pop_front().expect("front exists");
             used = used.add(request);
+            entry.granted_at = Some(SystemTime::now());
             self.granted.insert(lease, entry);
             changed = true;
         }
@@ -374,11 +514,8 @@ impl Ledger {
             lease,
             holder: e.holder.clone(),
             request: e.request,
-            since: e
-                .since
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            since: unix_secs(e.since),
+            granted_at: e.granted_at.map(unix_secs),
         };
         ResourceSnapshot {
             budget: *budget,
@@ -395,6 +532,7 @@ impl Entry {
             holder,
             request,
             since: SystemTime::now(),
+            granted_at: None,
             last_seen: Instant::now(),
             start_time,
         }
@@ -691,6 +829,7 @@ pub async fn acquire_for_exec(
     lease: Option<u64>,
     pid: u32,
     label: String,
+    name: Option<String>,
     request: ResourceRequest,
     wait: Duration,
 ) -> ExecAnswer {
@@ -706,7 +845,7 @@ pub async fn acquire_for_exec(
                 l.touch(lease);
                 lease
             }
-            None => l.enqueue_exec(Holder::Exec { pid, label }, request, start_time),
+            None => l.enqueue_exec(Holder::Exec { pid, label, name }, request, start_time),
         }
     });
     let deadline = tokio::time::Instant::now() + wait;
@@ -787,6 +926,7 @@ mod tests {
         Holder::Exec {
             pid,
             label: format!("job{pid}"),
+            name: None,
         }
     }
 
@@ -1081,5 +1221,70 @@ mod tests {
         assert_eq!(format_cores(4.0), "4");
         assert_eq!(format_cores(0.5), "0.5");
         assert_eq!(format_cores(1.25), "1.25");
+    }
+
+    #[test]
+    fn elapsed_times_use_minutes_then_hours() {
+        assert_eq!(format_elapsed(0), "00:00");
+        assert_eq!(format_elapsed(154), "02:34");
+        assert_eq!(format_elapsed(5025), "01:23:45");
+    }
+
+    #[test]
+    fn named_exec_holders_use_the_given_name() {
+        let holder = Holder::Exec {
+            pid: 7,
+            label: "bun run test".to_string(),
+            name: Some("wt2/app-tests".to_string()),
+        };
+        assert_eq!(holder.to_string(), "wt2/app-tests (pid 7)");
+    }
+
+    #[test]
+    fn queue_reason_names_the_shortage_and_fifo() {
+        let snapshot = ResourceSnapshot {
+            budget: Budget {
+                cpu: Some(14.0),
+                memory: Some(40 * GB),
+            },
+            used: req(12.0, 16 * GB),
+            granted: vec![],
+            queued: vec![
+                ReservationInfo {
+                    lease: 1,
+                    holder: exec(1),
+                    request: req(8.0, 10 * GB),
+                    since: 0,
+                    granted_at: None,
+                },
+                ReservationInfo {
+                    lease: 2,
+                    holder: exec(2),
+                    request: req(2.0, 0),
+                    since: 0,
+                    granted_at: None,
+                },
+            ],
+        };
+        let reason = snapshot.queue_reason().unwrap();
+        assert!(reason.contains("#1 needs 8 cpu, 2 available"), "{reason}");
+        assert!(reason.contains("FIFO"), "{reason}");
+    }
+
+    #[test]
+    fn holding_duration_starts_when_the_reservation_is_granted() {
+        let b = budget(4.0, 0);
+        let mut l = Ledger::default();
+        l.enqueue(exec(1), req(4.0, 0));
+        l.admit(&b);
+        let waiting = l.enqueue(exec(2), req(4.0, 0));
+        let queued = l.snapshot(&b);
+        assert!(queued.queued[0].granted_at.is_none());
+        assert!(queued.granted[0].granted_at.is_some());
+        l.release(queued.granted[0].lease);
+        l.admit(&b);
+        let granted = l.snapshot(&b);
+        assert_eq!(granted.granted[0].lease, waiting);
+        assert!(granted.granted[0].granted_at.unwrap() >= granted.granted[0].since);
     }
 }

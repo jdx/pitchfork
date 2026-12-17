@@ -20,7 +20,8 @@ Example:
     pitchfork tui --namespace frontend
                                     Show only daemons in the 'frontend' namespace
     pitchfork tui --project         Show only the current project's daemons
-    pitchfork tui --compact         Fit more daemons into a short terminal pane"
+    pitchfork tui --compact         Fit more daemons into a short terminal pane
+    pitchfork tui --resources       Open the live resource reservations view"
 )]
 pub struct Tui {
     /// Only show daemons in this namespace (repeatable for OR logic)
@@ -42,11 +43,23 @@ pub struct Tui {
     /// the keys. Set `tui.compact` to make this the default.
     #[usage(long)]
     compact: bool,
+
+    /// Open on the resource reservations view
+    ///
+    /// Shows the machine-wide CPU and memory budget, who holds a
+    /// reservation, and who is waiting. Same view as `b` on the dashboard.
+    /// Combine with `--compact` for a short terminal pane.
+    #[usage(long)]
+    resources: bool,
 }
 
 impl Tui {
     pub async fn run(&self) -> Result<()> {
         let filter = NamespaceFilter::from_flags(&self.namespace, self.project)?;
-        crate::tui::run(filter, self.compact).await
+        if self.resources {
+            crate::tui::run_with_resources(filter, self.compact).await
+        } else {
+            crate::tui::run(filter, self.compact).await
+        }
     }
 }

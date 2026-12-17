@@ -92,6 +92,15 @@ second-start"
   kill -0 "$first"
 }
 
+@test "exec --name is the label shown by resources" {
+  bg pitchfork exec --name wt2/app-tests --cpu 3 -- sh -c "$(held)" holder
+  wait_for_resources "wt2/app-tests"
+  run pitchfork resources
+  assert_success
+  assert_output --partial "wt2/app-tests"
+  refute_output --partial "exec "
+}
+
 @test "resources lists holders and waiters" {
   bg pitchfork exec --cpu 3 -- sh -c "$(held)" holder
   wait_for_resources "exec .*holder"

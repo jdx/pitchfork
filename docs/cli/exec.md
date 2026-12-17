@@ -20,6 +20,8 @@ Examples:
                                   Wait for 8 free cores, then run the tests
     pitchfork exec --cpu 4 --memory 8GB -- cargo build
                                   Reserve both cores and memory
+    pitchfork exec --name wt2/app-tests --cpu 8 -- bun run test:app
+                                  Reserve under a name shown by pitchfork resources
     pitchfork resources           Show the budget and who holds it
 
 ## Arguments
@@ -29,4 +31,5 @@ Examples:
 - **`--cpu <CPU>`** — CPU cores to reserve (e.g. 8, 0.5)
 - **`--memory <MEMORY>`** — Memory to reserve (e.g. 8GB, 512MiB)
 - **`-q --quiet`** — Do not report waiting for resources on stderr
+- **`--name <NAME>`** — Name shown in `pitchfork resources` and the TUI instead of the command line
 - **`-h --help`** — Print help

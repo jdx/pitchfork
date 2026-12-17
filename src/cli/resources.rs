@@ -1,7 +1,9 @@
 use crate::Result;
 use crate::cli::json_output::print_json;
 use crate::ipc::client::IpcClient;
-use crate::resources::{ReservationInfo, ResourceSnapshot, budget_display};
+use crate::resources::{
+    ReservationInfo, ResourceSnapshot, budget_display, capacity_display, elapsed_display, unix_now,
+};
 
 /// Show the resource budget and who holds or waits for it
 #[derive(Debug, usage_rs::Args)]
@@ -13,6 +15,7 @@ Show the resource budget and who holds or waits for it
 Lists the supervisor's budget (`settings.supervisor.resources`), what is
 reserved from it, the daemons and `pitchfork exec` commands holding
 reservations, and those waiting in the order they will be admitted.
+Times are how long each reservation has been held or waiting.
 
 Example:
 
@@ -22,11 +25,13 @@ Output:
 
     Budget: 14 cpu, 48.0 GB memory
     In use: 10 cpu, 8.0 GB memory
+    Free: 4 cpu, 40.0 GB memory
 
     Holding:
-      app/tests                       10 cpu, 8.0 GB memory  since 14:02:11
+      app/tests                       10 cpu, 8.0 GB memory  01:23:45
     Waiting:
-      1. exec bun run test (pid 4242) 8 cpu                  since 14:03:40"
+      1. exec bun run test (pid 4242) 8 cpu                  01:12
+    Queue: #1 needs 8 cpu, 4 available."
 )]
 pub struct Resources {
     /// Output in JSON format
@@ -41,12 +46,12 @@ impl Resources {
         if self.json {
             return print_json(&snapshot);
         }
-        print!("{}", render(&snapshot));
+        print!("{}", render(&snapshot, unix_now()));
         Ok(())
     }
 }
 
-fn render(s: &ResourceSnapshot) -> String {
+fn render(s: &ResourceSnapshot, now: u64) -> String {
     let mut out = String::new();
     out.push_str(&format!("Budget: {}\n", budget_display(&s.budget)));
     if s.budget.is_unlimited() {
@@ -55,6 +60,10 @@ fn render(s: &ResourceSnapshot) -> String {
         );
     }
     out.push_str(&format!("In use: {}\n", s.used));
+    if !s.budget.is_unlimited() {
+        out.push_str(&format!("{}\n", capacity_display(s)));
+        out.push_str(&format!("{}\n", free_line(s)));
+    }
     let rows = |label: &str, items: &[ReservationInfo], numbered: bool, out: &mut String| {
         if items.is_empty() {
             return;
@@ -76,8 +85,8 @@ fn render(s: &ResourceSnapshot) -> String {
         let want_w = wants.iter().map(|w| w.len()).max().unwrap_or(0);
         for ((name, want), r) in names.iter().zip(&wants).zip(items) {
             out.push_str(&format!(
-                "  {name:<name_w$}  {want:<want_w$}  since {}\n",
-                since(r.since)
+                "  {name:<name_w$}  {want:<want_w$}  {}\n",
+                elapsed_display(r.duration_since(), now)
             ));
         }
     };
@@ -86,16 +95,22 @@ fn render(s: &ResourceSnapshot) -> String {
     }
     rows("Holding", &s.granted, false, &mut out);
     rows("Waiting", &s.queued, true, &mut out);
+    if let Some(reason) = s.queue_reason() {
+        out.push_str(&reason);
+        out.push('\n');
+    }
     out
 }
 
-fn since(epoch_secs: u64) -> String {
-    use chrono::TimeZone;
-    chrono::Local
-        .timestamp_opt(epoch_secs as i64, 0)
-        .single()
-        .map(|t| t.format("%H:%M:%S").to_string())
-        .unwrap_or_else(|| "?".to_string())
+fn free_line(s: &ResourceSnapshot) -> String {
+    let mut parts = Vec::new();
+    if let Some(cpu) = s.remaining_cpu() {
+        parts.push(format!("{} cpu", crate::resources::format_cores(cpu)));
+    }
+    if let Some(memory) = s.remaining_memory() {
+        parts.push(format!("{} memory", crate::resources::format_bytes(memory)));
+    }
+    format!("Free: {}", parts.join(", "))
 }
 
 #[cfg(test)]
@@ -124,23 +139,26 @@ mod tests {
                     memory: 0,
                 },
                 since: 0,
+                granted_at: Some(10),
             }],
             queued: vec![ReservationInfo {
                 lease: 2,
                 holder: Holder::Exec {
                     pid: 42,
                     label: "bun run test".to_string(),
+                    name: None,
                 },
                 request: ResourceRequest {
                     cpu: 8.0,
                     memory: 0,
                 },
-                since: 0,
+                since: 10,
+                granted_at: None,
             }],
         };
-        let text = render(&snapshot);
+        let text = render(&snapshot, 82);
         assert!(
-            text.starts_with("Budget: 14 cpu\nIn use: 10 cpu\n"),
+            text.starts_with("Budget: 14 cpu\nIn use: 10 cpu\nCPU 10/14\nFree: 4 cpu\n"),
             "{text}"
         );
         assert!(text.contains("Holding:\n  app/tests"), "{text}");
@@ -148,5 +166,43 @@ mod tests {
             text.contains("Waiting:\n  1. exec bun run test (pid 42)"),
             "{text}"
         );
+        assert!(text.contains("01:12"), "{text}");
+        assert!(!text.contains("01:22"), "{text}");
+        assert!(
+            text.contains("Queue: #1 needs 8 cpu, 4 available."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn named_exec_holders_show_the_name() {
+        let snapshot = ResourceSnapshot {
+            budget: Budget {
+                cpu: Some(8.0),
+                memory: None,
+            },
+            used: ResourceRequest {
+                cpu: 8.0,
+                memory: 0,
+            },
+            granted: vec![ReservationInfo {
+                lease: 1,
+                holder: Holder::Exec {
+                    pid: 9,
+                    label: "bun run test".to_string(),
+                    name: Some("wt2/app-tests".to_string()),
+                },
+                request: ResourceRequest {
+                    cpu: 8.0,
+                    memory: 0,
+                },
+                since: 0,
+                granted_at: Some(0),
+            }],
+            queued: vec![],
+        };
+        let text = render(&snapshot, 5);
+        assert!(text.contains("wt2/app-tests (pid 9)"), "{text}");
+        assert!(!text.contains("exec bun run test"), "{text}");
     }
 }

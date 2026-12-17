@@ -229,6 +229,7 @@ impl Supervisor {
                 lease,
                 pid,
                 label,
+                name,
                 request,
             } => {
                 use crate::resources::ExecAnswer;
@@ -243,7 +244,8 @@ impl Supervisor {
                 };
                 // Ledger only: nothing to flush.
                 return Ok(
-                    match crate::resources::acquire_for_exec(lease, pid, label, request, wait).await
+                    match crate::resources::acquire_for_exec(lease, pid, label, name, request, wait)
+                        .await
                     {
                         ExecAnswer::Granted { lease } => IpcResponse::ResourcesGranted { lease },
                         ExecAnswer::Queued { lease, ahead } => {

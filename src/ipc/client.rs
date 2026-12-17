@@ -734,6 +734,7 @@ impl IpcClient {
         lease: Option<u64>,
         pid: u32,
         label: String,
+        name: Option<String>,
         request: crate::resources::ResourceRequest,
     ) -> Result<(u64, Option<usize>)> {
         let rsp = self
@@ -741,6 +742,7 @@ impl IpcClient {
                 lease,
                 pid,
                 label,
+                name,
                 request,
             })
             .await?;

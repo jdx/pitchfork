@@ -77,9 +77,23 @@ enum TaskResult {
         clears_in_flight: bool,
     },
     RefreshNetwork(Vec<listeners::Listener>),
+    RefreshResources(crate::Result<crate::resources::ResourceSnapshot>),
 }
 
+/// Launch the TUI dashboard.
+///
+/// The two-argument form is the original library entry point. `--resources`
+/// uses [`run_with_resources`].
 pub async fn run(namespace_filter: NamespaceFilter, compact: bool) -> Result<()> {
+    launch(namespace_filter, compact, false).await
+}
+
+/// Launch the TUI on the live resource-reservations view.
+pub async fn run_with_resources(namespace_filter: NamespaceFilter, compact: bool) -> Result<()> {
+    launch(namespace_filter, compact, true).await
+}
+
+async fn launch(namespace_filter: NamespaceFilter, compact: bool, resources: bool) -> Result<()> {
     // Resolve before touching the terminal so a bad theme is reported normally.
     // Before raw mode: the background query manages the terminal mode itself.
     let tui = &settings().tui;
@@ -109,7 +123,7 @@ pub async fn run(namespace_filter: NamespaceFilter, compact: bool) -> Result<()>
     let mut terminal = Terminal::new(backend).into_diagnostic()?;
 
     // Run with cleanup guaranteed
-    let result = run_with_cleanup(&mut terminal, namespace_filter, compact).await;
+    let result = run_with_cleanup(&mut terminal, namespace_filter, compact, resources).await;
 
     // Restore terminal (always runs)
     let _ = disable_raw_mode();
@@ -130,28 +144,40 @@ async fn run_with_cleanup(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     namespace_filter: NamespaceFilter,
     compact: bool,
+    resources: bool,
 ) -> Result<()> {
     // Connect to supervisor (auto-start if needed)
     let client = Arc::new(IpcClient::connect(true).await?);
+    // Resource snapshots use a second connection. A start that waits for
+    // capacity holds the first connection's exchange lock until it finishes,
+    // and the wire protocol cannot multiplex two in-flight requests.
+    let resource_client = Arc::new(IpcClient::connect(false).await?);
 
     // Create app state
     let mut app = App::new(namespace_filter);
     app.compact = compact || settings().tui.compact;
     app.refresh(&client).await?;
+    if resources {
+        app.view = app::View::Resources;
+        app.apply_resource_refresh(resource_client.get_resources().await);
+    }
 
     // Run main loop
-    run_app(terminal, &mut app, &client).await
+    run_app(terminal, &mut app, &client, &resource_client).await
 }
 
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     client: &Arc<IpcClient>,
+    resource_client: &Arc<IpcClient>,
 ) -> Result<()> {
     let s = settings();
     let tick_rate = s.tui_tick_rate();
     let refresh_rate = s.tui_refresh_rate();
     let mut last_refresh = std::time::Instant::now();
+    let mut last_resource_refresh = std::time::Instant::now();
+    let mut resource_poll_in_flight = false;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TaskResult>();
     // True while an IPC operation (start/stop/etc.) is in flight.
@@ -386,6 +412,11 @@ async fn run_app(
                 TaskResult::RefreshNetwork(listeners) => {
                     app.apply_network_refresh(listeners);
                 }
+                TaskResult::RefreshResources(result) => {
+                    resource_poll_in_flight = false;
+                    app.apply_resource_refresh(result);
+                    last_resource_refresh = std::time::Instant::now();
+                }
             }
         }
 
@@ -464,6 +495,10 @@ async fn run_app(
                         true,
                         app.namespace_filter.clone(),
                     );
+                }
+                event::Action::RefreshResources if !resource_poll_in_flight => {
+                    resource_poll_in_flight = true;
+                    spawn_resource_refresh(Arc::clone(resource_client), tx.clone());
                 }
                 event::Action::OpenEditorNew => {
                     app.open_file_selector();
@@ -651,9 +686,30 @@ async fn run_app(
             // Optimistically advance the timer so we don't spam refreshes
             last_refresh = std::time::Instant::now();
         }
+
+        // Resource polling is independent of daemon start/stop so a live
+        // view keeps updating while a long oneshot holds `in_flight`.
+        if app.view == app::View::Resources
+            && last_resource_refresh.elapsed() >= refresh_rate
+            && !resource_poll_in_flight
+        {
+            resource_poll_in_flight = true;
+            spawn_resource_refresh(Arc::clone(resource_client), tx.clone());
+            last_resource_refresh = std::time::Instant::now();
+        }
     }
 
     Ok(())
+}
+
+fn spawn_resource_refresh(
+    client: Arc<IpcClient>,
+    tx: tokio::sync::mpsc::UnboundedSender<TaskResult>,
+) {
+    tokio::spawn(async move {
+        let snapshot = client.get_resources().await;
+        let _ = tx.send(TaskResult::RefreshResources(snapshot));
+    });
 }
 
 fn spawn_refresh(
