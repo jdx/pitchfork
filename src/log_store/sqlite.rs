@@ -104,6 +104,13 @@ const PARALLEL_QUERY_THRESHOLD: usize = 200_000;
 /// genuinely stuck writer still surfaces as an error rather than hanging.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Value of `PRAGMA auto_vacuum` for incremental mode.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+/// Fraction of a legacy (`auto_vacuum = NONE`) database that must be free
+/// before it is worth the full `VACUUM` that converts it.
+const VACUUM_MIN_FREE_RATIO: f64 = 0.25;
+
 /// Put the database into WAL mode, tolerating a lost race.
 ///
 /// Switching journal modes needs an exclusive lock and, unlike ordinary
@@ -156,6 +163,12 @@ impl SqliteLogStore {
         add_regexp_function(&conn)?;
 
         enable_wal(&conn);
+
+        // Only takes effect while the database has no tables yet, so new
+        // stores can give deleted pages back to the filesystem; existing ones
+        // are converted by `reclaim_space` once there is something to reclaim.
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+            .into_diagnostic()?;
 
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
@@ -230,6 +243,41 @@ impl SqliteLogStore {
             conn: Mutex::new(conn),
             path,
         })
+    }
+
+    /// Give pages freed by retention pruning back to the filesystem.
+    ///
+    /// Deleted rows only move pages to SQLite's freelist, so without this the
+    /// file never shrinks. Stores created with `auto_vacuum = INCREMENTAL`
+    /// release the freelist with `incremental_vacuum`. Stores created before
+    /// that was set (`auto_vacuum = NONE`) are converted with a one-time
+    /// `VACUUM`, but only when at least [`VACUUM_MIN_FREE_RATIO`] of the file
+    /// is free, since `VACUUM` rewrites the whole database while holding the
+    /// write lock. Returns the number of bytes released.
+    pub fn reclaim_space(&self) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let pragma = |name: &str| -> Result<i64> {
+            conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .into_diagnostic()
+        };
+        let page_size = pragma("page_size")?;
+        let before = pragma("freelist_count")?;
+        if before == 0 {
+            return Ok(0);
+        }
+        if pragma("auto_vacuum")? == AUTO_VACUUM_INCREMENTAL {
+            conn.execute_batch("PRAGMA incremental_vacuum;")
+                .into_diagnostic()?;
+        } else {
+            let total = pragma("page_count")?;
+            if (before as f64) < (total as f64) * VACUUM_MIN_FREE_RATIO {
+                return Ok(0);
+            }
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                .into_diagnostic()?;
+        }
+        let after = pragma("freelist_count")?;
+        Ok(((before - after).max(0) * page_size) as u64)
     }
 
     fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<LogEntry> {
@@ -1609,5 +1657,68 @@ mod tests {
                 entry.message
             );
         }
+    }
+
+    fn fill_and_prune(store: &SqliteLogStore, id: &DaemonId) {
+        let line = "x".repeat(512);
+        let batch: Vec<String> = (0..2000).map(|_| line.clone()).collect();
+        for _ in 0..10 {
+            store.append_batch(id, &batch).unwrap();
+        }
+        store
+            .rotate_by_count(id, 10, None)
+            .expect("rotation must succeed");
+    }
+
+    #[test]
+    fn reclaim_space_shrinks_new_store_after_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let store = SqliteLogStore::open(&path).unwrap();
+        let id = DaemonId::try_new("test", "noisy").unwrap();
+        fill_and_prune(&store, &id);
+        let before = std::fs::metadata(&path).unwrap().len();
+        let reclaimed = store.reclaim_space().unwrap();
+        assert!(reclaimed > 0);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after < before / 2, "before={before} after={after}");
+    }
+
+    #[test]
+    fn reclaim_space_converts_legacy_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        // Simulate a store created before auto_vacuum was set.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL;")
+                .unwrap();
+            conn.execute_batch("CREATE TABLE t (a INTEGER);").unwrap();
+        }
+        let store = SqliteLogStore::open(&path).unwrap();
+        let mode: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 0);
+        let id = DaemonId::try_new("test", "noisy").unwrap();
+        fill_and_prune(&store, &id);
+        assert!(store.reclaim_space().unwrap() > 0);
+        let mode: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 2);
+        assert_eq!(store.reclaim_space().unwrap(), 0);
     }
 }
