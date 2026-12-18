@@ -528,6 +528,7 @@ impl Supervisor {
             // Run log retention check no more than once per hour.
             let mut last_retention_check = tokio::time::Instant::now() - Duration::from_secs(3600);
             let mut retention_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut first_retention_pass = true;
             loop {
                 interval.tick().await;
                 if SUPERVISOR.last_refreshed_at.lock().await.elapsed() > interval_duration()
@@ -558,8 +559,12 @@ impl Supervisor {
                 if last_retention_check.elapsed() >= Duration::from_secs(3600)
                     && retention_task.as_ref().is_none_or(|h| h.is_finished())
                 {
-                    retention_task = Some(tokio::spawn(async {
-                        match SUPERVISOR.apply_log_retention().await {
+                    // The first pass runs right at supervisor startup; leave
+                    // reclaiming disk space (which can lock the store) to later ones.
+                    let reclaim = !first_retention_pass;
+                    first_retention_pass = false;
+                    retention_task = Some(tokio::spawn(async move {
+                        match SUPERVISOR.apply_log_retention(reclaim).await {
                             Ok(removed) if removed > 0 => {
                                 info!("log retention: pruned {removed} old entries")
                             }
@@ -689,7 +694,7 @@ impl Supervisor {
     ///
     /// Builds the global retention policy from settings, then iterates over all
     /// daemons in the merged config and applies per-daemon overrides when set.
-    async fn apply_log_retention(&self) -> Result<u64> {
+    async fn apply_log_retention(&self, reclaim: bool) -> Result<u64> {
         let settings = settings();
         let (global_age, global_age_warn) = if settings.logs.time_retention.is_empty() {
             (None, None)
@@ -848,12 +853,14 @@ impl Supervisor {
 
             // Runs every pass, even when pruning failed (for example an archive
             // hook error), so a failed rewrite or blocked checkpoint is retried.
-            match LOG_STORE.reclaim_space(retention_configured) {
-                Ok(bytes) if bytes > 0 => {
-                    debug!("log retention: reclaimed {bytes} bytes of disk space");
+            if reclaim {
+                match LOG_STORE.reclaim_space(retention_configured) {
+                    Ok(bytes) if bytes > 0 => {
+                        debug!("log retention: reclaimed {bytes} bytes of disk space");
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!("failed to reclaim log store disk space: {e}"),
                 }
-                Ok(_) => {}
-                Err(e) => warn!("failed to reclaim log store disk space: {e}"),
             }
 
             pruned
