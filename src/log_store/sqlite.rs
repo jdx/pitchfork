@@ -112,7 +112,9 @@ const WRITE_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(
 ///
 /// A legacy-store conversion (`reclaim_space`) holds the write lock for as
 /// long as a full `VACUUM` takes, far past `BUSY_TIMEOUT`. Keep waiting rather
-/// than fail, because callers drop a batch that errors.
+/// than fail, because callers drop a batch that errors. The cost is that
+/// output (and readiness checks) from a daemon is delayed, not lost, for the
+/// duration of that one-time conversion.
 fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
     let deadline = std::time::Instant::now() + WRITE_LOCK_PATIENCE;
     loop {
@@ -128,22 +130,19 @@ fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
     }
 }
 
-/// Checkpoint the WAL and truncate it, retrying briefly if a reader holds it
-/// back (the first column of the result row is 1 when the checkpoint was
-/// blocked). Gives up quietly: the next pass tries again.
+/// Checkpoint the WAL and truncate it.
+///
+/// A single attempt: a blocked checkpoint has already waited out the
+/// connection's `busy_timeout`, so retrying here would only hold the store
+/// lock longer. The first column of the result row is 1 when it was blocked;
+/// that is logged and the next retention pass tries again.
 fn checkpoint_truncate(conn: &Connection) -> Result<()> {
-    for attempt in 0..5 {
-        let busy: i64 = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-            .into_diagnostic()?;
-        if busy == 0 {
-            return Ok(());
-        }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .into_diagnostic()?;
+    if busy != 0 {
+        debug!("log store WAL checkpoint was blocked; will retry on the next pass");
     }
-    debug!("log store WAL checkpoint was blocked; will retry on the next pass");
     Ok(())
 }
 
