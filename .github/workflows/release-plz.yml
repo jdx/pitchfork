@@ -185,7 +185,7 @@ jobs:
       # release-plz-pr needs persisted credentials so the later
       # `git fetch` / `git push --force-with-lease` can authenticate.
       - name: Checkout repository
-        # jactionlint ignore=artipacked
+        # arbitre ignore=artipacked
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
