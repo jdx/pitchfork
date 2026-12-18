@@ -331,7 +331,7 @@ impl SqliteLogStore {
             // Nothing to free, but an earlier pass may not have been able to
             // truncate the WAL.
             checkpoint_truncate(&conn)?;
-            return Ok(0);
+            return Ok(size_before.saturating_sub(self.file_len()));
         }
         if pragma("auto_vacuum")? == AUTO_VACUUM_INCREMENTAL {
             // Each step frees one page, so the statement has to be run to
