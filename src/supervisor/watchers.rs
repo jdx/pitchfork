@@ -527,6 +527,7 @@ impl Supervisor {
             let mut health_tasks: HashMap<DaemonId, tokio::task::JoinHandle<()>> = HashMap::new();
             // Run log retention check no more than once per hour.
             let mut last_retention_check = tokio::time::Instant::now() - Duration::from_secs(3600);
+            let mut retention_task: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 interval.tick().await;
                 if SUPERVISOR.last_refreshed_at.lock().await.elapsed() > interval_duration()
@@ -551,14 +552,21 @@ impl Supervisor {
                 // `cd`.
                 SUPERVISOR.check_idle_daemons().await;
                 // Apply log retention policy if configured.
-                if last_retention_check.elapsed() >= Duration::from_secs(3600) {
-                    match SUPERVISOR.apply_log_retention().await {
-                        Ok(removed) if removed > 0 => {
-                            info!("log retention: pruned {removed} old entries")
+                // Runs on its own task so a long pass (an archive hook, or the
+                // one-time VACUUM of a legacy log store) cannot stall resource
+                // limit enforcement; the handle guards against overlap.
+                if last_retention_check.elapsed() >= Duration::from_secs(3600)
+                    && retention_task.as_ref().is_none_or(|h| h.is_finished())
+                {
+                    retention_task = Some(tokio::spawn(async {
+                        match SUPERVISOR.apply_log_retention().await {
+                            Ok(removed) if removed > 0 => {
+                                info!("log retention: pruned {removed} old entries")
+                            }
+                            Ok(_) => {}
+                            Err(e) => warn!("log retention: failed to prune logs: {e}"),
                         }
-                        Ok(_) => {}
-                        Err(e) => warn!("log retention: failed to prune logs: {e}"),
-                    }
+                    }));
                     last_retention_check = tokio::time::Instant::now();
                 }
             }

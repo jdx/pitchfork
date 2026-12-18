@@ -216,8 +216,17 @@ impl SqliteLogStore {
         // come before `enable_wal` writes the header. New stores can then give
         // deleted pages back to the filesystem; existing ones are converted by
         // `reclaim_space` once there is something to reclaim.
-        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+        //
+        // Skipped for an existing database: the setting is a no-op there and
+        // still needs a write lock, which a busy peer could hold past the
+        // timeout and make `open` fail.
+        let is_new: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
             .into_diagnostic()?;
+        if is_new == 0 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+                .into_diagnostic()?;
+        }
 
         enable_wal(&conn);
 
@@ -304,14 +313,19 @@ impl SqliteLogStore {
     /// that was set (`auto_vacuum = NONE`) are converted with a one-time
     /// `VACUUM`, but only when at least [`VACUUM_MIN_FREE_RATIO`] of the file
     /// is free, since `VACUUM` rewrites the whole database while holding the
-    /// write lock. Returns the number of bytes released.
+    /// write lock. Returns the number of bytes the database file shrank by, which is 0
+    /// while a blocked checkpoint keeps the freed pages in the WAL.
+    fn file_len(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+    }
+
     pub fn reclaim_space(&self) -> Result<u64> {
         let conn = self.conn.lock().unwrap();
         let pragma = |name: &str| -> Result<i64> {
             conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
                 .into_diagnostic()
         };
-        let page_size = pragma("page_size")?;
+        let size_before = self.file_len();
         let before = pragma("freelist_count")?;
         if before == 0 {
             // Nothing to free, but an earlier pass may not have been able to
@@ -338,8 +352,7 @@ impl SqliteLogStore {
         // The freed pages sit in the WAL until it is checkpointed, so the main
         // file would not shrink if no further writes trigger one.
         checkpoint_truncate(&conn)?;
-        let after = pragma("freelist_count")?;
-        Ok(((before - after).max(0) * page_size) as u64)
+        Ok(size_before.saturating_sub(self.file_len()))
     }
 
     fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<LogEntry> {
