@@ -833,7 +833,7 @@ impl Supervisor {
 
             // Runs every pass, not only after deletions: with nothing left to
             // free it just retries a checkpoint an earlier pass could not finish.
-            match LOG_STORE.reclaim_space() {
+            match LOG_STORE.reclaim_space(total > 0) {
                 Ok(bytes) if bytes > 0 => {
                     debug!("log retention: reclaimed {bytes} bytes of disk space");
                 }

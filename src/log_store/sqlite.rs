@@ -312,14 +312,14 @@ impl SqliteLogStore {
     /// release the freelist with `incremental_vacuum`. Stores created before
     /// that was set (`auto_vacuum = NONE`) are converted with a one-time
     /// `VACUUM`, but only when at least [`VACUUM_MIN_FREE_RATIO`] of the file
-    /// is free, since `VACUUM` rewrites the whole database while holding the
+    /// is free and `convert_legacy` is set (the caller just pruned rows), since `VACUUM` rewrites the whole database while holding the
     /// write lock. Returns the number of bytes the database file shrank by, which is 0
     /// while a blocked checkpoint keeps the freed pages in the WAL.
     fn file_len(&self) -> u64 {
         std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
     }
 
-    pub fn reclaim_space(&self) -> Result<u64> {
+    pub fn reclaim_space(&self, convert_legacy: bool) -> Result<u64> {
         let conn = self.conn.lock().unwrap();
         let pragma = |name: &str| -> Result<i64> {
             conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
@@ -343,7 +343,7 @@ impl SqliteLogStore {
             while rows.next().into_diagnostic()?.is_some() {}
         } else {
             let total = pragma("page_count")?;
-            if (before as f64) < (total as f64) * VACUUM_MIN_FREE_RATIO {
+            if !convert_legacy || (before as f64) < (total as f64) * VACUUM_MIN_FREE_RATIO {
                 return Ok(0);
             }
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
@@ -1753,7 +1753,7 @@ mod tests {
         let id = DaemonId::try_new("test", "noisy").unwrap();
         fill_and_prune(&store, &id);
         let before = std::fs::metadata(&path).unwrap().len();
-        let reclaimed = store.reclaim_space().unwrap();
+        let reclaimed = store.reclaim_space(true).unwrap();
         assert!(reclaimed > 0);
         store
             .conn
@@ -1786,7 +1786,7 @@ mod tests {
         assert_eq!(mode, 0);
         let id = DaemonId::try_new("test", "noisy").unwrap();
         fill_and_prune(&store, &id);
-        assert!(store.reclaim_space().unwrap() > 0);
+        assert!(store.reclaim_space(true).unwrap() > 0);
         let mode: i64 = store
             .conn
             .lock()
@@ -1794,6 +1794,6 @@ mod tests {
             .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, 2);
-        assert_eq!(store.reclaim_space().unwrap(), 0);
+        assert_eq!(store.reclaim_space(true).unwrap(), 0);
     }
 }
