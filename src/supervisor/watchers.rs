@@ -823,14 +823,14 @@ impl Supervisor {
                     LOG_STORE.apply_retention_for_daemon(&id, &effective_policy, effective_hook)?;
             }
 
-            if total > 0 {
-                match LOG_STORE.reclaim_space() {
-                    Ok(bytes) if bytes > 0 => {
-                        debug!("log retention: reclaimed {bytes} bytes of disk space");
-                    }
-                    Ok(_) => {}
-                    Err(e) => warn!("failed to reclaim log store disk space: {e}"),
+            // Runs every pass, not only after deletions: with nothing left to
+            // free it just retries a checkpoint an earlier pass could not finish.
+            match LOG_STORE.reclaim_space() {
+                Ok(bytes) if bytes > 0 => {
+                    debug!("log retention: reclaimed {bytes} bytes of disk space");
                 }
+                Ok(_) => {}
+                Err(e) => warn!("failed to reclaim log store disk space: {e}"),
             }
 
             Ok::<u64, miette::Error>(total)

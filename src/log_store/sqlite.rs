@@ -132,17 +132,25 @@ fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
 
 /// Checkpoint the WAL and truncate it.
 ///
-/// A single attempt: a blocked checkpoint has already waited out the
-/// connection's `busy_timeout`, so retrying here would only hold the store
-/// lock longer. The first column of the result row is 1 when it was blocked;
-/// that is logged and the next retention pass tries again.
+/// The first column of the result row is 1 when the checkpoint was blocked.
+/// SQLite reports that immediately when another connection is mid-checkpoint,
+/// without consulting `busy_timeout`, so a few short retries are cheap; a
+/// reader that holds on longer is left for the next retention pass, which
+/// calls this again even when it deletes nothing.
 fn checkpoint_truncate(conn: &Connection) -> Result<()> {
-    let busy: i64 = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-        .into_diagnostic()?;
-    if busy != 0 {
-        debug!("log store WAL checkpoint was blocked; will retry on the next pass");
+    const ATTEMPTS: usize = 3;
+    for attempt in 0..ATTEMPTS {
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .into_diagnostic()?;
+        if busy == 0 {
+            return Ok(());
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
+    debug!("log store WAL checkpoint was blocked; will retry on the next pass");
     Ok(())
 }
 
