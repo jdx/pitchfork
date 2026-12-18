@@ -5,7 +5,7 @@ use crate::log_store::{
     ArchiveHook, FieldFilter, LogEntry, LogQuery, LogStore, MessageFilter, escape_like_pattern,
 };
 use chrono::{DateTime, Local, TimeZone};
-use log::error;
+use log::{debug, error};
 use miette::IntoDiagnostic;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashSet;
@@ -107,6 +107,45 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long an append keeps retrying for the write lock, so that it outlasts
 /// a one-time `VACUUM` of a large legacy database.
 const WRITE_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Begin an immediate write transaction, waiting through lock contention.
+///
+/// A legacy-store conversion (`reclaim_space`) holds the write lock for as
+/// long as a full `VACUUM` takes, far past `BUSY_TIMEOUT`. Keep waiting rather
+/// than fail, because callers drop a batch that errors.
+fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+    let deadline = std::time::Instant::now() + WRITE_LOCK_PATIENCE;
+    loop {
+        match rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate) {
+            Ok(tx) => return Ok(tx),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && std::time::Instant::now() < deadline => {}
+            Err(e) => return Err(e).into_diagnostic(),
+        }
+    }
+}
+
+/// Checkpoint the WAL and truncate it, retrying briefly if a reader holds it
+/// back (the first column of the result row is 1 when the checkpoint was
+/// blocked). Gives up quietly: the next pass tries again.
+fn checkpoint_truncate(conn: &Connection) -> Result<()> {
+    for attempt in 0..5 {
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .into_diagnostic()?;
+        if busy == 0 {
+            return Ok(());
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    debug!("log store WAL checkpoint was blocked; will retry on the next pass");
+    Ok(())
+}
 
 /// Value of `PRAGMA auto_vacuum` for incremental mode.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
@@ -268,6 +307,9 @@ impl SqliteLogStore {
         let page_size = pragma("page_size")?;
         let before = pragma("freelist_count")?;
         if before == 0 {
+            // Nothing to free, but an earlier pass may not have been able to
+            // truncate the WAL.
+            checkpoint_truncate(&conn)?;
             return Ok(0);
         }
         if pragma("auto_vacuum")? == AUTO_VACUUM_INCREMENTAL {
@@ -288,8 +330,7 @@ impl SqliteLogStore {
         }
         // The freed pages sit in the WAL until it is checkpointed, so the main
         // file would not shrink if no further writes trigger one.
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-            .into_diagnostic()?;
+        checkpoint_truncate(&conn)?;
         let after = pragma("freelist_count")?;
         Ok(((before - after).max(0) * page_size) as u64)
     }
@@ -1068,7 +1109,7 @@ impl LogStore for SqliteLogStore {
         }
         let id = daemon_id.qualified();
 
-        let mut conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap();
         // IMMEDIATE acquires the write lock at BEGIN, and we sample only after
         // that, so timestamp order matches commit order even across processes
         // (sink subprocesses and the supervisor each hold their own
@@ -1077,18 +1118,7 @@ impl LogStore for SqliteLogStore {
         // A legacy-store conversion (`reclaim_space`) holds the write lock for
         // as long as a full `VACUUM` takes, far past `BUSY_TIMEOUT`. Keep
         // waiting rather than fail, because callers drop a batch that errors.
-        let deadline = std::time::Instant::now() + WRITE_LOCK_PATIENCE;
-        let tx = loop {
-            match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-                Ok(tx) => break tx,
-                Err(rusqlite::Error::SqliteFailure(e, _))
-                    if matches!(
-                        e.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    ) && std::time::Instant::now() < deadline => {}
-                Err(e) => return Err(e).into_diagnostic(),
-            }
-        };
+        let tx = begin_write(&conn)?;
         let base_ts = Local::now().timestamp_millis();
         {
             let mut stmt = tx
@@ -1134,14 +1164,12 @@ impl LogStore for SqliteLogStore {
         }
         let id = daemon_id.qualified();
 
-        let mut conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap();
         // IMMEDIATE acquires the write lock at BEGIN, and we sample only after
         // that, so timestamp order matches commit order even across processes
         // (sink subprocesses and the supervisor each hold their own
         // SqliteLogStore instance on the same database).
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .into_diagnostic()?;
+        let tx = begin_write(&conn)?;
         let base_ts = Local::now().timestamp_millis();
         {
             let mut stmt = tx
