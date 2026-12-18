@@ -5,7 +5,7 @@ use crate::log_store::{
     ArchiveHook, FieldFilter, LogEntry, LogQuery, LogStore, MessageFilter, escape_like_pattern,
 };
 use chrono::{DateTime, Local, TimeZone};
-use log::error;
+use log::{debug, error};
 use miette::IntoDiagnostic;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashSet;
@@ -104,6 +104,63 @@ const PARALLEL_QUERY_THRESHOLD: usize = 200_000;
 /// genuinely stuck writer still surfaces as an error rather than hanging.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long an append keeps retrying for the write lock, so that it outlasts
+/// a one-time `VACUUM` of a large legacy database.
+const WRITE_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Begin an immediate write transaction, waiting through lock contention.
+///
+/// A legacy-store conversion (`reclaim_space`) holds the write lock for as
+/// long as a full `VACUUM` takes, far past `BUSY_TIMEOUT`. Keep waiting rather
+/// than fail, because callers drop a batch that errors. The cost is that
+/// output (and readiness checks) from a daemon is delayed, not lost, for the
+/// duration of that one-time conversion.
+fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+    let deadline = std::time::Instant::now() + WRITE_LOCK_PATIENCE;
+    loop {
+        match rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate) {
+            Ok(tx) => return Ok(tx),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && std::time::Instant::now() < deadline => {}
+            Err(e) => return Err(e).into_diagnostic(),
+        }
+    }
+}
+
+/// Checkpoint the WAL and truncate it.
+///
+/// The first column of the result row is 1 when the checkpoint was blocked.
+/// SQLite reports that immediately when another connection is mid-checkpoint,
+/// without consulting `busy_timeout`, so a few short retries are cheap; a
+/// reader that holds on longer is left for the next retention pass, which
+/// calls this again even when it deletes nothing.
+fn checkpoint_truncate(conn: &Connection) -> Result<()> {
+    const ATTEMPTS: usize = 3;
+    for attempt in 0..ATTEMPTS {
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .into_diagnostic()?;
+        if busy == 0 {
+            return Ok(());
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    debug!("log store WAL checkpoint was blocked; will retry on the next pass");
+    Ok(())
+}
+
+/// Value of `PRAGMA auto_vacuum` for incremental mode.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+/// Fraction of a legacy (`auto_vacuum = NONE`) database that must be free
+/// before it is worth the full `VACUUM` that converts it.
+const VACUUM_MIN_FREE_RATIO: f64 = 0.25;
+
 /// Put the database into WAL mode, tolerating a lost race.
 ///
 /// Switching journal modes needs an exclusive lock and, unlike ordinary
@@ -154,6 +211,22 @@ impl SqliteLogStore {
         conn.busy_timeout(BUSY_TIMEOUT).into_diagnostic()?;
 
         add_regexp_function(&conn)?;
+
+        // Only takes effect while the database has no content yet, so it must
+        // come before `enable_wal` writes the header. New stores can then give
+        // deleted pages back to the filesystem; existing ones are converted by
+        // `reclaim_space` once there is something to reclaim.
+        //
+        // Skipped for an existing database: the setting is a no-op there and
+        // still needs a write lock, which a busy peer could hold past the
+        // timeout and make `open` fail.
+        let is_new: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .into_diagnostic()?;
+        if is_new == 0 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+                .into_diagnostic()?;
+        }
 
         enable_wal(&conn);
 
@@ -230,6 +303,56 @@ impl SqliteLogStore {
             conn: Mutex::new(conn),
             path,
         })
+    }
+
+    /// Give pages freed by retention pruning back to the filesystem.
+    ///
+    /// Deleted rows only move pages to SQLite's freelist, so without this the
+    /// file never shrinks. Stores created with `auto_vacuum = INCREMENTAL`
+    /// release the freelist with `incremental_vacuum`. Stores created before
+    /// that was set (`auto_vacuum = NONE`) are converted with a one-time
+    /// `VACUUM`, but only when at least [`VACUUM_MIN_FREE_RATIO`] of the file
+    /// is free and `convert_legacy` is set (retention is configured), since `VACUUM` rewrites the whole database while holding the
+    /// write lock. Returns the number of bytes the database file shrank by, which is 0
+    /// while a blocked checkpoint keeps the freed pages in the WAL.
+    fn file_len(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn reclaim_space(&self, convert_legacy: bool) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let pragma = |name: &str| -> Result<i64> {
+            conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .into_diagnostic()
+        };
+        let size_before = self.file_len();
+        let before = pragma("freelist_count")?;
+        if before == 0 {
+            // Nothing to free, but an earlier pass may not have been able to
+            // truncate the WAL.
+            checkpoint_truncate(&conn)?;
+            return Ok(size_before.saturating_sub(self.file_len()));
+        }
+        if pragma("auto_vacuum")? == AUTO_VACUUM_INCREMENTAL {
+            // Each step frees one page, so the statement has to be run to
+            // completion rather than just executed once.
+            let mut stmt = conn
+                .prepare("PRAGMA incremental_vacuum")
+                .into_diagnostic()?;
+            let mut rows = stmt.query([]).into_diagnostic()?;
+            while rows.next().into_diagnostic()?.is_some() {}
+        } else {
+            let total = pragma("page_count")?;
+            if !convert_legacy || (before as f64) < (total as f64) * VACUUM_MIN_FREE_RATIO {
+                return Ok(0);
+            }
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                .into_diagnostic()?;
+        }
+        // The freed pages sit in the WAL until it is checkpointed, so the main
+        // file would not shrink if no further writes trigger one.
+        checkpoint_truncate(&conn)?;
+        Ok(size_before.saturating_sub(self.file_len()))
     }
 
     fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<LogEntry> {
@@ -1006,14 +1129,16 @@ impl LogStore for SqliteLogStore {
         }
         let id = daemon_id.qualified();
 
-        let mut conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap();
         // IMMEDIATE acquires the write lock at BEGIN, and we sample only after
         // that, so timestamp order matches commit order even across processes
         // (sink subprocesses and the supervisor each hold their own
         // SqliteLogStore instance on the same database).
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .into_diagnostic()?;
+        //
+        // A legacy-store conversion (`reclaim_space`) holds the write lock for
+        // as long as a full `VACUUM` takes, far past `BUSY_TIMEOUT`. Keep
+        // waiting rather than fail, because callers drop a batch that errors.
+        let tx = begin_write(&conn)?;
         let base_ts = Local::now().timestamp_millis();
         {
             let mut stmt = tx
@@ -1059,14 +1184,12 @@ impl LogStore for SqliteLogStore {
         }
         let id = daemon_id.qualified();
 
-        let mut conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap();
         // IMMEDIATE acquires the write lock at BEGIN, and we sample only after
         // that, so timestamp order matches commit order even across processes
         // (sink subprocesses and the supervisor each hold their own
         // SqliteLogStore instance on the same database).
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .into_diagnostic()?;
+        let tx = begin_write(&conn)?;
         let base_ts = Local::now().timestamp_millis();
         {
             let mut stmt = tx
@@ -1609,5 +1732,68 @@ mod tests {
                 entry.message
             );
         }
+    }
+
+    fn fill_and_prune(store: &SqliteLogStore, id: &DaemonId) {
+        let line = "x".repeat(512);
+        let batch: Vec<String> = (0..2000).map(|_| line.clone()).collect();
+        for _ in 0..10 {
+            store.append_batch(id, &batch).unwrap();
+        }
+        store
+            .rotate_by_count(id, 10, None)
+            .expect("rotation must succeed");
+    }
+
+    #[test]
+    fn reclaim_space_shrinks_new_store_after_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let store = SqliteLogStore::open(&path).unwrap();
+        let id = DaemonId::try_new("test", "noisy").unwrap();
+        fill_and_prune(&store, &id);
+        let before = std::fs::metadata(&path).unwrap().len();
+        let reclaimed = store.reclaim_space(true).unwrap();
+        assert!(reclaimed > 0);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after < before / 2, "before={before} after={after}");
+    }
+
+    #[test]
+    fn reclaim_space_converts_legacy_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        // Simulate a store created before auto_vacuum was set.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL;")
+                .unwrap();
+            conn.execute_batch("CREATE TABLE t (a INTEGER);").unwrap();
+        }
+        let store = SqliteLogStore::open(&path).unwrap();
+        let mode: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 0);
+        let id = DaemonId::try_new("test", "noisy").unwrap();
+        fill_and_prune(&store, &id);
+        assert!(store.reclaim_space(true).unwrap() > 0);
+        let mode: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 2);
+        assert_eq!(store.reclaim_space(true).unwrap(), 0);
     }
 }

@@ -2375,22 +2375,30 @@ impl Supervisor {
             let mut log_flush_interval = tokio::time::interval(LOG_FLUSH_INTERVAL);
             log_flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            let flush_logs =
-                |buffer: &mut Vec<crate::log_parse::ParsedLog>,
-                 pending: &mut Vec<tokio::task::JoinHandle<()>>| {
-                    pending.retain(|handle| !handle.is_finished());
-                    if buffer.is_empty() {
-                        return;
+            let flush_logs = |buffer: &mut Vec<crate::log_parse::ParsedLog>,
+                              pending: &mut Vec<tokio::task::JoinHandle<()>>,
+                              force: bool| {
+                pending.retain(|handle| !handle.is_finished());
+                if buffer.is_empty() {
+                    return;
+                }
+                // Writes to the store serialize anyway, so keep one in
+                // flight and let lines accumulate here meanwhile. Otherwise
+                // a long store maintenance pass queues a blocking-pool job
+                // per tick, which can starve other blocking work such as PTY
+                // reads. The final flush at exit is forced.
+                if !force && !pending.is_empty() {
+                    return;
+                }
+                let store = Arc::clone(&log_store);
+                let id = id.clone();
+                let batch = std::mem::take(buffer);
+                pending.push(tokio::task::spawn_blocking(move || {
+                    if let Err(e) = store.append_structured_batch(&id, &batch) {
+                        error!("Failed to write batch to log for daemon {id}: {e}");
                     }
-                    let store = Arc::clone(&log_store);
-                    let id = id.clone();
-                    let batch = std::mem::take(buffer);
-                    pending.push(tokio::task::spawn_blocking(move || {
-                        if let Err(e) = store.append_structured_batch(&id, &batch) {
-                            error!("Failed to write batch to log for daemon {id}: {e}");
-                        }
-                    }))
-                };
+                }))
+            };
 
             // SQLite WAL mode provides automatic durability; no explicit flush needed.
 
@@ -2788,7 +2796,7 @@ impl Supervisor {
                             warn!("daemon {id}: {message}");
                             // In the daemon's log, which a waiting `start` prints.
                             log_buffer.push(parse_line(&message));
-                            flush_logs(&mut log_buffer, &mut pending_log_writes);
+                            flush_logs(&mut log_buffer, &mut pending_log_writes, false);
                         }
                     }
                     _ = async {
@@ -3032,7 +3040,7 @@ impl Supervisor {
                             let parsed = parse_line(&line);
                             log_buffer.push(parsed);
                             if log_buffer.len() >= LOG_BATCH_SIZE {
-                                flush_logs(&mut log_buffer, &mut pending_log_writes);
+                                flush_logs(&mut log_buffer, &mut pending_log_writes, false);
                             }
                         }
                         trace!("output: {id} {line}");
@@ -3051,7 +3059,15 @@ impl Supervisor {
                             // readiness, so collect_startup_logs sees the line
                             // that triggered the match (and any co-buffered lines)
                             // in SQLite.
-                            flush_logs(&mut log_buffer, &mut pending_log_writes);
+                            //
+                            // Let any in-flight write land first, so lines stay
+                            // in order, then force the rest out: a normal flush
+                            // would skip while a write is pending and leave the
+                            // matching line in the buffer.
+                            for handle in pending_log_writes.drain(..) {
+                                let _ = handle.await;
+                            }
+                            flush_logs(&mut log_buffer, &mut pending_log_writes, true);
                             for handle in pending_log_writes.drain(..) {
                                 let _ = handle.await;
                             }
@@ -3102,7 +3118,7 @@ impl Supervisor {
                         tokio::task::yield_now().await;
                     }
                     _ = log_flush_interval.tick() => {
-                        flush_logs(&mut log_buffer, &mut pending_log_writes);
+                        flush_logs(&mut log_buffer, &mut pending_log_writes, false);
                     }
                 }
                 if ready_notified {
@@ -3162,7 +3178,7 @@ impl Supervisor {
             }
             // Flush any remaining log lines (including drained) before the process exits.
             // Await the flush to guarantee all buffered logs are persisted before cleanup.
-            flush_logs(&mut log_buffer, &mut pending_log_writes);
+            flush_logs(&mut log_buffer, &mut pending_log_writes, true);
             for handle in pending_log_writes {
                 let _ = handle.await;
             }

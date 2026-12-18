@@ -527,6 +527,8 @@ impl Supervisor {
             let mut health_tasks: HashMap<DaemonId, tokio::task::JoinHandle<()>> = HashMap::new();
             // Run log retention check no more than once per hour.
             let mut last_retention_check = tokio::time::Instant::now() - Duration::from_secs(3600);
+            let mut retention_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut first_retention_pass = true;
             loop {
                 interval.tick().await;
                 if SUPERVISOR.last_refreshed_at.lock().await.elapsed() > interval_duration()
@@ -551,14 +553,25 @@ impl Supervisor {
                 // `cd`.
                 SUPERVISOR.check_idle_daemons().await;
                 // Apply log retention policy if configured.
-                if last_retention_check.elapsed() >= Duration::from_secs(3600) {
-                    match SUPERVISOR.apply_log_retention().await {
-                        Ok(removed) if removed > 0 => {
-                            info!("log retention: pruned {removed} old entries")
+                // Runs on its own task so a long pass (an archive hook, or the
+                // one-time VACUUM of a legacy log store) cannot stall resource
+                // limit enforcement; the handle guards against overlap.
+                if last_retention_check.elapsed() >= Duration::from_secs(3600)
+                    && retention_task.as_ref().is_none_or(|h| h.is_finished())
+                {
+                    // The first pass runs right at supervisor startup; leave
+                    // reclaiming disk space (which can lock the store) to later ones.
+                    let reclaim = !first_retention_pass;
+                    first_retention_pass = false;
+                    retention_task = Some(tokio::spawn(async move {
+                        match SUPERVISOR.apply_log_retention(reclaim).await {
+                            Ok(removed) if removed > 0 => {
+                                info!("log retention: pruned {removed} old entries")
+                            }
+                            Ok(_) => {}
+                            Err(e) => warn!("log retention: failed to prune logs: {e}"),
                         }
-                        Ok(_) => {}
-                        Err(e) => warn!("log retention: failed to prune logs: {e}"),
-                    }
+                    }));
                     last_retention_check = tokio::time::Instant::now();
                 }
             }
@@ -681,7 +694,7 @@ impl Supervisor {
     ///
     /// Builds the global retention policy from settings, then iterates over all
     /// daemons in the merged config and applies per-daemon overrides when set.
-    async fn apply_log_retention(&self) -> Result<u64> {
+    async fn apply_log_retention(&self, reclaim: bool) -> Result<u64> {
         let settings = settings();
         let (global_age, global_age_warn) = if settings.logs.time_retention.is_empty() {
             (None, None)
@@ -803,27 +816,54 @@ impl Supervisor {
             .map(|(id, _, _)| id.clone())
             .collect();
 
+        // Legacy-store conversion is only allowed where the operator opted in to
+        // pruning at all, and stays eligible on later passes if an earlier
+        // attempt failed or found nothing to delete.
+        let retention_configured = global_policy.age.is_some()
+            || global_policy.count.is_some()
+            || per_daemon_policies
+                .iter()
+                .any(|(_, p, _)| p.age.is_some() || p.count.is_some());
+
         // Offload blocking SQLite work to a dedicated thread.
         let total_removed = tokio::task::spawn_blocking(move || {
-            let mut total = LOG_STORE.apply_retention(
-                &global_policy,
-                &excluded,
-                global_archive_hook.as_ref(),
-            )?;
+            let pruned = (|| -> Result<u64> {
+                let mut total = LOG_STORE.apply_retention(
+                    &global_policy,
+                    &excluded,
+                    global_archive_hook.as_ref(),
+                )?;
 
-            // For daemons with per-daemon overrides, apply their specific policy,
-            // falling back to the global setting for any dimension they don't override.
-            for (id, policy, hook) in per_daemon_policies {
-                let effective_policy = RetentionPolicy {
-                    age: policy.age.or(global_policy.age),
-                    count: policy.count.or(global_policy.count),
-                };
-                let effective_hook = hook.as_ref().or(global_archive_hook.as_ref());
-                total +=
-                    LOG_STORE.apply_retention_for_daemon(&id, &effective_policy, effective_hook)?;
+                // For daemons with per-daemon overrides, apply their specific policy,
+                // falling back to the global setting for any dimension they don't override.
+                for (id, policy, hook) in per_daemon_policies {
+                    let effective_policy = RetentionPolicy {
+                        age: policy.age.or(global_policy.age),
+                        count: policy.count.or(global_policy.count),
+                    };
+                    let effective_hook = hook.as_ref().or(global_archive_hook.as_ref());
+                    total += LOG_STORE.apply_retention_for_daemon(
+                        &id,
+                        &effective_policy,
+                        effective_hook,
+                    )?;
+                }
+                Ok(total)
+            })();
+
+            // Runs every pass, even when pruning failed (for example an archive
+            // hook error), so a failed rewrite or blocked checkpoint is retried.
+            if reclaim {
+                match LOG_STORE.reclaim_space(retention_configured) {
+                    Ok(bytes) if bytes > 0 => {
+                        debug!("log retention: reclaimed {bytes} bytes of disk space");
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!("failed to reclaim log store disk space: {e}"),
+                }
             }
 
-            Ok::<u64, miette::Error>(total)
+            pruned
         })
         .await
         .map_err(|e| miette::miette!("retention task panicked: {e}"))??;
