@@ -263,7 +263,7 @@ fn draw_daemon_table(f: &mut Frame, area: Rect, app: &mut App) {
         ("CPU", Some(SortColumn::Cpu)),
         ("Mem", Some(SortColumn::Memory)),
         ("Uptime", Some(SortColumn::Uptime)),
-        ("Error", None),
+        ("Details", None),
     ];
     let mut header_cells: Vec<Cell> = if show_checkbox {
         vec![Cell::from("☐").style(Style::default().fg(theme().orange).bold())]
