@@ -811,6 +811,15 @@ impl Supervisor {
             .map(|(id, _, _)| id.clone())
             .collect();
 
+        // Legacy-store conversion is only allowed where the operator opted in to
+        // pruning at all, and stays eligible on later passes if an earlier
+        // attempt failed or found nothing to delete.
+        let retention_configured = global_policy.age.is_some()
+            || global_policy.count.is_some()
+            || per_daemon_policies
+                .iter()
+                .any(|(_, p, _)| p.age.is_some() || p.count.is_some());
+
         // Offload blocking SQLite work to a dedicated thread.
         let total_removed = tokio::task::spawn_blocking(move || {
             let mut total = LOG_STORE.apply_retention(
@@ -831,9 +840,9 @@ impl Supervisor {
                     LOG_STORE.apply_retention_for_daemon(&id, &effective_policy, effective_hook)?;
             }
 
-            // Runs every pass, not only after deletions: with nothing left to
-            // free it just retries a checkpoint an earlier pass could not finish.
-            match LOG_STORE.reclaim_space(total > 0) {
+            // Runs every pass, not only after deletions, so a failed rewrite or
+            // a blocked checkpoint is retried.
+            match LOG_STORE.reclaim_space(retention_configured) {
                 Ok(bytes) if bytes > 0 => {
                     debug!("log retention: reclaimed {bytes} bytes of disk space");
                 }

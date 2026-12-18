@@ -312,7 +312,7 @@ impl SqliteLogStore {
     /// release the freelist with `incremental_vacuum`. Stores created before
     /// that was set (`auto_vacuum = NONE`) are converted with a one-time
     /// `VACUUM`, but only when at least [`VACUUM_MIN_FREE_RATIO`] of the file
-    /// is free and `convert_legacy` is set (the caller just pruned rows), since `VACUUM` rewrites the whole database while holding the
+    /// is free and `convert_legacy` is set (retention is configured), since `VACUUM` rewrites the whole database while holding the
     /// write lock. Returns the number of bytes the database file shrank by, which is 0
     /// while a blocked checkpoint keeps the freed pages in the WAL.
     fn file_len(&self) -> u64 {
