@@ -104,6 +104,10 @@ const PARALLEL_QUERY_THRESHOLD: usize = 200_000;
 /// genuinely stuck writer still surfaces as an error rather than hanging.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long an append keeps retrying for the write lock, so that it outlasts
+/// a one-time `VACUUM` of a large legacy database.
+const WRITE_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// Value of `PRAGMA auto_vacuum` for incremental mode.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 
@@ -162,13 +166,14 @@ impl SqliteLogStore {
 
         add_regexp_function(&conn)?;
 
-        enable_wal(&conn);
-
-        // Only takes effect while the database has no tables yet, so new
-        // stores can give deleted pages back to the filesystem; existing ones
-        // are converted by `reclaim_space` once there is something to reclaim.
+        // Only takes effect while the database has no content yet, so it must
+        // come before `enable_wal` writes the header. New stores can then give
+        // deleted pages back to the filesystem; existing ones are converted by
+        // `reclaim_space` once there is something to reclaim.
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .into_diagnostic()?;
+
+        enable_wal(&conn);
 
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
@@ -266,8 +271,13 @@ impl SqliteLogStore {
             return Ok(0);
         }
         if pragma("auto_vacuum")? == AUTO_VACUUM_INCREMENTAL {
-            conn.execute_batch("PRAGMA incremental_vacuum;")
+            // Each step frees one page, so the statement has to be run to
+            // completion rather than just executed once.
+            let mut stmt = conn
+                .prepare("PRAGMA incremental_vacuum")
                 .into_diagnostic()?;
+            let mut rows = stmt.query([]).into_diagnostic()?;
+            while rows.next().into_diagnostic()?.is_some() {}
         } else {
             let total = pragma("page_count")?;
             if (before as f64) < (total as f64) * VACUUM_MIN_FREE_RATIO {
@@ -276,6 +286,10 @@ impl SqliteLogStore {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
                 .into_diagnostic()?;
         }
+        // The freed pages sit in the WAL until it is checkpointed, so the main
+        // file would not shrink if no further writes trigger one.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .into_diagnostic()?;
         let after = pragma("freelist_count")?;
         Ok(((before - after).max(0) * page_size) as u64)
     }
@@ -1059,9 +1073,22 @@ impl LogStore for SqliteLogStore {
         // that, so timestamp order matches commit order even across processes
         // (sink subprocesses and the supervisor each hold their own
         // SqliteLogStore instance on the same database).
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .into_diagnostic()?;
+        //
+        // A legacy-store conversion (`reclaim_space`) holds the write lock for
+        // as long as a full `VACUUM` takes, far past `BUSY_TIMEOUT`. Keep
+        // waiting rather than fail, because callers drop a batch that errors.
+        let deadline = std::time::Instant::now() + WRITE_LOCK_PATIENCE;
+        let tx = loop {
+            match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                Ok(tx) => break tx,
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if matches!(
+                        e.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && std::time::Instant::now() < deadline => {}
+                Err(e) => return Err(e).into_diagnostic(),
+            }
+        };
         let base_ts = Local::now().timestamp_millis();
         {
             let mut stmt = tx
