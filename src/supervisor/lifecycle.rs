@@ -3059,7 +3059,15 @@ impl Supervisor {
                             // readiness, so collect_startup_logs sees the line
                             // that triggered the match (and any co-buffered lines)
                             // in SQLite.
-                            flush_logs(&mut log_buffer, &mut pending_log_writes, false);
+                            //
+                            // Let any in-flight write land first, so lines stay
+                            // in order, then force the rest out: a normal flush
+                            // would skip while a write is pending and leave the
+                            // matching line in the buffer.
+                            for handle in pending_log_writes.drain(..) {
+                                let _ = handle.await;
+                            }
+                            flush_logs(&mut log_buffer, &mut pending_log_writes, true);
                             for handle in pending_log_writes.drain(..) {
                                 let _ = handle.await;
                             }
