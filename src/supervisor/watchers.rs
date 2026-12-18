@@ -822,26 +822,32 @@ impl Supervisor {
 
         // Offload blocking SQLite work to a dedicated thread.
         let total_removed = tokio::task::spawn_blocking(move || {
-            let mut total = LOG_STORE.apply_retention(
-                &global_policy,
-                &excluded,
-                global_archive_hook.as_ref(),
-            )?;
+            let pruned = (|| -> Result<u64> {
+                let mut total = LOG_STORE.apply_retention(
+                    &global_policy,
+                    &excluded,
+                    global_archive_hook.as_ref(),
+                )?;
 
-            // For daemons with per-daemon overrides, apply their specific policy,
-            // falling back to the global setting for any dimension they don't override.
-            for (id, policy, hook) in per_daemon_policies {
-                let effective_policy = RetentionPolicy {
-                    age: policy.age.or(global_policy.age),
-                    count: policy.count.or(global_policy.count),
-                };
-                let effective_hook = hook.as_ref().or(global_archive_hook.as_ref());
-                total +=
-                    LOG_STORE.apply_retention_for_daemon(&id, &effective_policy, effective_hook)?;
-            }
+                // For daemons with per-daemon overrides, apply their specific policy,
+                // falling back to the global setting for any dimension they don't override.
+                for (id, policy, hook) in per_daemon_policies {
+                    let effective_policy = RetentionPolicy {
+                        age: policy.age.or(global_policy.age),
+                        count: policy.count.or(global_policy.count),
+                    };
+                    let effective_hook = hook.as_ref().or(global_archive_hook.as_ref());
+                    total += LOG_STORE.apply_retention_for_daemon(
+                        &id,
+                        &effective_policy,
+                        effective_hook,
+                    )?;
+                }
+                Ok(total)
+            })();
 
-            // Runs every pass, not only after deletions, so a failed rewrite or
-            // a blocked checkpoint is retried.
+            // Runs every pass, even when pruning failed (for example an archive
+            // hook error), so a failed rewrite or blocked checkpoint is retried.
             match LOG_STORE.reclaim_space(retention_configured) {
                 Ok(bytes) if bytes > 0 => {
                     debug!("log retention: reclaimed {bytes} bytes of disk space");
@@ -850,7 +856,7 @@ impl Supervisor {
                 Err(e) => warn!("failed to reclaim log store disk space: {e}"),
             }
 
-            Ok::<u64, miette::Error>(total)
+            pruned
         })
         .await
         .map_err(|e| miette::miette!("retention task panicked: {e}"))??;
