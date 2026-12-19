@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.40.0](https://github.com/jdx/pitchfork/compare/v2.39.0...v2.40.0) - 2026-12-19
+
+### Added
+
+- *(tui)* show live resource reservations and waiting commands ([#1275](https://github.com/jdx/pitchfork/pull/1275))
+- *(supervisor)* share a CPU and memory budget across daemons and pitchfork exec ([#1269](https://github.com/jdx/pitchfork/pull/1269))
+
+### Fixed
+
+- *(supervisor)* reclaim logs.db disk space after retention pruning ([#1278](https://github.com/jdx/pitchfork/pull/1278))
+- *(tui)* rename Error column to Details ([#1279](https://github.com/jdx/pitchfork/pull/1279))
+
+### Other
+
+- *(deps)* update rust crate usage_rs to v7.6.1 ([#1281](https://github.com/jdx/pitchfork/pull/1281))
+- *(deps)* update rust crate clx to v3.0.7 ([#1276](https://github.com/jdx/pitchfork/pull/1276))
+
 ## [2.39.0](https://github.com/jdx/pitchfork/compare/v2.38.0...v2.39.0) - 2026-12-15
 
 ### Added
