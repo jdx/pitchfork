@@ -341,6 +341,7 @@ The registration is stored in `registry.toml` in the user config directory.
         flag --label help="Hostname label for the project, when the namespace is only an identifier" {
             arg <LABEL>
         }
+        flag --shared help="Let other directories registered with this label and `--shared` serve under it too" requires=--label
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <FILE>
     }

@@ -321,6 +321,10 @@ pub struct NamespaceEntryRaw {
     /// `shop-528f92b13a6784f0`). Must already be a valid DNS label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Whether other directories whose registrations also set this may serve
+    /// under the same `label`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 /// Resolved namespace entry with PathBuf.
@@ -331,6 +335,8 @@ pub struct NamespaceEntry {
     pub config: Vec<PathBuf>,
     /// Hostname label for the project, when the registration names one.
     pub label: Option<String>,
+    /// Whether that label may be shared with other directories.
+    pub shared: bool,
 }
 
 impl From<NamespaceEntryRaw> for NamespaceEntry {
@@ -344,6 +350,7 @@ impl From<NamespaceEntryRaw> for NamespaceEntry {
                 .collect(),
             dir,
             label: raw.label,
+            shared: raw.shared,
         }
     }
 }
@@ -358,6 +365,7 @@ impl From<&NamespaceEntry> for NamespaceEntryRaw {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
             label: entry.label.clone(),
+            shared: entry.shared,
         }
     }
 }
@@ -3008,6 +3016,7 @@ impl PitchforkToml {
                     dir,
                     config: Vec::new(),
                     label: None,
+                    shared: false,
                 });
             }
         }
@@ -3086,6 +3095,7 @@ impl PitchforkToml {
             dir: dir.clone(),
             config: Vec::new(),
             label: None,
+            shared: false,
         });
         if exists {
             if crate::extra_configs::path_is_gone(&entry.dir)
@@ -3103,6 +3113,7 @@ impl PitchforkToml {
                 // The old project is gone: its attachments and label go with it.
                 entry.config.clear();
                 entry.label = None;
+                entry.shared = false;
             }
             if !entry.config.is_empty()
                 && crate::extra_configs::normalize(&entry.dir)
@@ -3189,6 +3200,7 @@ impl PitchforkToml {
                 if entry.config.is_empty() {
                     // Same as detaching the last file: the label goes with it.
                     entry.label = None;
+                    entry.shared = false;
                 }
             }
             true
@@ -4812,6 +4824,7 @@ dir = "~/projects/web"
                 dir: PathBuf::from("/tmp/myproject"),
                 config: Vec::new(),
                 label: None,
+                shared: false,
             },
         );
         pt.write().unwrap();

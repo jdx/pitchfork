@@ -44,7 +44,9 @@ fn registrations_leave_the_user_config_alone() {
     // `config add` moves what the user config declares, keeping the rest of it.
     let generated = root.join("app/generated.toml");
     std::fs::write(&generated, "[daemons.web]\nrun = \"true\"\n").unwrap();
-    assert!(extra_configs::add("app", &root.join("app"), &generated, Some("shop")).unwrap());
+    assert!(
+        extra_configs::add("app", &root.join("app"), &generated, Some(("shop", false))).unwrap()
+    );
     let moved = read_config();
     assert!(!moved.contains("namespaces"), "{moved}");
     assert!(moved.starts_with("# mine\n"), "{moved}");

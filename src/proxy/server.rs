@@ -752,6 +752,8 @@ enum ResolveResult {
         /// The checkout the hostname resolved to, which is what maps the page
         /// back to its URL in the web UI: hostname labels are sanitized and can
         /// be overridden, so they are not the names those URLs use.
+        /// `None` when several directories share the label, since the web UI
+        /// has a page for each and none for them together.
         dir: Option<std::path::PathBuf>,
     },
     /// The hostname named a project or daemon that does not exist.
@@ -3115,6 +3117,7 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
                 return page_placeholder_response(
                     &project,
                     worktree.as_deref(),
+                    dir.is_none(),
                     &daemons,
                     &state.tld,
                     &host_port_suffix(&raw_host),
@@ -4305,7 +4308,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
                 daemons: entry
                     .map(|p| p.daemon_hosts(None, &p.primary))
                     .unwrap_or_default(),
-                dir: entry.map(|p| p.primary.dir.clone()),
+                dir: entry.and_then(|p| p.primary.sole_dir()),
                 project,
                 worktree: None,
             }
@@ -4318,7 +4321,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
                     .zip(checkout)
                     .map(|(p, c)| p.daemon_hosts(Some(&worktree), c))
                     .unwrap_or_default(),
-                dir: checkout.map(|c| c.dir.clone()),
+                dir: checkout.and_then(|c| c.sole_dir()),
                 project,
                 worktree: Some(worktree),
             }
@@ -4647,6 +4650,7 @@ fn page_redirect_response(base: &str, path: &str) -> Response {
 fn page_placeholder_response(
     project: &str,
     worktree: Option<&str>,
+    shared: bool,
     daemons: &[String],
     tld: &str,
     port_suffix: &str,
@@ -4678,6 +4682,12 @@ fn page_placeholder_response(
     // proxy knows, including ones known only from a slug or the state file. The
     // two cases need different advice.
     let explanation = match web_url {
+        Some(url) if shared => format!(
+            "<p>Several directories share this {page}'s address. The web UI has a page for \
+             each of them: <a href=\"{url}/projects\">open the project list</a>.</p>",
+            url = escape_html(url),
+        ),
+        _ if shared => format!("<p>Several directories share this {page}'s address.</p>"),
         Some(url) => format!(
             "<p>This address is reserved for the {page} page, which the web UI serves.              No registered project covers this checkout, so it has no page yet: add its              directory under <code>[namespaces]</code> in your user config, or run              <code>pitchfork proxy add</code> from it.              <a href=\"{url}/projects\">Open the project list</a>.</p>",
             url = escape_html(url),
@@ -5335,7 +5345,7 @@ mod tests {
             String::from_utf8(bytes.to_vec()).unwrap()
         }
 
-        let disabled = page_placeholder_response("shop", None, &[], "localhost", "", None);
+        let disabled = page_placeholder_response("shop", None, false, &[], "localhost", "", None);
         assert_eq!(disabled.status(), StatusCode::OK);
         let disabled = body_of(disabled).await;
         assert!(disabled.contains("auto_start"), "{disabled}");
@@ -5344,6 +5354,7 @@ mod tests {
         let running = page_placeholder_response(
             "shop",
             Some("feature-a"),
+            false,
             &[],
             "localhost",
             "",

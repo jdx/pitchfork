@@ -730,10 +730,16 @@ impl ProxyStatus {
             for project in &projects {
                 println!("  {} — {}", project.project, project.url);
                 println!("    Dir: {}", project.dir);
+                for dir in &project.other_dirs {
+                    println!("    Dir: {dir}");
+                }
                 print_hosts(&project.daemons, &project.shadowed, "    ");
                 for wt in &project.worktrees {
                     println!("    {} — {}", wt.worktree, wt.url);
                     println!("      Dir: {}", wt.dir);
+                    for dir in &wt.other_dirs {
+                        println!("      Dir: {dir}");
+                    }
                     print_hosts(&wt.daemons, &[], "      ");
                 }
                 println!();
@@ -764,8 +770,19 @@ fn print_hosts(hosts: &[JsonProxyHost], shadowed: &[String], indent: &str) {
         );
     }
     for name in shadowed {
-        println!("{indent}{name} — no hostname: a worktree has its label (see Conflicts)");
+        // Only directories sharing a label list qualified names, and their
+        // daemons lose a hostname to each other rather than to a worktree.
+        let reason = if name.contains('/') {
+            "another daemon has its label"
+        } else {
+            "a worktree has its label"
+        };
+        println!("{indent}{name} — no hostname: {reason} (see Conflicts)");
     }
+}
+
+fn display_dirs(dirs: &[std::path::PathBuf]) -> Vec<String> {
+    dirs.iter().map(|d| d.display().to_string()).collect()
 }
 
 /// Build the hostname listing from the proxy's own hostname registry, so the
@@ -814,7 +831,10 @@ fn collect_projects(
                     !crate::proxy::hostname::record_serves_route(
                         d.watch_base_dir.as_deref(),
                         d.dir.as_deref(),
-                        &checkout.dir,
+                        checkout
+                            .daemons
+                            .get(&label)
+                            .map_or(checkout.dir.as_path(), |d| d.checkout_dir.as_path()),
                         &config_dir,
                         registry.shares_daemon_id(&namespace, &name),
                     )
@@ -858,6 +878,7 @@ fn collect_projects(
                         daemons: hosts(&registry, checkout, project, Some(&wt_label)),
                         worktree: wt_label,
                         dir: checkout.dir.display().to_string(),
+                        other_dirs: display_dirs(&checkout.other_dirs),
                     })
                 })
                 .collect();
@@ -868,9 +889,17 @@ fn collect_projects(
                     .primary
                     .shadowed
                     .iter()
-                    .map(|d| d.name.clone())
+                    .map(|d| {
+                        // Names repeat across the directories of a shared label.
+                        if project.primary.other_dirs.is_empty() {
+                            d.name.clone()
+                        } else {
+                            format!("{}/{}", d.namespace, d.name)
+                        }
+                    })
                     .collect(),
                 dir: project.primary.dir.display().to_string(),
+                other_dirs: display_dirs(&project.primary.other_dirs),
                 project: label,
                 worktrees,
             })
