@@ -905,6 +905,11 @@ fn drop_ids_declared_twice(
 }
 
 impl CheckoutHosts {
+    /// Whether a daemon here asks for a hostname, whether or not it got one.
+    fn wants_hostname(&self) -> bool {
+        !self.daemons.is_empty() || !self.contested.is_empty()
+    }
+
     /// Load the routable daemons of one checkout, along with any collisions
     /// found while doing so.
     ///
@@ -1535,19 +1540,25 @@ fn known_projects(dirs: &[PathBuf]) -> Vec<ProjectRoot> {
 /// Configuration is read fresh on every call, so a collision introduced by an
 /// edit takes effect immediately; only `worktree_dirs` may be cached.
 fn build_project_hosts(root: &ProjectRoot, worktrees: &[PathBuf]) -> (ProjectHosts, Vec<String>) {
-    let (mut project, mut errors, _) = load_project(root, worktrees);
-    errors.extend(settle_primary(&mut project));
-    (project, errors)
+    let mut loaded = load_project(root, worktrees);
+    loaded.errors.extend(settle_primary(&mut loaded.project));
+    (loaded.project, loaded.errors)
 }
 
-/// Load a project's checkouts, before settling what its primary checkout keeps.
-///
-/// The last value is the worktree labels rejected because two of this
-/// directory's worktrees claim them.
-fn load_project(
-    root: &ProjectRoot,
-    worktrees: &[PathBuf],
-) -> (ProjectHosts, Vec<String>, Vec<String>) {
+/// A project directory's checkouts, before settling what its primary checkout
+/// keeps.
+struct LoadedProject {
+    project: ProjectHosts,
+    errors: Vec<String>,
+    /// Worktree labels rejected because two of this directory's worktrees
+    /// claim them.
+    rejected: Vec<String>,
+    /// Whether any checkout, a rejected one included, asks for a hostname.
+    routes: bool,
+}
+
+/// Load a project's checkouts.
+fn load_project(root: &ProjectRoot, worktrees: &[PathBuf]) -> LoadedProject {
     let ProjectRoot {
         primary,
         subdir,
@@ -1605,6 +1616,10 @@ fn load_project(
         errors.extend(wt_errors);
         found.push((wt_label, hosts));
     }
+    // Asked before grouping, which drops the worktrees of a disputed label.
+    let routes = std::iter::once(&project.primary)
+        .chain(found.iter().map(|(_, hosts)| hosts))
+        .any(CheckoutHosts::wants_hostname);
     let claimed: Vec<String> = found.iter().map(|(label, _)| label.clone()).collect();
     let (worktrees, wt_errors) = group_worktrees(label, found);
     let rejected = claimed
@@ -1613,7 +1628,12 @@ fn load_project(
         .collect();
     project.worktrees = worktrees;
     errors.extend(wt_errors);
-    (project, errors, rejected)
+    LoadedProject {
+        project,
+        errors,
+        rejected,
+        routes,
+    }
 }
 
 /// Settle which of the primary checkout's labels the worktrees leave it.
@@ -1668,11 +1688,16 @@ fn build_shared_project(
         .map(|member| load_project(member, &worktrees_of(&member.primary)))
         .collect();
     // A member with nothing to route claims no `primary_label` and no worktree.
-    // It comes last: it only adds what it declares and the labels it contests.
-    loaded.sort_by_key(|(project, _, _)| !project.has_daemons());
-    for (project, found, rejected) in loaded {
+    // It comes last: it only adds what it declares.
+    loaded.sort_by_key(|member| !member.routes);
+    for LoadedProject {
+        project,
+        errors: found,
+        rejected,
+        routes,
+    } in loaded
+    {
         errors.extend(found);
-        let routes = project.has_daemons();
         if routes {
             rejected_worktrees.extend(rejected);
             if let Some(label) = project.primary_label
@@ -1977,8 +2002,8 @@ impl HostRegistry {
 
     /// Keep the declarations of a directory that gets no hostname at all.
     fn keep_unrouted(&mut self, root: &ProjectRoot) {
-        let (project, _, _) = load_project(root, &worktree_dirs(&root.primary));
-        self.keep_declarations(&project);
+        let loaded = load_project(root, &worktree_dirs(&root.primary));
+        self.keep_declarations(&loaded.project);
     }
 
     fn keep_declarations(&mut self, project: &ProjectHosts) {
@@ -3147,6 +3172,24 @@ mod tests {
         assert_eq!(project.primary_label.as_deref(), Some("main"), "{errors:?}");
         assert_eq!(project.worktree_labels(), ["fix-api"]);
 
+        // A directory whose daemons all lost their label still claims its
+        // names.
+        std::fs::write(
+            tools.join("pitchfork.toml"),
+            "primary_label = \"other\"\n\
+             [daemons.lint]\nrun = \"lint\"\nport = 3001\nproxy = \"web\"\n\
+             [daemons.test]\nrun = \"test\"\nport = 3002\nproxy = \"web\"\n",
+        )
+        .unwrap();
+        let (project, errors) = build_shared_project("shop", &members, worktree_dirs);
+        assert_eq!(project.primary_label, None, "{errors:?}");
+        assert_eq!(project.worktree_labels(), ["fix-api", "fix-tools"]);
+        std::fs::write(
+            tools.join("pitchfork.toml"),
+            "primary_label = \"other\"\n[daemons.lint]\nrun = \"lint\"\n",
+        )
+        .unwrap();
+
         // Not even where the members with daemons leave it unset.
         std::fs::write(
             api.join("pitchfork.toml"),
@@ -3502,6 +3545,13 @@ mod tests {
         ];
         let (project, errors) = build_shared_project("billing", &members, worktree_dirs);
         assert!(project.worktrees.is_empty(), "{errors:?}");
+
+        // Also where the two worktrees hold the directory's only daemons.
+        write_config(&api, &[]);
+        let (project, errors) = build_shared_project("billing", &members, worktree_dirs);
+        assert_eq!(project.rejected_worktrees, ["fix-1"], "{errors:?}");
+        assert!(project.worktrees.is_empty(), "{errors:?}");
+        write_config(&api, &[("web", "")]);
 
         // Neither a daemon taking the label nor the apex daemon answers for it.
         write_config(&web, &[("web", "proxy = \"@\""), ("fix-1", "")]);
