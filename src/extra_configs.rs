@@ -287,9 +287,14 @@ pub fn label_for_checkout(primary: &Path) -> Option<String> {
     registration_for_checkout(primary).map(|(label, _)| label)
 }
 
-/// Whether the registration that labels this primary checkout shares the label.
-pub fn label_is_shared(primary: &Path) -> bool {
-    registration_for_checkout(primary).is_some_and(|(_, shared)| shared)
+/// Whether the registration that labels this primary checkout shares `label`.
+///
+/// The label and the flag come from one registry snapshot, so a re-registration
+/// cannot lend one label's consent to another.
+pub fn label_is_shared_for(primary: &Path, label: &str) -> bool {
+    registration_for_checkout(primary).is_some_and(|(registered, shared)| {
+        shared && crate::proxy::hostname::sanitize_label(&registered).as_deref() == Some(label)
+    })
 }
 
 fn registration_for_checkout(primary: &Path) -> Option<(String, bool)> {

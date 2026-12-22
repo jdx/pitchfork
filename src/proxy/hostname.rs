@@ -396,9 +396,9 @@ fn registered_project_label(primary: &Path) -> Option<String> {
 }
 
 /// Whether a primary checkout's registration lets other directories serve
-/// under its label too (`--label <label> --shared`).
-fn shares_project_label(primary: &Path) -> bool {
-    registered_project_label(primary).is_some() && crate::extra_configs::label_is_shared(primary)
+/// under `label` too (`--label <label> --shared`).
+fn shares_project_label(primary: &Path, label: &str) -> bool {
+    crate::extra_configs::label_is_shared_for(primary, label)
 }
 
 /// The precedence behind [`project_label`], separated from the lookups.
@@ -519,14 +519,14 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
     if !others.is_empty()
         && !std::iter::once(&checkout.primary)
             .chain(&others)
-            .all(|primary| shares_project_label(primary))
+            .all(|primary| shares_project_label(primary, &project_label))
     {
         return None;
     }
 
     // The daemon's own directory counts as known, as its checkout does.
     candidates.push(base);
-    let members: Vec<(PathBuf, Vec<PathBuf>)> = projects_by_primary(&candidates)
+    let mut members: Vec<(PathBuf, Vec<PathBuf>)> = projects_by_primary(&candidates)
         .into_iter()
         .filter(|(primary, _)| *primary == checkout.primary || others.contains(primary))
         .collect();
@@ -535,6 +535,10 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
         .find(|(primary, _)| *primary == checkout.primary)
         .map(|(_, nested)| nested.clone())
         .unwrap_or_default();
+    // A daemon whose directory has been deleted leaves no directory to list.
+    if members.is_empty() {
+        members.push((checkout.primary.clone(), Vec::new()));
+    }
     let project = project_hosts_for(&project_label, &members);
     let (hosts, worktree) = match &checkout.worktree {
         Some(dir) => {
@@ -1320,18 +1324,21 @@ fn build_project_hosts(
     worktrees: &[PathBuf],
     nested: &[PathBuf],
 ) -> (ProjectHosts, Vec<String>) {
-    let (mut project, mut errors) = load_project(primary, label, worktrees, nested);
+    let (mut project, mut errors, _) = load_project(primary, label, worktrees, nested);
     errors.extend(settle_primary(&mut project));
     (project, errors)
 }
 
 /// Load a project's checkouts, before settling what its primary checkout keeps.
+///
+/// The last value is the worktree labels rejected because two of this
+/// directory's worktrees claim them.
 fn load_project(
     primary: &Path,
     label: &str,
     worktrees: &[PathBuf],
     nested: &[PathBuf],
-) -> (ProjectHosts, Vec<String>) {
+) -> (ProjectHosts, Vec<String>, Vec<String>) {
     // An unreadable primary checkout routes nothing itself, but its healthy
     // worktrees still do.
     let (primary_hosts, mut errors) = CheckoutHosts::load(primary, nested).unwrap_or_else(|| {
@@ -1374,10 +1381,15 @@ fn load_project(
         errors.extend(wt_errors);
         found.push((wt_label, hosts));
     }
+    let claimed: Vec<String> = found.iter().map(|(label, _)| label.clone()).collect();
     let (worktrees, wt_errors) = group_worktrees(label, found);
+    let rejected = claimed
+        .into_iter()
+        .filter(|label| !worktrees.contains_key(label))
+        .collect();
     project.worktrees = worktrees;
     errors.extend(wt_errors);
-    (project, errors)
+    (project, errors, rejected)
 }
 
 /// Settle which of the primary checkout's labels the worktrees leave it.
@@ -1417,9 +1429,12 @@ fn build_shared_project(
     let mut primaries = Vec::new();
     let mut primary_labels: Vec<String> = Vec::new();
     let mut worktrees: std::collections::BTreeMap<String, Vec<CheckoutHosts>> = Default::default();
+    let mut rejected_worktrees: Vec<String> = Vec::new();
     for (primary, nested) in members {
-        let (project, found) = load_project(primary, label, &worktrees_of(primary), nested);
+        let (project, found, rejected) =
+            load_project(primary, label, &worktrees_of(primary), nested);
         errors.extend(found);
+        rejected_worktrees.extend(rejected);
         primaries.push(project.primary);
         if let Some(label) = project.primary_label
             && !primary_labels.contains(&label)
@@ -1444,6 +1459,10 @@ fn build_shared_project(
         primary_label: primary_labels.pop(),
         worktrees: HashMap::new(),
     };
+    // Another directory's worktree does not inherit a label that was disputed.
+    for wt_label in rejected_worktrees {
+        worktrees.remove(&wt_label);
+    }
     for (wt_label, parts) in worktrees {
         if let Some(hosts) = merge_checkouts(label, parts, &mut errors) {
             project.worktrees.insert(wt_label, hosts);
@@ -1462,6 +1481,7 @@ fn merge_checkouts(
     let mut parts = parts.into_iter();
     let mut merged = parts.next()?;
     for part in parts {
+        let part_dir = part.dir.clone();
         merged.other_dirs.push(part.dir);
         merged.colliding.extend(part.colliding);
         let mut daemons: Vec<(String, DaemonHost)> = part.daemons.into_iter().collect();
@@ -1494,7 +1514,17 @@ fn merge_checkouts(
             merged.colliding.push(host);
         }
         for label in part.contested {
-            merged.colliding.extend(merged.daemons.remove(&label));
+            if let Some(other) = merged.daemons.remove(&label) {
+                errors.push(format!(
+                    "daemon hostname label '{label}' of '{}/{}' in {} is also claimed more than \
+                     once in {}, so it routes to none of them.",
+                    other.namespace,
+                    other.name,
+                    other.config_dir.display(),
+                    part_dir.display(),
+                ));
+                merged.colliding.push(other);
+            }
             if !merged.contested.contains(&label) {
                 merged.contested.push(label);
             }
@@ -1592,7 +1622,7 @@ impl HostRegistry {
             if members.len() > 1
                 && members
                     .iter()
-                    .all(|(primary, _)| shares_project_label(primary))
+                    .all(|(primary, _)| shares_project_label(primary, &label))
             {
                 let (project, errors) = build_shared_project(&label, &members, worktree_dirs);
                 registry.errors.extend(errors);
@@ -2964,6 +2994,70 @@ mod tests {
         assert_eq!(routed("web.billing"), Some(canonical(&web)));
         assert_eq!(routed("web.fix-1.billing"), Some(canonical(&web_wt)));
         assert_eq!(routed("db.billing"), None);
+    }
+
+    #[test]
+    fn test_shared_label_keeps_a_rejected_worktree_label_unrouted() {
+        let temp = tempfile::tempdir().unwrap();
+        let (api, api_wt) = git_project(&temp.path().join("a"), "billing-api", "fix-1");
+        let (web, web_wt) = git_project(&temp.path().join("b"), "billing-web", "fix-1");
+        let api_wt2 = temp.path().join("a/again");
+        let admin = api.join(".git/worktrees/again");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&api_wt2).unwrap();
+        std::fs::write(
+            api_wt2.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", api_wt2.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        for dir in [&api, &web, &web_wt] {
+            write_config(dir, &[("web", "")]);
+        }
+        for dir in [&api_wt, &api_wt2] {
+            std::fs::write(
+                dir.join("pitchfork.toml"),
+                "worktree_label = \"fix-1\"\n[daemons.api]\nrun = \"server\"\nport = 3000\n",
+            )
+            .unwrap();
+        }
+
+        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let (project, errors) = build_shared_project("billing", &members, worktree_dirs);
+        assert!(project.worktrees.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn test_auto_host_survives_a_deleted_project_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("gone");
+        std::fs::create_dir_all(&repo).unwrap();
+        write_config(&repo, &[("web", "")]);
+        let (id, config) = daemon_config(&repo, "web");
+        std::fs::remove_dir_all(&repo).unwrap();
+        let _ = auto_host_for_daemon(&id, &config);
+    }
+
+    #[test]
+    fn test_shared_label_names_the_daemon_another_directory_contests() {
+        let temp = tempfile::tempdir().unwrap();
+        let (api, _) = git_project(&temp.path().join("a"), "billing-api", "fix-1");
+        let (web, _) = git_project(&temp.path().join("b"), "billing-web", "fix-1");
+        write_config(&api, &[("x", "")]);
+        write_config(&web, &[("one", "proxy = \"x\""), ("two", "proxy = \"x\"")]);
+
+        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let (project, errors) = build_shared_project("billing", &members, |_| Vec::new());
+        assert!(project.primary.labels().is_empty());
+        assert!(
+            errors.iter().any(|e| e.contains("'billing-api/x'")),
+            "{errors:?}"
+        );
     }
 
     /// `worktree_label` set in a subdirectory's config names the worktree,
