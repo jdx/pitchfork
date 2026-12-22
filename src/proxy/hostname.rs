@@ -1661,32 +1661,34 @@ fn build_shared_project(
     let mut errors = Vec::new();
     let mut primaries = Vec::new();
     let mut primary_labels: Vec<String> = Vec::new();
-    let mut idle_labels: Vec<String> = Vec::new();
     let mut worktrees: std::collections::BTreeMap<String, Vec<CheckoutHosts>> = Default::default();
     let mut rejected_worktrees: Vec<String> = Vec::new();
-    for member in members {
-        let (project, found, rejected) = load_project(member, &worktrees_of(&member.primary));
+    let mut loaded: Vec<_> = members
+        .into_iter()
+        .map(|member| load_project(member, &worktrees_of(&member.primary)))
+        .collect();
+    // A member with nothing to route claims no `primary_label` and no worktree.
+    // It comes last: it only adds what it declares and the labels it contests.
+    loaded.sort_by_key(|(project, _, _)| !project.has_daemons());
+    for (project, found, rejected) in loaded {
         errors.extend(found);
-        rejected_worktrees.extend(rejected);
-        // A member with nothing to route does not overrule the others'
-        // `primary_label`, though it can supply one they leave unset.
-        let labels = if project.has_daemons() {
-            &mut primary_labels
-        } else {
-            &mut idle_labels
-        };
-        if let Some(label) = project.primary_label
-            && !labels.contains(&label)
-        {
-            labels.push(label);
+        let routes = project.has_daemons();
+        if routes {
+            rejected_worktrees.extend(rejected);
+            if let Some(label) = project.primary_label
+                && !primary_labels.contains(&label)
+            {
+                primary_labels.push(label);
+            }
         }
         primaries.push(project.primary);
         for (wt_label, hosts) in project.worktrees {
-            worktrees.entry(wt_label).or_default().push(hosts);
+            if routes {
+                worktrees.entry(wt_label).or_default().push(hosts);
+            } else if let Some(parts) = worktrees.get_mut(&wt_label) {
+                parts.push(hosts);
+            }
         }
-    }
-    if primary_labels.is_empty() {
-        primary_labels = idle_labels;
     }
     if primary_labels.len() > 1 {
         errors.push(format!(
@@ -3123,7 +3125,7 @@ mod tests {
     }
 
     #[test]
-    fn test_idle_member_does_not_overrule_primary_label() {
+    fn test_idle_member_claims_no_primary_label_or_worktree() {
         let temp = tempfile::tempdir().unwrap();
         let (api, _) = git_project(temp.path(), "api", "fix-api");
         let (tools, _) = git_project(temp.path(), "tools", "fix-tools");
@@ -3143,6 +3145,16 @@ mod tests {
         ];
         let (project, errors) = build_shared_project("shop", &members, worktree_dirs);
         assert_eq!(project.primary_label.as_deref(), Some("main"), "{errors:?}");
+        assert_eq!(project.worktree_labels(), ["fix-api"]);
+
+        // Not even where the members with daemons leave it unset.
+        std::fs::write(
+            api.join("pitchfork.toml"),
+            "[daemons.api]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+        let (project, errors) = build_shared_project("shop", &members, worktree_dirs);
+        assert_eq!(project.primary_label, None, "{errors:?}");
     }
 
     #[test]
