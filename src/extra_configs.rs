@@ -88,6 +88,28 @@ pub fn namespace_has_running_daemon(namespace: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the supervisor may still start a process for a daemon that has none
+/// right now: between the two processes of a restart, or waiting to retry.
+fn is_pending(daemon: &crate::daemon::Daemon) -> bool {
+    daemon.status.is_restarting()
+        || daemon.status.is_waiting()
+        || (daemon.status.is_errored() && daemon.retry_count < daemon.retry.count())
+}
+
+/// Whether a daemon in `namespace` has a process or may still be given one.
+/// Both come from one read: a restart written between two reads would pass both.
+fn namespace_has_live_daemon(namespace: &str) -> bool {
+    crate::state_file::StateFile::read(&*env::PITCHFORK_STATE_FILE)
+        .map(|state| {
+            state.daemons.iter().any(|(id, d)| {
+                // A disabled daemon is not retried.
+                (d.pid.is_some() || (is_pending(d) && !state.disabled.contains(id)))
+                    && id.namespace() == namespace
+            })
+        })
+        .unwrap_or(true)
+}
+
 pub fn resolve_path(dir: &Path, path: &str) -> PathBuf {
     let path = env::expand_tilde(path);
     normalize(&if path.is_absolute() {
@@ -387,6 +409,20 @@ fn label_index_of(
         .collect()
 }
 
+/// Whether an entry has neither an attached file nor a project config of its
+/// own, as one does after `remove` detaches its last file.
+fn names_nothing(entry: &NamespaceEntry) -> bool {
+    entry.config.is_empty()
+        && [
+            "pitchfork.toml",
+            "pitchfork.local.toml",
+            ".config/pitchfork.toml",
+            ".config/pitchfork.local.toml",
+        ]
+        .iter()
+        .all(|name| path_is_gone(&entry.dir.join(name)))
+}
+
 /// Mutate under the same locks as the other namespace and slug writers.
 ///
 /// A `label`, with whether it is shared, replaces the one already recorded for
@@ -397,11 +433,15 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<(&str, bool)>
     let file = normalize(file);
     // A registration for this namespace whose directory is gone (a deleted
     // scratch project, say) must not block registering it at a new directory.
+    // Neither must one that `remove` left naming nothing when it moves up to a
+    // parent, as when several subprojects start sharing the namespace.
     let mut replaced_stale = false;
     if let Some(old) = editor.get(namespace)
         && normalize(&old.dir) != dir
-        && path_is_gone(&old.dir)
-        && !namespace_has_running_daemon(namespace)
+        && ((path_is_gone(&old.dir) && !namespace_has_running_daemon(namespace))
+            || (normalize(&old.dir).starts_with(&dir)
+                && names_nothing(old)
+                && !namespace_has_live_daemon(namespace)))
     {
         editor.remove(namespace);
         replaced_stale = true;
@@ -481,6 +521,20 @@ pub fn remove(file: &Path) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::pitchfork_toml::NamespaceEntryRaw;
+    #[test]
+    fn a_daemon_between_processes_is_pending() {
+        use crate::daemon_status::DaemonStatus;
+        let daemon = |status, retry_count| crate::daemon::Daemon {
+            status,
+            retry: crate::config_types::Retry(2),
+            retry_count,
+            ..Default::default()
+        };
+        assert!(is_pending(&daemon(DaemonStatus::Restarting, 0)));
+        assert!(is_pending(&daemon(DaemonStatus::Errored(1), 1)));
+        assert!(!is_pending(&daemon(DaemonStatus::Errored(1), 2)));
+        assert!(!is_pending(&daemon(DaemonStatus::Stopped, 0)));
+    }
     #[test]
     fn registry_paths_are_relative_to_project_and_old_entries_are_compatible() {
         let tmp = tempfile::tempdir().unwrap();

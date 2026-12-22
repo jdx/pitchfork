@@ -208,3 +208,23 @@ TOML
   assert_output --partial "running"
   wait_for_logs "ordinary/external" "/project" 10
 }
+
+@test "a detached namespace can move up to a parent directory" {
+  repo="$TEST_TEMP_DIR/repo"
+  mkdir -p "$repo/app" "$TEST_TEMP_DIR/elsewhere"
+  run pitchfork config add "$EXTRA" --dir "$repo/app" --namespace moving
+  assert_success
+  run pitchfork config add "$EXTRA" --dir "$repo" --namespace moving
+  assert_failure
+  run pitchfork config remove "$EXTRA"
+  assert_success
+  run pitchfork config add "$EXTRA" --dir "$TEST_TEMP_DIR/elsewhere" --namespace moving
+  assert_failure
+  # A directory with a config of its own still holds its namespace.
+  printf 'namespace = "moving"\n' >"$repo/app/pitchfork.toml"
+  run pitchfork config add "$EXTRA" --dir "$repo" --namespace moving
+  assert_failure
+  rm "$repo/app/pitchfork.toml"
+  run pitchfork config add "$EXTRA" --dir "$repo" --namespace moving
+  assert_success
+}
