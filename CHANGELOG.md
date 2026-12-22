@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.41.0](https://github.com/jdx/pitchfork/compare/v2.40.0...v2.41.0) - 2026-12-22
+
+### Added
+
+- *(config)* share one project label across directories with --shared ([#1294](https://github.com/jdx/pitchfork/pull/1294))
+- *(proxy)* let a daemon receive its routed hostname as Host ([#1293](https://github.com/jdx/pitchfork/pull/1293))
+
+### Fixed
+
+- *(proxy)* give a labelled subdirectory its own project hostnames ([#1295](https://github.com/jdx/pitchfork/pull/1295))
+- *(config)* let a detached namespace move to a parent directory ([#1296](https://github.com/jdx/pitchfork/pull/1296))
+- *(deps)* update rust crates ([#1290](https://github.com/jdx/pitchfork/pull/1290))
+
+### Other
+
+- *(deps)* lock file maintenance ([#1297](https://github.com/jdx/pitchfork/pull/1297))
+- *(deps)* lock file maintenance ([#1291](https://github.com/jdx/pitchfork/pull/1291))
+- *(deps)* update rust crate usage_rs to v7.7.0 ([#1289](https://github.com/jdx/pitchfork/pull/1289))
+
 ## [2.40.0](https://github.com/jdx/pitchfork/compare/v2.39.0...v2.40.0) - 2026-12-19
 
 ### Added
