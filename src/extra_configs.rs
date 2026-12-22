@@ -93,13 +93,15 @@ fn is_pending(daemon: &crate::daemon::Daemon) -> bool {
         || (daemon.status.is_errored() && daemon.retry_count < daemon.retry.count())
 }
 
-fn namespace_has_pending_daemon(namespace: &str) -> bool {
+/// Whether a daemon in `namespace` has a process or may still be given one.
+/// Both come from one read: a restart written between two reads would pass both.
+fn namespace_has_live_daemon(namespace: &str) -> bool {
     crate::state_file::StateFile::read(&*env::PITCHFORK_STATE_FILE)
         .map(|state| {
             state
                 .daemons
                 .iter()
-                .any(|(id, d)| is_pending(d) && id.namespace() == namespace)
+                .any(|(id, d)| (d.pid.is_some() || is_pending(d)) && id.namespace() == namespace)
         })
         .unwrap_or(true)
 }
@@ -390,11 +392,10 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Res
     let mut replaced_stale = false;
     if let Some(old) = editor.get(namespace)
         && normalize(&old.dir) != dir
-        && (path_is_gone(&old.dir)
+        && ((path_is_gone(&old.dir) && !namespace_has_running_daemon(namespace))
             || (normalize(&old.dir).starts_with(&dir)
                 && names_nothing(old)
-                && !namespace_has_pending_daemon(namespace)))
-        && !namespace_has_running_daemon(namespace)
+                && !namespace_has_live_daemon(namespace)))
     {
         editor.remove(namespace);
         replaced_stale = true;
