@@ -25,7 +25,7 @@ pub struct Entry {
 }
 
 /// Each registered primary checkout's label, and whether it is shared.
-type LabelIndex = std::collections::HashMap<PathBuf, (String, bool)>;
+pub type LabelIndex = std::collections::HashMap<PathBuf, (String, bool)>;
 
 #[derive(Default)]
 struct Cache {
@@ -292,9 +292,18 @@ pub fn label_for_checkout(primary: &Path) -> Option<String> {
 ///
 /// Every label and flag comes from one registry snapshot, so edits made while
 /// this runs cannot combine grants that never existed together.
-pub fn label_is_shared_by_all(primaries: &[&Path], label: &str) -> bool {
-    with_label_index(|index| {
-        primaries.iter().all(|primary| {
+pub fn label_is_shared_by_all(primaries: &[&Path], label: &str, seen: &LabelIndex) -> bool {
+    with_label_index(|index| shared_by_all(index, seen, primaries, label))
+}
+
+/// Every registered label and its `shared` flag, as they stand now.
+pub fn label_snapshot() -> LabelIndex {
+    with_label_index(LabelIndex::clone)
+}
+
+fn shared_by_all(index: &LabelIndex, seen: &LabelIndex, primaries: &[&Path], label: &str) -> bool {
+    index == seen
+        && primaries.iter().all(|primary| {
             index
                 .get(&normalize(primary))
                 .is_some_and(|(registered, shared)| {
@@ -303,7 +312,6 @@ pub fn label_is_shared_by_all(primaries: &[&Path], label: &str) -> bool {
                             == Some(label)
                 })
         })
-    })
 }
 
 fn registration_for_checkout(primary: &Path) -> Option<(String, bool)> {
@@ -654,5 +662,20 @@ mod tests {
         let (_temp, repo, worktrees) = repo_with_worktrees(&["feature"]);
         let entries = vec![labelled(&worktrees[0], None)];
         assert_eq!(pick(&entries, &repo), None);
+    }
+
+    #[test]
+    fn shared_label_needs_the_registry_the_claimants_came_from() {
+        let entry = |shared| ("billing".to_string(), shared);
+        let api = normalize(Path::new("/a"));
+        let web = normalize(Path::new("/b"));
+        let seen = LabelIndex::from([(api.clone(), entry(true)), (web.clone(), entry(true))]);
+        let primaries = [api.as_path(), web.as_path()];
+        assert!(shared_by_all(&seen, &seen, &primaries, "billing"));
+
+        // A claimant that joined since may not be among `primaries`.
+        let mut now = seen.clone();
+        now.insert(normalize(Path::new("/c")), entry(false));
+        assert!(!shared_by_all(&now, &seen, &primaries, "billing"));
     }
 }

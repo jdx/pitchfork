@@ -410,9 +410,16 @@ fn registered_project_label(primary: &Path) -> Option<String> {
 
 /// Whether every one of these primary checkouts' registrations lets other
 /// directories serve under `label` too (`--label <label> --shared`).
-fn all_share_project_label<'a>(primaries: impl Iterator<Item = &'a PathBuf>, label: &str) -> bool {
+///
+/// `seen` is the registry as it was when the claimants were collected: if it
+/// has changed since, one of them may be missing, so nothing is shared.
+fn all_share_project_label<'a>(
+    primaries: impl Iterator<Item = &'a PathBuf>,
+    label: &str,
+    seen: &crate::extra_configs::LabelIndex,
+) -> bool {
     let primaries: Vec<&Path> = primaries.map(PathBuf::as_path).collect();
-    crate::extra_configs::label_is_shared_by_all(&primaries, label)
+    crate::extra_configs::label_is_shared_by_all(&primaries, label, seen)
 }
 
 /// The precedence behind [`project_label`], separated from the lookups.
@@ -525,6 +532,7 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
     }
     let base = crate::pitchfork_toml::project_dir_for_config(path)?;
     let checkout = detect_checkout(&base);
+    let seen = crate::extra_configs::label_snapshot();
     let project_label = project_label(&checkout.primary)?;
     let mut candidates = candidate_dirs();
     let others = other_claimants(&project_label, &checkout.primary, &candidates);
@@ -534,6 +542,7 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
         && !all_share_project_label(
             std::iter::once(&checkout.primary).chain(&others),
             &project_label,
+            &seen,
         )
     {
         return None;
@@ -1417,20 +1426,20 @@ fn load_project(
         {
             continue;
         }
-        let Some(wt_label) = worktree_label(wt_dir, nested) else {
+        let Some((hosts, wt_errors)) = CheckoutHosts::load(wt_dir, nested) else {
             continue;
         };
-        let Some((hosts, wt_errors)) = CheckoutHosts::load(wt_dir, nested) else {
+        // Its daemons count for shared IDs even if its label routes nowhere.
+        project
+            .primary
+            .declared
+            .extend(hosts.declared.iter().cloned());
+        let Some(wt_label) = worktree_label(wt_dir, nested) else {
             continue;
         };
         errors.extend(wt_errors);
         found.push((wt_label, hosts));
     }
-    project.primary.declared.extend(
-        found
-            .iter()
-            .flat_map(|(_, hosts)| hosts.declared.iter().cloned()),
-    );
     let claimed: Vec<String> = found.iter().map(|(label, _)| label.clone()).collect();
     let (worktrees, wt_errors) = group_worktrees(label, found);
     let rejected = claimed
@@ -1689,15 +1698,21 @@ impl HostRegistry {
         let mut registry = Self::default();
         let mut by_label: indexmap::IndexMap<String, Vec<(PathBuf, Vec<PathBuf>)>> =
             Default::default();
+        let seen = crate::extra_configs::label_snapshot();
         for (primary, nested) in projects_by_primary(dirs) {
-            if let Some(label) = project_label(&primary) {
-                by_label.entry(label).or_default().push((primary, nested));
+            match project_label(&primary) {
+                Some(label) => by_label.entry(label).or_default().push((primary, nested)),
+                None => registry.keep_unrouted(&primary, &nested),
             }
         }
 
         for (label, members) in by_label {
             if members.len() > 1
-                && all_share_project_label(members.iter().map(|(primary, _)| primary), &label)
+                && all_share_project_label(
+                    members.iter().map(|(primary, _)| primary),
+                    &label,
+                    &seen,
+                )
             {
                 let (project, errors) = build_shared_project(&label, &members, worktree_dirs);
                 registry.errors.extend(errors);
@@ -1720,6 +1735,7 @@ impl HostRegistry {
                     // the wrong project's daemons under a URL the other
                     // checkout advertises for itself.
                     colliding = true;
+                    registry.keep_unrouted(&primary, &nested);
                     continue;
                 }
 
@@ -1749,6 +1765,12 @@ impl HostRegistry {
         } else {
             self.keep_declarations(&project);
         }
+    }
+
+    /// Keep the declarations of a directory that gets no hostname at all.
+    fn keep_unrouted(&mut self, primary: &Path, nested: &[PathBuf]) {
+        let (project, _, _) = load_project(primary, "", &worktree_dirs(primary), nested);
+        self.keep_declarations(&project);
     }
 
     fn keep_declarations(&mut self, project: &ProjectHosts) {
@@ -3210,6 +3232,28 @@ mod tests {
             registry.insert(dir.to_string(), project);
         }
         assert!(registry.projects.is_empty());
+        assert!(registry.shares_daemon_id("fix-1", "api"));
+    }
+
+    #[test]
+    fn test_shares_daemon_id_counts_a_worktree_without_a_label() {
+        let temp = tempfile::tempdir().unwrap();
+        let (api, api_wt) = git_project(&temp.path().join("a"), "billing-api", "fix-1");
+        let (web, web_wt) = git_project(&temp.path().join("b"), "billing-web", "fix-1");
+        for dir in [&api, &web] {
+            write_config(dir, &[("web", "")]);
+        }
+        write_config(&api_wt, &[("api", "")]);
+        std::fs::write(
+            web_wt.join("pitchfork.toml"),
+            "worktree_label = \"{{ nope\"\n[daemons.api]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+
+        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let (project, _) = build_shared_project("billing", &members, worktree_dirs);
+        let mut registry = HostRegistry::default();
+        registry.insert("billing".to_string(), project);
         assert!(registry.shares_daemon_id("fix-1", "api"));
     }
 

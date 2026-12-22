@@ -4416,6 +4416,20 @@ async fn resolve_registry_daemon(
         };
         match begin_running(&d.id, deadline).await {
             Running::Yes(activity) => {
+                // The checkout and port were read from this instance. One that
+                // replaced it meanwhile has to be checked in its own right.
+                let replaced = SUPERVISOR
+                    .state_file
+                    .lock()
+                    .await
+                    .daemons
+                    .get(&d.id)
+                    .is_none_or(|current| current.pid != d.pid);
+                if replaced {
+                    return ResolveResult::Starting {
+                        slug: host.to_string(),
+                    };
+                }
                 return ResolveResult::Ready(port, Some(activity), route.protocol);
             }
             Running::Stopping => {
