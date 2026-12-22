@@ -758,15 +758,22 @@ EOT
 
 @test "an empty checkout root does not contest a subdirectory's label" {
   local project="$TEST_TEMP_DIR/mono" gen="$TEST_TEMP_DIR/gen-mono"
-  local proxy_port
+  local proxy_port api_port url_script
   proxy_port=$(free_port)
+  api_port=$(free_port)
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
 
   mkdir -p "$project/apps/a/tools" "$gen"
   cd "$project"
   git init -q .
 
   printf '[daemons.web]\nrun = "sleep 60"\nport = %s\n' "$(free_port)" >"$gen/a.toml"
-  printf '[daemons.api]\nrun = "sleep 60"\nport = %s\n' "$(free_port)" >"$gen/tools.toml"
+  cat >"$gen/tools.toml" <<EOT
+[daemons.api]
+run = 'python3 -u $url_script $api_port PITCHFORK_URL'
+port = $api_port
+ready_http = "http://127.0.0.1:$api_port/"
+EOT
   run pitchfork config add "$gen/a.toml" --dir "$project/apps/a" --namespace a --label a
   assert_success
   # The same label as the checkout root, which has no daemon of its own.
@@ -780,6 +787,10 @@ EOT
 
   cd "$project/apps/a/tools"
   run pitchfork start api
+  assert_success
+  assert_output --partial "http://api.mono.localhost:$proxy_port"
+  sleep 3
+  run curl -s -H "Host: api.mono.localhost" "http://127.0.0.1:$proxy_port/"
   assert_success
   assert_output --partial "http://api.mono.localhost:$proxy_port"
   run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts | length'"

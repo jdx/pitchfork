@@ -620,6 +620,18 @@ Linked worktrees register their copy of the directory the same way, or set it up
 with their own `pitchfork.toml`. Directories below a labelled one use its
 hostnames. A label equal to that of the surrounding project changes nothing.
 
+The rule above about two subdirectories declaring one daemon ID applies within a
+project. Across separately labelled ones each copy has a hostname, but only the
+copy that is running is served.
+
+A label moves its subdirectory out of the surrounding project, which can change
+that project's addresses too:
+
+- A URL saved before the change may now be answered by the surrounding project's
+  `proxy = "@"` daemon, as one of its wildcard subdomains.
+- If the subdirectory was the only place that set `worktree_label` or
+  `primary_label`, set it at the repository root to keep the project's URLs.
+
 ### Rename or Disable a Hostname
 
 Use `proxy` to override the daemon label or disable its automatic hostname:
