@@ -1661,21 +1661,32 @@ fn build_shared_project(
     let mut errors = Vec::new();
     let mut primaries = Vec::new();
     let mut primary_labels: Vec<String> = Vec::new();
+    let mut idle_labels: Vec<String> = Vec::new();
     let mut worktrees: std::collections::BTreeMap<String, Vec<CheckoutHosts>> = Default::default();
     let mut rejected_worktrees: Vec<String> = Vec::new();
     for member in members {
         let (project, found, rejected) = load_project(member, &worktrees_of(&member.primary));
         errors.extend(found);
         rejected_worktrees.extend(rejected);
-        primaries.push(project.primary);
+        // A member with nothing to route does not overrule the others'
+        // `primary_label`, though it can supply one they leave unset.
+        let labels = if project.has_daemons() {
+            &mut primary_labels
+        } else {
+            &mut idle_labels
+        };
         if let Some(label) = project.primary_label
-            && !primary_labels.contains(&label)
+            && !labels.contains(&label)
         {
-            primary_labels.push(label);
+            labels.push(label);
         }
+        primaries.push(project.primary);
         for (wt_label, hosts) in project.worktrees {
             worktrees.entry(wt_label).or_default().push(hosts);
         }
+    }
+    if primary_labels.is_empty() {
+        primary_labels = idle_labels;
     }
     if primary_labels.len() > 1 {
         errors.push(format!(
@@ -3109,6 +3120,29 @@ mod tests {
             registry.id_use("twice", "api", &canonical(&repo)),
             IdUse::SharedInCheckout
         );
+    }
+
+    #[test]
+    fn test_idle_member_does_not_overrule_primary_label() {
+        let temp = tempfile::tempdir().unwrap();
+        let (api, _) = git_project(temp.path(), "api", "fix-api");
+        let (tools, _) = git_project(temp.path(), "tools", "fix-tools");
+        std::fs::write(
+            api.join("pitchfork.toml"),
+            "primary_label = \"main\"\n[daemons.api]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tools.join("pitchfork.toml"),
+            "primary_label = \"other\"\n[daemons.lint]\nrun = \"lint\"\n",
+        )
+        .unwrap();
+        let members = [
+            unsplit(&canonical(&api), "shop"),
+            unsplit(&canonical(&tools), "shop"),
+        ];
+        let (project, errors) = build_shared_project("shop", &members, worktree_dirs);
+        assert_eq!(project.primary_label.as_deref(), Some("main"), "{errors:?}");
     }
 
     #[test]
