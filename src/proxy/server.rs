@@ -682,6 +682,10 @@ fn match_worktree_prefix<'a>(cached: &'a CachedSlugEntry, prefix: &str) -> Prefi
 /// daemon's port list, and the daemon behind a worktree hostname is a different
 /// process with its own ports, so the hostname falls back to that daemon's own
 /// first port rather than to a number chosen for another checkout.
+///
+/// `proxy_host_header` is not inherited either. It is each daemon's own opt-in
+/// to a `Host` other than `localhost`, so without the worktree's config the
+/// daemon gets the default.
 fn worktree_route(cached: &CachedSlugEntry, sanitized_branch: &str) -> ProxyTlsRoute {
     cached
         .worktree_tls
@@ -690,7 +694,7 @@ fn worktree_route(cached: &CachedSlugEntry, sanitized_branch: &str) -> ProxyTlsR
         .unwrap_or(ProxyTlsRoute {
             mode: cached.tls.mode,
             protocol: cached.tls.protocol,
-            host_header: cached.tls.host_header,
+            host_header: ProxyHostHeader::Local,
             port: None,
         })
 }
@@ -5740,6 +5744,16 @@ mod tests {
         assert_eq!(resp.version(), axum::http::Version::HTTP_2);
         let collected = resp.into_body().collect().await.unwrap();
         assert_eq!(collected.to_bytes(), "ok");
+    }
+
+    #[test]
+    fn test_unknown_worktree_does_not_inherit_the_host_header() {
+        let mut cached = make_entry("api");
+        cached.tls.protocol = ProxyProtocol::H2c;
+        cached.tls.host_header = ProxyHostHeader::Routed;
+        let route = worktree_route(&cached, "fix-1");
+        assert_eq!(route.protocol, ProxyProtocol::H2c);
+        assert_eq!(route.host_header, ProxyHostHeader::Local);
     }
 
     #[test]
