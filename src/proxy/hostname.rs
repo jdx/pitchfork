@@ -189,18 +189,30 @@ pub fn checkout_root_of(dir: &Path) -> PathBuf {
     checkout.root().to_path_buf()
 }
 
+/// How widely a daemon ID is declared, as one checkout's route sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdUse {
+    /// One directory declares it.
+    Unique,
+    /// Several directories do, at most one of them in the route's checkout.
+    Shared,
+    /// Several directories of the route's checkout do.
+    SharedInCheckout,
+}
+
 /// Whether a daemon's state record is the copy a hostname route names.
 ///
 /// `checkout` is the route's checkout root and `config_dir` the project
-/// directory that declares the daemon there; `shared` says that more than one
-/// readable checkout declares the ID. The record is placed by the directory
+/// directory that declares the daemon there; `id_use` says how many readable
+/// directories declare the ID. The record is placed by the directory
 /// that declared it (`watch_base_dir`) when that lies inside a git checkout,
 /// otherwise by its working directory: an older record has no declaring
 /// directory, and a config above every checkout says nothing about which one
 /// runs the daemon.
 ///
 /// - In the route's checkout, a declaring directory must also be the route's
-///   project directory, since two subdirectories can declare one ID.
+///   project directory, since two subdirectories can declare one ID. A record
+///   with no declaring directory is refused when two of them do.
 /// - A declaring directory in any other checkout, of this project or another,
 ///   refuses the record. That checkout's config may have become unreadable,
 ///   and so no longer count as declaring the ID, while its copy still runs.
@@ -213,8 +225,9 @@ pub fn record_serves_route(
     working_dir: Option<&Path>,
     checkout: &Path,
     config_dir: &Path,
-    shared: bool,
+    id_use: IdUse,
 ) -> bool {
+    let shared = id_use != IdUse::Unique;
     let declaring = declaring_dir.filter(|d| is_in_git_checkout(d));
     let Some(placed) = declaring.or(working_dir) else {
         return !shared;
@@ -231,7 +244,7 @@ pub fn record_serves_route(
                 return a == b;
             }
         }
-        return true;
+        return id_use != IdUse::SharedInCheckout;
     }
     if declaring.is_some() {
         return false;
@@ -272,6 +285,15 @@ pub fn other_copy_message(
             || "an unknown directory".to_string(),
             |p| p.display().to_string(),
         );
+        if working_dir.is_some_and(|d| checkout_root_of(d) == checkout) {
+            return format!(
+                "'{host}' routes to '{id}' as declared in {}, but the running copy does not say \
+                 which directory declared it.\n\
+                 Several directories of this checkout declare '{id}'. Stop the running daemon and \
+                 start it again.",
+                config_dir.display(),
+            );
+        }
         return format!(
             "'{host}' belongs to the checkout at {}, but daemon '{id}' is running from \
              {running}.\n\
@@ -1948,6 +1970,30 @@ impl HostRegistry {
             > 1
     }
 
+    /// How widely this daemon ID is declared, as a route of `checkout` sees it.
+    pub fn id_use(&self, namespace: &str, daemon: &str, checkout: &Path) -> IdUse {
+        if !self.shares_daemon_id(namespace, daemon) {
+            return IdUse::Unique;
+        }
+        // Only declarations: a hosted daemon also names its checkout root.
+        let here = self
+            .projects
+            .values()
+            .flat_map(ProjectHosts::checkouts)
+            .flat_map(|c| c.declared.iter())
+            .chain(&self.unrouted_declared)
+            .filter(|(ns, name, _)| ns == namespace && name == daemon)
+            .map(|(_, _, dir)| dir)
+            .filter(|dir| checkout_root_of(dir) == checkout)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        if here > 1 {
+            IdUse::SharedInCheckout
+        } else {
+            IdUse::Shared
+        }
+    }
+
     /// Sorted project labels.
     pub fn project_labels(&self) -> Vec<String> {
         let mut labels: Vec<String> = self.projects.keys().cloned().collect();
@@ -3019,8 +3065,35 @@ mod tests {
         let (repo_root, wt_root) = (canonical(&repo), canonical(&wt));
         let wt_a = canonical(&wt.join("a"));
         let serves = |declaring: Option<&Path>, working: Option<&Path>, shared: bool| {
-            record_serves_route(declaring, working, &wt_root, &wt_a, shared)
+            let id_use = if shared { IdUse::Shared } else { IdUse::Unique };
+            record_serves_route(declaring, working, &wt_root, &wt_a, id_use)
         };
+        // Two directories of this checkout declare the ID, so an older record
+        // cannot say which of them it runs.
+        let in_checkout = |declaring: Option<&Path>| {
+            record_serves_route(
+                declaring,
+                Some(&wt.join("a")),
+                &wt_root,
+                &wt_a,
+                IdUse::SharedInCheckout,
+            )
+        };
+        assert!(!in_checkout(None));
+        assert!(in_checkout(Some(&wt.join("a"))));
+        let mut registry = HostRegistry::default();
+        for dir in [wt.join("a"), wt.join("b")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            registry
+                .unrouted_declared
+                .push(("ns".into(), "api".into(), canonical(&dir)));
+        }
+        assert_eq!(
+            registry.id_use("ns", "api", &wt_root),
+            IdUse::SharedInCheckout
+        );
+        assert_eq!(registry.id_use("ns", "api", &repo_root), IdUse::Shared);
+        assert_eq!(registry.id_use("ns", "web", &wt_root), IdUse::Unique);
 
         // Declared by this route's own directory.
         assert!(serves(Some(&wt.join("a")), None, true));
@@ -3035,7 +3108,7 @@ mod tests {
             None,
             &repo_root,
             &other_sub,
-            false
+            IdUse::Unique
         ));
         // Declared by an unrelated checkout, shared or not: that checkout's
         // config may just have become unreadable.

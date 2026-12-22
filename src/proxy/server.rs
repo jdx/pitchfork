@@ -4338,15 +4338,9 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
             // project or in another one, since namespaces come from directory
             // names — the ID no longer says which checkout is running, so the
             // request has to be matched to the directory it named.
-            let per_checkout = registry.shares_daemon_id(namespace, daemon);
+            let id_use = registry.id_use(namespace, daemon, dir);
             resolve_registry_daemon(
-                subdomain,
-                dir,
-                config_dir,
-                namespace,
-                daemon,
-                per_checkout,
-                &route,
+                subdomain, dir, config_dir, namespace, daemon, id_use, &route,
             )
             .await
         }
@@ -4404,7 +4398,7 @@ async fn resolve_registry_daemon(
     config_dir: &std::path::Path,
     namespace: &str,
     daemon: &str,
-    per_checkout: bool,
+    id_use: crate::proxy::hostname::IdUse,
     route: &ProxyTlsRoute,
 ) -> ResolveResult {
     // One budget for waiting out an idle stop and the start after it.
@@ -4428,16 +4422,8 @@ async fn resolve_registry_daemon(
     if let Some(d) = matches.first() {
         // A running daemon from another checkout would serve that checkout's
         // content under this one's hostname, so say what is wrong instead.
-        if let Some(message) = other_checkout_error(
-            host,
-            d.clone(),
-            dir,
-            config_dir,
-            namespace,
-            daemon,
-            per_checkout,
-        )
-        .await
+        if let Some(message) =
+            other_checkout_error(host, d.clone(), dir, config_dir, namespace, daemon, id_use).await
         {
             return ResolveResult::Error(message);
         }
@@ -4502,8 +4488,7 @@ async fn resolve_registry_daemon(
         };
         if let Some(d) = started
             && let Some(message) =
-                other_checkout_error(host, d, dir, config_dir, namespace, daemon, per_checkout)
-                    .await
+                other_checkout_error(host, d, dir, config_dir, namespace, daemon, id_use).await
         {
             return ResolveResult::Error(message);
         }
@@ -4538,7 +4523,7 @@ async fn other_checkout_error(
     config_dir: &std::path::Path,
     namespace: &str,
     name: &str,
-    per_checkout: bool,
+    id_use: crate::proxy::hostname::IdUse,
 ) -> Option<String> {
     use crate::proxy::hostname::{other_copy_message, record_serves_route};
     let host = host.to_string();
@@ -4546,7 +4531,7 @@ async fn other_checkout_error(
     let config_dir = config_dir.to_path_buf();
     let namespace = namespace.to_string();
     let name = name.to_string();
-    let fallback = per_checkout.then(|| {
+    let fallback = (id_use != crate::proxy::hostname::IdUse::Unique).then(|| {
         format!(
             "'{host}' belongs to the checkout at {}, but pitchfork could not tell which \
              checkout the running daemon '{namespace}/{name}' belongs to.",
@@ -4556,19 +4541,17 @@ async fn other_checkout_error(
     tokio::task::spawn_blocking(move || {
         let declaring = daemon.watch_base_dir.as_deref();
         let working = daemon.dir.as_deref();
-        (!record_serves_route(declaring, working, &checkout, &config_dir, per_checkout)).then(
-            || {
-                other_copy_message(
-                    &host,
-                    declaring,
-                    working,
-                    &checkout,
-                    &config_dir,
-                    &namespace,
-                    &name,
-                )
-            },
-        )
+        (!record_serves_route(declaring, working, &checkout, &config_dir, id_use)).then(|| {
+            other_copy_message(
+                &host,
+                declaring,
+                working,
+                &checkout,
+                &config_dir,
+                &namespace,
+                &name,
+            )
+        })
     })
     .await
     // Unable to tell, a shared ID is refused rather than risk the wrong copy.
@@ -6725,7 +6708,8 @@ mod tests {
         let repo_root = root(&repo);
         let nested_root = root(&nested);
         let runs_in = |dir: Option<&std::path::Path>, checkout: &std::path::Path| {
-            crate::proxy::hostname::record_serves_route(None, dir, checkout, checkout, true)
+            let id_use = crate::proxy::hostname::IdUse::Shared;
+            crate::proxy::hostname::record_serves_route(None, dir, checkout, checkout, id_use)
         };
 
         assert!(runs_in(Some(&repo.join("sub")), &repo_root));

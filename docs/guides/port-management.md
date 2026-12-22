@@ -591,7 +591,8 @@ stay `billing-api/api` and `billing-web/web`.
 
 - Every directory that claims the label must be registered with `--shared`. If
   one is not, such as a second clone that only has the same directory name, the
-  label routes to none of them.
+  label routes to none of them. A directory with no daemon that has a port
+  claims nothing, so it does not count.
 - A daemon label that two of the directories claim routes to neither. Set
   `proxy = "<label>"` on one of the daemons.
 - Linked worktrees with the same worktree label combine too: `api` in a `fix-1`
