@@ -566,15 +566,20 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
     if claimants.len() > 1 {
         if all_share_project_label(claimants.iter().copied(), &root.label, &seen) {
             members = claimants.into_iter().cloned().collect();
-        } else if claimants
-            .iter()
-            .filter(|p| project_hosts_for(std::slice::from_ref(*p)).has_daemons())
-            .count()
-            > 1
-        {
-            // A label two projects claim routes to neither, so neither
-            // advertises it. A project with no daemon to route claims nothing.
-            return None;
+        } else {
+            // A project with no daemon to route claims nothing.
+            let active: Vec<&ProjectRoot> = claimants
+                .into_iter()
+                .filter(|p| project_hosts_for(std::slice::from_ref(*p)).has_daemons())
+                .collect();
+            if active.len() > 1 {
+                // A label two projects claim routes to neither, so neither
+                // advertises it.
+                if !all_share_project_label(active.iter().copied(), &root.label, &seen) {
+                    return None;
+                }
+                members = active.into_iter().cloned().collect();
+            }
         }
     }
     let project = project_hosts_for(&members);
@@ -1830,10 +1835,33 @@ impl HostRegistry {
                 continue;
             }
 
+            let built: Vec<_> = members
+                .into_iter()
+                .map(|root| {
+                    let worktrees = worktree_dirs(&root.primary);
+                    let (project, errors) = build_project_hosts(&root, &worktrees);
+                    (root, project, errors)
+                })
+                .collect();
+            // A project with no daemon to route claims nothing, so it does not
+            // stop the others from sharing the label.
+            let active: Vec<ProjectRoot> = built
+                .iter()
+                .filter(|(_, project, _)| project.has_daemons())
+                .map(|(root, _, _)| root.clone())
+                .collect();
+            if active.len() > 1 && all_share_project_label(active.iter(), &label, &seen) {
+                for (_, project, _) in built.iter().filter(|(_, p, _)| !p.has_daemons()) {
+                    registry.keep_declarations(project);
+                }
+                let (project, errors) = build_shared_project(&label, &active, worktree_dirs);
+                registry.errors.extend(errors);
+                registry.insert(label, project);
+                continue;
+            }
+
             let mut colliding = false;
-            for root in members {
-                let worktrees = worktree_dirs(&root.primary);
-                let (project, errors) = build_project_hosts(&root, &worktrees);
+            for (root, project, errors) in built {
                 registry.errors.extend(errors);
                 if let Some(existing) = registry.projects.get(&label)
                     && project.has_daemons()

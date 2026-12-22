@@ -725,6 +725,15 @@ EOT
     assert_success
   done
 
+  # A directory that names the label without --shared, but has no daemon with a
+  # port, claims nothing.
+  local idle="$TEST_TEMP_DIR/idle/shop"
+  mkdir -p "$idle"
+  printf '[daemons.lint]\nrun = "sleep 60"\n' >"$gen/idle.toml"
+  run pitchfork config add "$gen/idle.toml" --dir "$idle" --namespace idle \
+    --label shop
+  assert_success
+
   export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
     PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
   pitchfork supervisor start --force >/dev/null 2>&1
