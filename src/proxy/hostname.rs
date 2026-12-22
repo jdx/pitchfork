@@ -189,18 +189,30 @@ pub fn checkout_root_of(dir: &Path) -> PathBuf {
     checkout.root().to_path_buf()
 }
 
+/// How widely a daemon ID is declared, as one checkout's route sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdUse {
+    /// One directory declares it.
+    Unique,
+    /// Several directories do, at most one of them in the route's checkout.
+    Shared,
+    /// Several directories of the route's checkout do.
+    SharedInCheckout,
+}
+
 /// Whether a daemon's state record is the copy a hostname route names.
 ///
 /// `checkout` is the route's checkout root and `config_dir` the project
-/// directory that declares the daemon there; `shared` says that more than one
-/// readable checkout declares the ID. The record is placed by the directory
+/// directory that declares the daemon there; `id_use` says how many readable
+/// directories declare the ID. The record is placed by the directory
 /// that declared it (`watch_base_dir`) when that lies inside a git checkout,
 /// otherwise by its working directory: an older record has no declaring
 /// directory, and a config above every checkout says nothing about which one
 /// runs the daemon.
 ///
 /// - In the route's checkout, a declaring directory must also be the route's
-///   project directory, since two subdirectories can declare one ID.
+///   project directory, since two subdirectories can declare one ID. A record
+///   with no declaring directory is refused when two of them do.
 /// - A declaring directory in any other checkout, of this project or another,
 ///   refuses the record. That checkout's config may have become unreadable,
 ///   and so no longer count as declaring the ID, while its copy still runs.
@@ -213,8 +225,9 @@ pub fn record_serves_route(
     working_dir: Option<&Path>,
     checkout: &Path,
     config_dir: &Path,
-    shared: bool,
+    id_use: IdUse,
 ) -> bool {
+    let shared = id_use != IdUse::Unique;
     let declaring = declaring_dir.filter(|d| is_in_git_checkout(d));
     let Some(placed) = declaring.or(working_dir) else {
         return !shared;
@@ -231,7 +244,7 @@ pub fn record_serves_route(
                 return a == b;
             }
         }
-        return true;
+        return id_use != IdUse::SharedInCheckout;
     }
     if declaring.is_some() {
         return false;
@@ -272,6 +285,15 @@ pub fn other_copy_message(
             || "an unknown directory".to_string(),
             |p| p.display().to_string(),
         );
+        if working_dir.is_some_and(|d| checkout_root_of(d) == checkout) {
+            return format!(
+                "'{host}' routes to '{id}' as declared in {}, but the running copy does not say \
+                 which directory declared it.\n\
+                 Several directories of this checkout declare '{id}'. Stop the running daemon and \
+                 start it again.",
+                config_dir.display(),
+            );
+        }
         return format!(
             "'{host}' belongs to the checkout at {}, but daemon '{id}' is running from \
              {running}.\n\
@@ -408,18 +430,32 @@ fn registered_project_label(primary: &Path) -> Option<String> {
     crate::extra_configs::label_for_checkout(primary).and_then(|l| sanitize_label(&l))
 }
 
-/// Whether every one of these primary checkouts' registrations lets other
-/// directories serve under `label` too (`--label <label> --shared`).
+/// Whether every one of these projects' registrations lets other directories
+/// serve under `label` too (`--label <label> --shared`).
 ///
 /// `seen` is the registry as it was when the claimants were collected: if it
 /// has changed since, one of them may be missing, so nothing is shared.
 fn all_share_project_label<'a>(
-    primaries: impl Iterator<Item = &'a PathBuf>,
+    projects: impl Iterator<Item = &'a ProjectRoot>,
     label: &str,
     seen: &crate::extra_configs::LabelIndex,
 ) -> bool {
-    let primaries: Vec<&Path> = primaries.map(PathBuf::as_path).collect();
-    crate::extra_configs::label_is_shared_by_all(&primaries, label, seen)
+    let projects: Vec<(&Path, &Path)> = projects
+        .map(|p| (p.primary.as_path(), p.subdir.as_path()))
+        .collect();
+    crate::extra_configs::label_is_shared_by_all(&projects, label, seen)
+}
+
+/// The label a registration names for this project directory: a checkout, or a
+/// subdirectory of one.
+fn registered_label_at(dir: &Path) -> Option<String> {
+    let checkout = detect_checkout(dir);
+    match canonicalize_best_effort(dir).strip_prefix(checkout.root()) {
+        Ok(subdir) if !subdir.as_os_str().is_empty() => {
+            crate::extra_configs::labels_below_checkout(&checkout.primary).remove(subdir)
+        }
+        _ => registered_project_label(&checkout.primary),
+    }
 }
 
 /// The precedence behind [`project_label`], separated from the lookups.
@@ -532,43 +568,60 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
     }
     let base = crate::pitchfork_toml::project_dir_for_config(path)?;
     let checkout = detect_checkout(&base);
-    let seen = crate::extra_configs::label_snapshot();
-    let project_label = project_label(&checkout.primary)?;
-    let mut candidates = candidate_dirs();
-    let others = other_claimants(&project_label, &checkout.primary, &candidates);
-    // Another directory with this label makes it ambiguous, unless every one
-    // of them agreed to share it.
-    if !others.is_empty()
-        && !all_share_project_label(
-            std::iter::once(&checkout.primary).chain(&others),
-            &project_label,
-            &seen,
-        )
-    {
-        return None;
-    }
-
-    // The daemon's own directory counts as known, as its checkout does.
-    candidates.push(base);
-    let mut members: Vec<(PathBuf, Vec<PathBuf>)> = projects_by_primary(&candidates)
-        .into_iter()
-        .filter(|(primary, _)| *primary == checkout.primary || others.contains(primary))
-        .collect();
-    let nested = members
-        .iter()
-        .find(|(primary, _)| *primary == checkout.primary)
-        .map(|(_, nested)| nested.clone())
+    let below_root = canonicalize_best_effort(&base)
+        .strip_prefix(checkout.root())
+        .map(Path::to_path_buf)
         .unwrap_or_default();
-    // A daemon whose directory has been deleted leaves no directory to list.
-    if members.is_empty() {
-        members.push((checkout.primary.clone(), Vec::new()));
+
+    let seen = crate::extra_configs::label_snapshot();
+    // The daemon's own directory counts as known, as its checkout does.
+    let mut candidates = candidate_dirs();
+    candidates.push(base);
+    let projects = known_projects(&candidates);
+    // The closest project at or above the daemon's directory declares it.
+    let root = projects
+        .iter()
+        .filter(|p| p.primary == checkout.primary && below_root.starts_with(&p.subdir))
+        .max_by_key(|p| p.subdir.components().count())?;
+    let claimants: Vec<&ProjectRoot> = projects.iter().filter(|p| p.label == root.label).collect();
+    let mut members = vec![root.clone()];
+    if claimants.len() > 1 {
+        if all_share_project_label(claimants.iter().copied(), &root.label, &seen) {
+            members = claimants.into_iter().cloned().collect();
+        } else {
+            // A project with no daemon to route claims nothing, unless it is
+            // registered as shared, as in `HostRegistry::from_dirs`.
+            let mut active = 0;
+            let sharing: Vec<&ProjectRoot> = claimants
+                .into_iter()
+                .filter(|p| {
+                    let routes = project_hosts_for(std::slice::from_ref(*p)).has_daemons();
+                    active += usize::from(routes);
+                    routes || all_share_project_label(std::iter::once(*p), &root.label, &seen)
+                })
+                .collect();
+            if sharing.len() > 1
+                && all_share_project_label(sharing.iter().copied(), &root.label, &seen)
+            {
+                // The daemon's own project can be one left out. Another member
+                // may declare the same ID, and its URL is not this daemon's.
+                if !sharing.contains(&root) {
+                    return None;
+                }
+                members = sharing.into_iter().cloned().collect();
+            } else if active > 1 {
+                // A label two projects claim routes to neither, so neither
+                // advertises it.
+                return None;
+            }
+        }
     }
-    let project = project_hosts_for(&project_label, &members);
+    let project = project_hosts_for(&members);
     let (hosts, worktree) = match &checkout.worktree {
         Some(dir) => {
             // A worktree missing from the project either collided with another
             // worktree's label or failed to load; either way it is not routed.
-            let label = worktree_label(dir, &nested)?;
+            let label = worktree_label(dir, &root.configured())?;
             (project.worktrees.get(&label)?, Some(label))
         }
         None => (&project.primary, project.primary_label.clone()),
@@ -577,7 +630,7 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
         return None;
     }
 
-    let host = join_labels(&daemon, worktree.as_deref(), &project_label);
+    let host = join_labels(&daemon, worktree.as_deref(), &root.label);
     if !hostname_fits(&host) {
         log::warn!(
             "'{host}' plus the configured proxy.tld is over the {MAX_HOSTNAME_LEN}-byte DNS \
@@ -631,6 +684,17 @@ pub fn host_for_daemon(
 
 // ─── registry ────────────────────────────────────────────────────────────────
 
+/// One directory's declaration of a daemon ID.
+#[derive(Debug, Clone)]
+pub struct Declaration {
+    pub namespace: String,
+    pub name: String,
+    /// Root of the checkout the directory is in.
+    pub checkout: PathBuf,
+    /// The directory that declares the daemon.
+    pub dir: PathBuf,
+}
+
 /// One checkout of a project and the daemons reachable within it.
 #[derive(Debug, Clone)]
 pub struct CheckoutHosts {
@@ -649,7 +713,7 @@ pub struct CheckoutHosts {
     /// `(namespace, name, checkout root)` of every daemon declared here, with
     /// or without a hostname. A primary checkout also holds its worktrees',
     /// so that one left out for a disputed label still counts.
-    pub declared: Vec<(String, String, PathBuf)>,
+    pub declared: Vec<Declaration>,
     /// Daemon labels claimed more than once, which route nowhere.
     pub contested: Vec<String>,
     /// The further directories combined into this checkout, when several
@@ -778,6 +842,15 @@ fn checkout_project_dir(root: &Path) -> Option<PathBuf> {
     Some(found)
 }
 
+/// Whether a project rooted at `subdir` of a checkout is configured there.
+fn has_project_dir(root: &Path, subdir: &Path) -> bool {
+    if subdir.as_os_str().is_empty() {
+        checkout_project_dir(root).is_some()
+    } else {
+        is_project_dir(&root.join(subdir))
+    }
+}
+
 fn is_project_dir(dir: &Path) -> bool {
     PitchforkToml::project_dir_for(dir)
         .is_some_and(|found| canonicalize_best_effort(&found) == canonicalize_best_effort(dir))
@@ -832,10 +905,16 @@ fn drop_ids_declared_twice(
 }
 
 impl CheckoutHosts {
+    /// Whether a daemon here asks for a hostname, whether or not it got one.
+    fn wants_hostname(&self) -> bool {
+        !self.daemons.is_empty() || !self.contested.is_empty()
+    }
+
     /// Load the routable daemons of one checkout, along with any collisions
     /// found while doing so.
     ///
-    /// The configuration at the checkout root comes first. Each directory in
+    /// The configuration of the project's own directory, `subdir` of the
+    /// checkout (empty for the checkout itself), comes first. Each directory in
     /// `nested` — a path relative to the root, such as `app` for a monorepo
     /// that keeps its `pitchfork.toml` in `app/` — then adds its daemons under
     /// the labels still free. The same relative paths apply to every checkout
@@ -848,7 +927,8 @@ impl CheckoutHosts {
     /// of the root's own daemons contest, which routes nowhere. A label
     /// claimed more than once among the subdirectories is dropped, for the
     /// same reason as a collision within one config.
-    fn load(root: &Path, nested: &[PathBuf]) -> Option<(Self, Vec<String>)> {
+    fn load(root: &Path, subdir: &Path, nested: &[PathBuf]) -> Option<(Self, Vec<String>)> {
+        let main = join_subdir(root, subdir);
         let mut daemons: HashMap<String, DaemonHost> = HashMap::new();
         let mut errors = Vec::new();
         // Labels no daemon gets, because more than one claims them.
@@ -858,10 +938,10 @@ impl CheckoutHosts {
         let mut failed_any = false;
         // With no project configuration at or above the root, the root's
         // namespace is the global one, and global daemons belong to no project.
-        if checkout_project_dir(root).is_some() {
+        if has_project_dir(root, subdir) {
             // A checkout whose root config cannot be read is left out, so it
             // cannot collide with a healthy checkout's label.
-            let found = load_project_dir(root)?;
+            let found = load_project_dir(&main)?;
             loaded_any = true;
             errors.extend(found.errors);
             daemons.extend(found.daemons);
@@ -870,7 +950,7 @@ impl CheckoutHosts {
                 found
                     .declared
                     .into_iter()
-                    .map(|(ns, name)| (ns, name, root.to_path_buf())),
+                    .map(|(ns, name)| (ns, name, main.clone())),
             );
         }
         let root_labels: Vec<String> = daemons.keys().chain(&contested).cloned().collect();
@@ -913,10 +993,10 @@ impl CheckoutHosts {
             for (label, host) in found.daemons {
                 if root_labels.contains(&label) {
                     errors.push(format!(
-                        "daemon hostname label '{label}' in {} is used at the checkout root, \
+                        "daemon hostname label '{label}' is used by the project at {}, \
                          so '{}/{}' in {} has no hostname. Set `proxy = \"<label>\"` on it to \
                          give it one.",
-                        root.display(),
+                        main.display(),
                         host.namespace,
                         host.name,
                         dir.display(),
@@ -970,13 +1050,18 @@ impl CheckoutHosts {
         }
         Some((
             Self {
-                dir: root.to_path_buf(),
+                dir: main,
                 daemons,
                 shadowed: Vec::new(),
                 colliding: Vec::new(),
                 declared: declared
                     .into_iter()
-                    .map(|(ns, name, _)| (ns, name, root.to_path_buf()))
+                    .map(|(namespace, name, dir)| Declaration {
+                        namespace,
+                        name,
+                        checkout: root.to_path_buf(),
+                        dir,
+                    })
                     .collect(),
                 contested,
                 other_dirs: Vec::new(),
@@ -1019,6 +1104,11 @@ pub struct ProjectHosts {
 }
 
 impl ProjectHosts {
+    fn has_daemons(&self) -> bool {
+        self.checkouts()
+            .any(|c| c.daemons.values().chain(c.unrouted()).next().is_some())
+    }
+
     /// Every checkout of this project: its primary and each linked worktree.
     pub fn checkouts(&self) -> impl Iterator<Item = &CheckoutHosts> {
         std::iter::once(&self.primary).chain(self.worktrees.values())
@@ -1056,7 +1146,7 @@ pub struct HostRegistry {
     pub projects: HashMap<String, ProjectHosts>,
     /// Declarations of projects left out of `projects`, which still count in
     /// [`HostRegistry::shares_daemon_id`].
-    unrouted_declared: Vec<(String, String, PathBuf)>,
+    unrouted_declared: Vec<Declaration>,
     /// Label collisions found while loading, reported to the user as-is.
     pub errors: Vec<String>,
 }
@@ -1233,31 +1323,6 @@ fn candidate_dirs() -> Vec<PathBuf> {
     candidates
 }
 
-/// The other known primary checkouts that claim the same project label.
-///
-/// Unless all of them share it, the label routes to none, so nothing may
-/// advertise a URL under it. This reads configuration files but never
-/// enumerates worktrees, which keeps it cheap enough for the per-daemon display
-/// paths.
-fn other_claimants(label: &str, primary: &Path, candidates: &[PathBuf]) -> Vec<PathBuf> {
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut others = Vec::new();
-    for dir in candidates {
-        if !dir.exists() {
-            continue;
-        }
-        let other = detect_checkout(dir).primary;
-        if other == primary || seen.contains(&other) {
-            continue;
-        }
-        seen.push(other.clone());
-        if project_label(&other).as_deref() == Some(label) {
-            others.push(other);
-        }
-    }
-    others
-}
-
 /// The error for two projects that reduce to one label.
 ///
 /// When either label came from a registration, a registered label outranks a
@@ -1370,52 +1435,158 @@ fn projects_by_primary(dirs: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
     primaries
 }
 
+/// One project of a repository: the checkout itself, or a subdirectory that a
+/// registration gave a label of its own.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ProjectRoot {
+    /// The primary checkout.
+    primary: PathBuf,
+    /// Where the project sits below the checkout root, empty for the checkout.
+    subdir: PathBuf,
+    label: String,
+    /// Subdirectories, relative to the checkout root, whose daemons use this
+    /// project's hostnames.
+    nested: Vec<PathBuf>,
+}
+
+impl ProjectRoot {
+    /// Where `worktree_label` and `primary_label` are looked for below a
+    /// checkout root.
+    fn configured(&self) -> Vec<PathBuf> {
+        Some(&self.subdir)
+            .filter(|s| !s.as_os_str().is_empty())
+            .into_iter()
+            .chain(&self.nested)
+            .cloned()
+            .collect()
+    }
+}
+
+/// `subdir` of a checkout or worktree root.
+fn join_subdir(root: &Path, subdir: &Path) -> PathBuf {
+    if subdir.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(subdir)
+    }
+}
+
+/// Divide a repository's project directories into projects.
+///
+/// A subdirectory registered with a label other than that of the project
+/// around it is a project of its own, along with whatever is configured below
+/// it. Every other subdirectory belongs to the closest project above it.
+/// `label` is the checkout's own, `None` when it cannot have one.
+fn split_projects(
+    primary: PathBuf,
+    label: Option<String>,
+    nested: Vec<PathBuf>,
+) -> Vec<ProjectRoot> {
+    // Subdirectory and label; the checkout comes first.
+    let mut roots: Vec<(PathBuf, Option<String>)> = vec![(PathBuf::new(), label)];
+    let closest = |roots: &[(PathBuf, Option<String>)], dir: &Path| {
+        roots
+            .iter()
+            .rposition(|(subdir, _)| dir.starts_with(subdir))
+            .unwrap_or(0)
+    };
+    // Sorted by path, so a directory is seen before anything below it.
+    for (subdir, registered) in crate::extra_configs::labels_below_checkout(&primary) {
+        if !nested.contains(&subdir) {
+            continue;
+        }
+        let Some(registered) = sanitize_label(&registered) else {
+            continue;
+        };
+        if roots[closest(&roots, &subdir)].1.as_ref() != Some(&registered) {
+            roots.push((subdir, Some(registered)));
+        }
+    }
+    let mut members: Vec<Vec<PathBuf>> = vec![Vec::new(); roots.len()];
+    for dir in nested {
+        let idx = closest(&roots, &dir);
+        if roots[idx].0 != dir {
+            members[idx].push(dir);
+        }
+    }
+    roots
+        .into_iter()
+        .zip(members)
+        .filter_map(|((subdir, label), nested)| {
+            Some(ProjectRoot {
+                primary: primary.clone(),
+                subdir,
+                label: label?,
+                nested,
+            })
+        })
+        .collect()
+}
+
+/// Every project among the known directories.
+fn known_projects(dirs: &[PathBuf]) -> Vec<ProjectRoot> {
+    projects_by_primary(dirs)
+        .into_iter()
+        .flat_map(|(primary, nested)| {
+            let label = project_label(&primary);
+            split_projects(primary, label, nested)
+        })
+        .collect()
+}
+
 /// Build one project's checkouts: its primary and every linked worktree.
 ///
 /// Returns the project together with the label collisions found inside it.
 /// Configuration is read fresh on every call, so a collision introduced by an
 /// edit takes effect immediately; only `worktree_dirs` may be cached.
-fn build_project_hosts(
-    primary: &Path,
-    label: &str,
-    worktrees: &[PathBuf],
-    nested: &[PathBuf],
-) -> (ProjectHosts, Vec<String>) {
-    let (mut project, mut errors, _) = load_project(primary, label, worktrees, nested);
-    errors.extend(settle_primary(&mut project));
-    (project, errors)
+fn build_project_hosts(root: &ProjectRoot, worktrees: &[PathBuf]) -> (ProjectHosts, Vec<String>) {
+    let mut loaded = load_project(root, worktrees);
+    loaded.errors.extend(settle_primary(&mut loaded.project));
+    (loaded.project, loaded.errors)
 }
 
-/// Load a project's checkouts, before settling what its primary checkout keeps.
-///
-/// The last value is the worktree labels rejected because two of this
-/// directory's worktrees claim them.
-fn load_project(
-    primary: &Path,
-    label: &str,
-    worktrees: &[PathBuf],
-    nested: &[PathBuf],
-) -> (ProjectHosts, Vec<String>, Vec<String>) {
+/// A project directory's checkouts, before settling what its primary checkout
+/// keeps.
+struct LoadedProject {
+    project: ProjectHosts,
+    errors: Vec<String>,
+    /// Worktree labels rejected because two of this directory's worktrees
+    /// claim them.
+    rejected: Vec<String>,
+    /// Whether any checkout, a rejected one included, asks for a hostname.
+    routes: bool,
+}
+
+/// Load a project's checkouts.
+fn load_project(root: &ProjectRoot, worktrees: &[PathBuf]) -> LoadedProject {
+    let ProjectRoot {
+        primary,
+        subdir,
+        label,
+        nested,
+    } = root;
+    let configured = root.configured();
     // An unreadable primary checkout routes nothing itself, but its healthy
     // worktrees still do.
-    let (primary_hosts, mut errors) = CheckoutHosts::load(primary, nested).unwrap_or_else(|| {
-        (
-            CheckoutHosts {
-                dir: primary.to_path_buf(),
-                daemons: HashMap::new(),
-                shadowed: Vec::new(),
-                colliding: Vec::new(),
-                declared: Vec::new(),
-                contested: Vec::new(),
-                other_dirs: Vec::new(),
-            },
-            Vec::new(),
-        )
-    });
+    let (primary_hosts, mut errors) =
+        CheckoutHosts::load(primary, subdir, nested).unwrap_or_else(|| {
+            (
+                CheckoutHosts {
+                    dir: join_subdir(primary, subdir),
+                    daemons: HashMap::new(),
+                    shadowed: Vec::new(),
+                    colliding: Vec::new(),
+                    declared: Vec::new(),
+                    contested: Vec::new(),
+                    other_dirs: Vec::new(),
+                },
+                Vec::new(),
+            )
+        });
     let mut project = ProjectHosts {
-        label: label.to_string(),
+        label: label.clone(),
         primary: primary_hosts,
-        primary_label: primary_label(primary, nested),
+        primary_label: primary_label(primary, &configured),
         worktrees: HashMap::new(),
         rejected_worktrees: Vec::new(),
     };
@@ -1425,13 +1596,13 @@ fn load_project(
         // With known subdirectories, a worktree that has none of them and no
         // root config either (a branch without the project) would only take
         // its label from a worktree that does.
-        if !nested.is_empty()
-            && checkout_project_dir(wt_dir).is_none()
+        if !configured.is_empty()
+            && !has_project_dir(wt_dir, subdir)
             && !nested.iter().any(|rel| is_project_dir(&wt_dir.join(rel)))
         {
             continue;
         }
-        let Some((hosts, wt_errors)) = CheckoutHosts::load(wt_dir, nested) else {
+        let Some((hosts, wt_errors)) = CheckoutHosts::load(wt_dir, subdir, nested) else {
             continue;
         };
         // Its daemons count for shared IDs even if its label routes nowhere.
@@ -1439,12 +1610,16 @@ fn load_project(
             .primary
             .declared
             .extend(hosts.declared.iter().cloned());
-        let Some(wt_label) = worktree_label(wt_dir, nested) else {
+        let Some(wt_label) = worktree_label(wt_dir, &configured) else {
             continue;
         };
         errors.extend(wt_errors);
         found.push((wt_label, hosts));
     }
+    // Asked before grouping, which drops the worktrees of a disputed label.
+    let routes = std::iter::once(&project.primary)
+        .chain(found.iter().map(|(_, hosts)| hosts))
+        .any(CheckoutHosts::wants_hostname);
     let claimed: Vec<String> = found.iter().map(|(label, _)| label.clone()).collect();
     let (worktrees, wt_errors) = group_worktrees(label, found);
     let rejected = claimed
@@ -1453,7 +1628,12 @@ fn load_project(
         .collect();
     project.worktrees = worktrees;
     errors.extend(wt_errors);
-    (project, errors, rejected)
+    LoadedProject {
+        project,
+        errors,
+        rejected,
+        routes,
+    }
 }
 
 /// Settle which of the primary checkout's labels the worktrees leave it.
@@ -1492,7 +1672,7 @@ fn settle_primary(project: &mut ProjectHosts) -> Vec<String> {
 /// inside one checkout.
 fn build_shared_project(
     label: &str,
-    members: &[(PathBuf, Vec<PathBuf>)],
+    members: &[ProjectRoot],
     worktrees_of: impl Fn(&Path) -> Vec<PathBuf>,
 ) -> (ProjectHosts, Vec<String>) {
     let mut members: Vec<_> = members.iter().collect();
@@ -1503,19 +1683,36 @@ fn build_shared_project(
     let mut primary_labels: Vec<String> = Vec::new();
     let mut worktrees: std::collections::BTreeMap<String, Vec<CheckoutHosts>> = Default::default();
     let mut rejected_worktrees: Vec<String> = Vec::new();
-    for (primary, nested) in members {
-        let (project, found, rejected) =
-            load_project(primary, label, &worktrees_of(primary), nested);
+    let mut loaded: Vec<_> = members
+        .into_iter()
+        .map(|member| load_project(member, &worktrees_of(&member.primary)))
+        .collect();
+    // A member with nothing to route claims no `primary_label` and no worktree.
+    // It comes last: it only adds what it declares.
+    loaded.sort_by_key(|member| !member.routes);
+    for LoadedProject {
+        project,
+        errors: found,
+        rejected,
+        routes,
+    } in loaded
+    {
         errors.extend(found);
-        rejected_worktrees.extend(rejected);
-        primaries.push(project.primary);
-        if let Some(label) = project.primary_label
-            && !primary_labels.contains(&label)
-        {
-            primary_labels.push(label);
+        if routes {
+            rejected_worktrees.extend(rejected);
+            if let Some(label) = project.primary_label
+                && !primary_labels.contains(&label)
+            {
+                primary_labels.push(label);
+            }
         }
+        primaries.push(project.primary);
         for (wt_label, hosts) in project.worktrees {
-            worktrees.entry(wt_label).or_default().push(hosts);
+            if routes {
+                worktrees.entry(wt_label).or_default().push(hosts);
+            } else if let Some(parts) = worktrees.get_mut(&wt_label) {
+                parts.push(hosts);
+            }
         }
     }
     if primary_labels.len() > 1 {
@@ -1668,13 +1865,13 @@ fn shadow_primary_daemons(project: &mut ProjectHosts) -> Vec<String> {
 
 /// Build a project the way the proxy routes it, reusing a brief cache of its
 /// worktree enumeration.
-fn project_hosts_for(label: &str, members: &[(PathBuf, Vec<PathBuf>)]) -> ProjectHosts {
+fn project_hosts_for(members: &[ProjectRoot]) -> ProjectHosts {
     let (project, errors) = match members {
-        [(primary, nested)] => {
-            let worktrees = cached_worktree_dirs(primary);
-            build_project_hosts(primary, label, &worktrees, nested)
+        [root] => {
+            let worktrees = cached_worktree_dirs(&root.primary);
+            build_project_hosts(root, &worktrees)
         }
-        _ => build_shared_project(label, members, |primary| {
+        _ => build_shared_project(&members[0].label, members, |primary| {
             cached_worktree_dirs(primary).to_vec()
         }),
     };
@@ -1701,52 +1898,86 @@ impl HostRegistry {
     /// Build the registry from an explicit list of project directories.
     pub fn from_dirs(dirs: &[PathBuf]) -> Self {
         let mut registry = Self::default();
-        let mut by_label: indexmap::IndexMap<String, Vec<(PathBuf, Vec<PathBuf>)>> =
-            Default::default();
+        let mut by_label: indexmap::IndexMap<String, Vec<ProjectRoot>> = Default::default();
         let seen = crate::extra_configs::label_snapshot();
         for (primary, nested) in projects_by_primary(dirs) {
-            match project_label(&primary) {
-                Some(label) => by_label.entry(label).or_default().push((primary, nested)),
-                None => registry.keep_unrouted(&primary, &nested),
+            let label = project_label(&primary);
+            if label.is_none() {
+                registry.keep_unrouted(&ProjectRoot {
+                    primary: primary.clone(),
+                    subdir: PathBuf::new(),
+                    label: String::new(),
+                    nested: nested.clone(),
+                });
+            }
+            for root in split_projects(primary, label, nested) {
+                by_label.entry(root.label.clone()).or_default().push(root);
             }
         }
 
         for (label, members) in by_label {
-            if members.len() > 1
-                && all_share_project_label(
-                    members.iter().map(|(primary, _)| primary),
-                    &label,
-                    &seen,
-                )
-            {
+            if members.len() > 1 && all_share_project_label(members.iter(), &label, &seen) {
                 let (project, errors) = build_shared_project(&label, &members, worktree_dirs);
                 registry.errors.extend(errors);
                 registry.insert(label, project);
                 continue;
             }
 
+            let built: Vec<_> = members
+                .into_iter()
+                .map(|root| {
+                    let worktrees = worktree_dirs(&root.primary);
+                    let (project, errors) = build_project_hosts(&root, &worktrees);
+                    (root, project, errors)
+                })
+                .collect();
+            // A project with no daemon to route claims nothing, so it does not
+            // stop the others from sharing the label. One registered as shared
+            // stays in: the labels it contests are still contested.
+            let joins = |root: &ProjectRoot, project: &ProjectHosts| {
+                project.has_daemons()
+                    || all_share_project_label(std::iter::once(root), &label, &seen)
+            };
+            let sharing: Vec<ProjectRoot> = built
+                .iter()
+                .filter(|(root, project, _)| joins(root, project))
+                .map(|(root, _, _)| root.clone())
+                .collect();
+            if sharing.len() > 1 && all_share_project_label(sharing.iter(), &label, &seen) {
+                for (_, project, errors) in built.iter().filter(|(r, p, _)| !joins(r, p)) {
+                    registry.keep_declarations(project);
+                    registry.errors.extend(errors.iter().cloned());
+                }
+                let (project, errors) = build_shared_project(&label, &sharing, worktree_dirs);
+                registry.errors.extend(errors);
+                registry.insert(label, project);
+                continue;
+            }
+
             let mut colliding = false;
-            for (primary, nested) in members {
-                if let Some(existing) = registry.projects.get(&label) {
-                    let registered = registered_project_label(&existing.primary.dir).is_some()
-                        || registered_project_label(&primary).is_some();
+            for (root, project, errors) in built {
+                registry.errors.extend(errors);
+                if let Some(existing) = registry.projects.get(&label)
+                    && project.has_daemons()
+                {
+                    // A subdirectory is only a project because it was
+                    // registered.
+                    let registered = !root.subdir.as_os_str().is_empty()
+                        || registered_label_at(&existing.primary.dir).is_some()
+                        || registered_project_label(&root.primary).is_some();
                     registry.errors.push(project_label_collision_message(
                         &label,
                         &existing.primary.dir,
-                        &primary,
+                        &join_subdir(&root.primary, &root.subdir),
                         registered,
                     ));
                     // Neither is routed: answering for one of them would serve
                     // the wrong project's daemons under a URL the other
                     // checkout advertises for itself.
                     colliding = true;
-                    registry.keep_unrouted(&primary, &nested);
+                    registry.keep_declarations(&project);
                     continue;
                 }
-
-                let worktrees = worktree_dirs(&primary);
-                let (project, errors) = build_project_hosts(&primary, &label, &worktrees, &nested);
-                registry.errors.extend(errors);
                 registry.insert(label.clone(), project);
             }
             if colliding && let Some(project) = registry.projects.remove(&label) {
@@ -1762,10 +1993,7 @@ impl HostRegistry {
         // A directory with no routable daemon anywhere in it is not a project
         // worth a hostname; an ad-hoc daemon's working directory would
         // otherwise become an empty one.
-        if project
-            .checkouts()
-            .any(|c| c.daemons.values().chain(c.unrouted()).next().is_some())
-        {
+        if project.has_daemons() {
             self.projects.insert(label, project);
         } else {
             self.keep_declarations(&project);
@@ -1773,9 +2001,9 @@ impl HostRegistry {
     }
 
     /// Keep the declarations of a directory that gets no hostname at all.
-    fn keep_unrouted(&mut self, primary: &Path, nested: &[PathBuf]) {
-        let (project, _, _) = load_project(primary, "", &worktree_dirs(primary), nested);
-        self.keep_declarations(&project);
+    fn keep_unrouted(&mut self, root: &ProjectRoot) {
+        let loaded = load_project(root, &worktree_dirs(&root.primary));
+        self.keep_declarations(&loaded.project);
     }
 
     fn keep_declarations(&mut self, project: &ProjectHosts) {
@@ -1800,18 +2028,46 @@ impl HostRegistry {
                 let hosted = c.daemons.values().chain(c.unrouted());
                 hosted
                     .map(|d| (&d.namespace, &d.name, &d.checkout_dir))
-                    .chain(c.declared.iter().map(|(ns, name, dir)| (ns, name, dir)))
+                    .chain(
+                        c.declared
+                            .iter()
+                            .map(|d| (&d.namespace, &d.name, &d.checkout)),
+                    )
             })
             .chain(
                 self.unrouted_declared
                     .iter()
-                    .map(|(ns, name, dir)| (ns, name, dir)),
+                    .map(|d| (&d.namespace, &d.name, &d.checkout)),
             )
             .filter(|(ns, name, _)| *ns == namespace && *name == daemon)
             .map(|(_, _, dir)| dir)
             .collect::<std::collections::HashSet<_>>()
             .len()
             > 1
+    }
+
+    /// How widely this daemon ID is declared, as a route of `checkout` sees it.
+    ///
+    /// Reads only what the registry already holds: the proxy asks on every
+    /// request.
+    pub fn id_use(&self, namespace: &str, daemon: &str, checkout: &Path) -> IdUse {
+        let here = self
+            .projects
+            .values()
+            .flat_map(ProjectHosts::checkouts)
+            .flat_map(|c| c.declared.iter())
+            .chain(&self.unrouted_declared)
+            .filter(|d| d.namespace == namespace && d.name == daemon && d.checkout == checkout)
+            .map(|d| &d.dir)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        if here > 1 {
+            IdUse::SharedInCheckout
+        } else if self.shares_daemon_id(namespace, daemon) {
+            IdUse::Shared
+        } else {
+            IdUse::Unique
+        }
     }
 
     /// Sorted project labels.
@@ -1927,6 +2183,15 @@ impl HostRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unsplit(primary: &Path, label: &str) -> ProjectRoot {
+        ProjectRoot {
+            primary: primary.to_path_buf(),
+            subdir: PathBuf::new(),
+            label: label.to_string(),
+            nested: Vec::new(),
+        }
+    }
 
     fn apex_project(primary_label: Option<&str>) -> HostRegistry {
         let mut registry = HostRegistry::default();
@@ -2359,7 +2624,8 @@ mod tests {
         )
         .unwrap();
 
-        let (hosts, errors) = CheckoutHosts::load(&project, &[]).expect("checkout loads");
+        let (hosts, errors) =
+            CheckoutHosts::load(&project, Path::new(""), &[]).expect("checkout loads");
         assert!(errors.is_empty(), "{errors:?}");
 
         let secure = hosts.daemons.get("secure").expect("secure is routable");
@@ -2864,6 +3130,77 @@ mod tests {
     /// directory that declared it, with the working directory as the
     /// fallback for older records.
     #[test]
+    fn test_id_use_sees_both_directories_of_a_loaded_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, _) = git_project(temp.path(), "shop", "fix-1");
+        let dirs = [repo.join("a"), repo.join("b")];
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("pitchfork.toml"),
+                "namespace = \"twice\"\n[daemons.api]\nrun = \"server\"\nport = 3000\n",
+            )
+            .unwrap();
+        }
+        let registry = HostRegistry::from_dirs(&dirs);
+        assert_eq!(
+            registry.id_use("twice", "api", &canonical(&repo)),
+            IdUse::SharedInCheckout
+        );
+    }
+
+    #[test]
+    fn test_idle_member_claims_no_primary_label_or_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (api, _) = git_project(temp.path(), "api", "fix-api");
+        let (tools, _) = git_project(temp.path(), "tools", "fix-tools");
+        std::fs::write(
+            api.join("pitchfork.toml"),
+            "primary_label = \"main\"\n[daemons.api]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tools.join("pitchfork.toml"),
+            "primary_label = \"other\"\n[daemons.lint]\nrun = \"lint\"\n",
+        )
+        .unwrap();
+        let members = [
+            unsplit(&canonical(&api), "shop"),
+            unsplit(&canonical(&tools), "shop"),
+        ];
+        let (project, errors) = build_shared_project("shop", &members, worktree_dirs);
+        assert_eq!(project.primary_label.as_deref(), Some("main"), "{errors:?}");
+        assert_eq!(project.worktree_labels(), ["fix-api"]);
+
+        // A directory whose daemons all lost their label still claims its
+        // names.
+        std::fs::write(
+            tools.join("pitchfork.toml"),
+            "primary_label = \"other\"\n\
+             [daemons.lint]\nrun = \"lint\"\nport = 3001\nproxy = \"web\"\n\
+             [daemons.test]\nrun = \"test\"\nport = 3002\nproxy = \"web\"\n",
+        )
+        .unwrap();
+        let (project, errors) = build_shared_project("shop", &members, worktree_dirs);
+        assert_eq!(project.primary_label, None, "{errors:?}");
+        assert_eq!(project.worktree_labels(), ["fix-api", "fix-tools"]);
+        std::fs::write(
+            tools.join("pitchfork.toml"),
+            "primary_label = \"other\"\n[daemons.lint]\nrun = \"lint\"\n",
+        )
+        .unwrap();
+
+        // Not even where the members with daemons leave it unset.
+        std::fs::write(
+            api.join("pitchfork.toml"),
+            "[daemons.api]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+        let (project, errors) = build_shared_project("shop", &members, worktree_dirs);
+        assert_eq!(project.primary_label, None, "{errors:?}");
+    }
+
+    #[test]
     fn test_record_serves_route() {
         let temp = tempfile::tempdir().unwrap();
         let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
@@ -2875,8 +3212,44 @@ mod tests {
         let (repo_root, wt_root) = (canonical(&repo), canonical(&wt));
         let wt_a = canonical(&wt.join("a"));
         let serves = |declaring: Option<&Path>, working: Option<&Path>, shared: bool| {
-            record_serves_route(declaring, working, &wt_root, &wt_a, shared)
+            let id_use = if shared { IdUse::Shared } else { IdUse::Unique };
+            record_serves_route(declaring, working, &wt_root, &wt_a, id_use)
         };
+        // Two directories of this checkout declare the ID, so an older record
+        // cannot say which of them it runs.
+        let in_checkout = |declaring: Option<&Path>| {
+            record_serves_route(
+                declaring,
+                Some(&wt.join("a")),
+                &wt_root,
+                &wt_a,
+                IdUse::SharedInCheckout,
+            )
+        };
+        assert!(!in_checkout(None));
+        assert!(in_checkout(Some(&wt.join("a"))));
+        let mut registry = HostRegistry::default();
+        for dir in [wt.join("a"), wt.join("b")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            registry.unrouted_declared.push(Declaration {
+                namespace: "ns".into(),
+                name: "api".into(),
+                checkout: wt_root.clone(),
+                dir: canonical(&dir),
+            });
+        }
+        assert_eq!(
+            registry.id_use("ns", "api", &wt_root),
+            IdUse::SharedInCheckout
+        );
+        registry.unrouted_declared.push(Declaration {
+            namespace: "ns".into(),
+            name: "api".into(),
+            checkout: repo_root.clone(),
+            dir: repo_root.join("a"),
+        });
+        assert_eq!(registry.id_use("ns", "api", &repo_root), IdUse::Shared);
+        assert_eq!(registry.id_use("ns", "web", &wt_root), IdUse::Unique);
 
         // Declared by this route's own directory.
         assert!(serves(Some(&wt.join("a")), None, true));
@@ -2891,7 +3264,7 @@ mod tests {
             None,
             &repo_root,
             &other_sub,
-            false
+            IdUse::Unique
         ));
         // Declared by an unrelated checkout, shared or not: that checkout's
         // config may just have become unreadable.
@@ -3035,7 +3408,7 @@ mod tests {
         std::fs::remove_dir_all(&good).unwrap();
         std::fs::remove_dir_all(repo.join(".git/worktrees/fix-1")).unwrap();
         let (project, errors) =
-            build_project_hosts(&repo, "shop", std::slice::from_ref(&nested), &[]);
+            build_project_hosts(&unsplit(&repo, "shop"), std::slice::from_ref(&nested));
         assert!(errors.is_empty(), "{errors:?}");
         assert!(project.worktrees["fix-1"].daemons.is_empty());
     }
@@ -3104,7 +3477,10 @@ mod tests {
             write_config(dir, &[("web", ""), ("db", "")]);
         }
 
-        let members = [(canonical(&web), Vec::new()), (canonical(&api), Vec::new())];
+        let members = [
+            unsplit(&canonical(&web), "billing"),
+            unsplit(&canonical(&api), "billing"),
+        ];
         let (project, errors) = build_shared_project("billing", &members, worktree_dirs);
         assert_eq!(project.primary.labels(), vec!["api", "web"]);
         assert_eq!(project.worktrees["fix-1"].labels(), vec!["api", "web"]);
@@ -3163,9 +3539,19 @@ mod tests {
             .unwrap();
         }
 
-        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let members = [
+            unsplit(&canonical(&api), "billing"),
+            unsplit(&canonical(&web), "billing"),
+        ];
         let (project, errors) = build_shared_project("billing", &members, worktree_dirs);
         assert!(project.worktrees.is_empty(), "{errors:?}");
+
+        // Also where the two worktrees hold the directory's only daemons.
+        write_config(&api, &[]);
+        let (project, errors) = build_shared_project("billing", &members, worktree_dirs);
+        assert_eq!(project.rejected_worktrees, ["fix-1"], "{errors:?}");
+        assert!(project.worktrees.is_empty(), "{errors:?}");
+        write_config(&api, &[("web", "")]);
 
         // Neither a daemon taking the label nor the apex daemon answers for it.
         write_config(&web, &[("web", "proxy = \"@\""), ("fix-1", "")]);
@@ -3215,10 +3601,13 @@ mod tests {
         .unwrap();
 
         // `web`'s two worktrees both claim `release`, so neither is routed.
-        let members = [(canonical(&web), Vec::new())];
+        let members = [unsplit(&canonical(&web), "billing")];
         let (project, errors) = build_shared_project("billing", &members, worktree_dirs);
         assert!(!project.worktrees.contains_key("release"), "{errors:?}");
-        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let members = [
+            unsplit(&canonical(&api), "billing"),
+            unsplit(&canonical(&web), "billing"),
+        ];
         let (project, _) = build_shared_project("billing", &members, worktree_dirs);
         let mut registry = HostRegistry::default();
         registry.insert("billing".to_string(), project);
@@ -3230,7 +3619,12 @@ mod tests {
         let mut registry = HostRegistry::default();
         for dir in ["/a/fix-1", "/b/fix-1"] {
             let mut primary = checkout(dir, "fix-1", &[]);
-            primary.declared = vec![("fix-1".into(), "api".into(), PathBuf::from(dir))];
+            primary.declared = vec![Declaration {
+                namespace: "fix-1".into(),
+                name: "api".into(),
+                checkout: PathBuf::from(dir),
+                dir: PathBuf::from(dir),
+            }];
             let project = ProjectHosts {
                 label: dir.to_string(),
                 primary,
@@ -3259,7 +3653,10 @@ mod tests {
         )
         .unwrap();
 
-        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let members = [
+            unsplit(&canonical(&api), "billing"),
+            unsplit(&canonical(&web), "billing"),
+        ];
         let (project, _) = build_shared_project("billing", &members, worktree_dirs);
         let mut registry = HostRegistry::default();
         registry.insert("billing".to_string(), project);
@@ -3293,7 +3690,10 @@ mod tests {
             &[("api", "proxy = \"x\""), ("db", "proxy = \"x\"")],
         );
 
-        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let members = [
+            unsplit(&canonical(&api), "billing"),
+            unsplit(&canonical(&web), "billing"),
+        ];
         let (project, _) = build_shared_project("billing", &members, worktree_dirs);
         let mut registry = HostRegistry::default();
         registry.insert("billing".to_string(), project);
@@ -3319,7 +3719,10 @@ mod tests {
         write_config(&api, &[("x", "")]);
         write_config(&web, &[("one", "proxy = \"x\""), ("two", "proxy = \"x\"")]);
 
-        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let members = [
+            unsplit(&canonical(&api), "billing"),
+            unsplit(&canonical(&web), "billing"),
+        ];
         let (project, errors) = build_shared_project("billing", &members, |_| Vec::new());
         assert!(project.primary.labels().is_empty());
         assert!(
@@ -3479,7 +3882,7 @@ mod tests {
         )
         .unwrap();
 
-        let (hosts, errors) = CheckoutHosts::load(&repo, &[]).unwrap();
+        let (hosts, errors) = CheckoutHosts::load(&repo, Path::new(""), &[]).unwrap();
         assert_eq!(hosts.labels(), vec!["other".to_string()]);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("foo-bar"), "{}", errors[0]);

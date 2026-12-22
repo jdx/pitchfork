@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -24,8 +25,10 @@ pub struct Entry {
     pub source: &'static str,
 }
 
-/// Each registered primary checkout's label, and whether it is shared.
-pub type LabelIndex = std::collections::HashMap<PathBuf, (String, bool)>;
+/// Registered labels and their `shared` flags, by primary checkout and then by
+/// the directory they name relative to the checkout root (empty for the root
+/// itself).
+pub type LabelIndex = std::collections::HashMap<PathBuf, BTreeMap<PathBuf, (String, bool)>>;
 
 #[derive(Default)]
 struct Cache {
@@ -309,13 +312,28 @@ pub fn label_for_checkout(primary: &Path) -> Option<String> {
     registration_for_checkout(primary).map(|(label, _)| label)
 }
 
-/// Whether the registration labelling each of these primary checkouts shares
-/// `label`.
+/// The hostname labels registrations name for subdirectories of the project
+/// whose primary checkout is `primary`, keyed by the path below the checkout
+/// root. A monorepo registers each of its packages this way.
+pub fn labels_below_checkout(primary: &Path) -> BTreeMap<PathBuf, String> {
+    with_label_index(|index| {
+        index
+            .get(&normalize(primary))
+            .into_iter()
+            .flatten()
+            .filter(|(subdir, _)| !subdir.as_os_str().is_empty())
+            .map(|(subdir, (label, _))| (subdir.clone(), label.clone()))
+            .collect()
+    })
+}
+
+/// Whether the registration labelling each of these projects, given as a
+/// primary checkout and a directory below it, shares `label`.
 ///
 /// Every label and flag comes from one registry snapshot, so edits made while
 /// this runs cannot combine grants that never existed together.
-pub fn label_is_shared_by_all(primaries: &[&Path], label: &str, seen: &LabelIndex) -> bool {
-    with_label_index(|index| shared_by_all(index, seen, primaries, label))
+pub fn label_is_shared_by_all(projects: &[(&Path, &Path)], label: &str, seen: &LabelIndex) -> bool {
+    with_label_index(|index| shared_by_all(index, seen, projects, label))
 }
 
 /// Every registered label and its `shared` flag, as they stand now.
@@ -323,11 +341,17 @@ pub fn label_snapshot() -> LabelIndex {
     with_label_index(LabelIndex::clone)
 }
 
-fn shared_by_all(index: &LabelIndex, seen: &LabelIndex, primaries: &[&Path], label: &str) -> bool {
+fn shared_by_all(
+    index: &LabelIndex,
+    seen: &LabelIndex,
+    projects: &[(&Path, &Path)],
+    label: &str,
+) -> bool {
     index == seen
-        && primaries.iter().all(|primary| {
+        && projects.iter().all(|(primary, subdir)| {
             index
                 .get(&normalize(primary))
+                .and_then(|labels| labels.get(*subdir))
                 .is_some_and(|(registered, shared)| {
                     *shared
                         && crate::proxy::hostname::sanitize_label(registered).as_deref()
@@ -337,7 +361,7 @@ fn shared_by_all(index: &LabelIndex, seen: &LabelIndex, primaries: &[&Path], lab
 }
 
 fn registration_for_checkout(primary: &Path) -> Option<(String, bool)> {
-    with_label_index(|index| index.get(&normalize(primary)).cloned())
+    with_label_index(|index| index.get(&normalize(primary))?.get(Path::new("")).cloned())
 }
 
 fn with_label_index<T>(read: impl FnOnce(&LabelIndex) -> T) -> T {
@@ -364,7 +388,8 @@ fn with_label_index<T>(read: impl FnOnce(&LabelIndex) -> T) -> T {
     read(index)
 }
 
-/// Every registered label, keyed by the primary checkout it names.
+/// Every registered label, keyed by the primary checkout and the directory
+/// below the checkout root that it names.
 ///
 /// A registration made from the primary itself wins over one made from a linked
 /// worktree, and among worktrees the lowest path wins, so the result never
@@ -373,7 +398,7 @@ fn label_index_of(
     entries: &[Entry],
     checkout_of: impl Fn(&Path) -> crate::proxy::hostname::Checkout,
 ) -> LabelIndex {
-    let mut chosen: std::collections::HashMap<PathBuf, (bool, &Path, &str, bool)> =
+    let mut chosen: std::collections::HashMap<(PathBuf, PathBuf), (bool, &Path, &str, bool)> =
         Default::default();
     for entry in entries {
         let Some(label) = entry
@@ -386,27 +411,31 @@ fn label_index_of(
         let checkout = checkout_of(&entry.dir);
         // A registration for a subdirectory (a monorepo package, say) names
         // that directory's project, not the repository around it.
-        if checkout.root() != entry.dir {
+        let Ok(subdir) = entry.dir.strip_prefix(checkout.root()) else {
             continue;
-        }
-        let primary = checkout.primary.clone();
+        };
+        let key = (checkout.primary.clone(), subdir.to_path_buf());
         let candidate = (
             checkout.worktree.is_some(),
             entry.dir.as_path(),
             label,
             entry.shared,
         );
-        match chosen.get(&primary) {
+        match chosen.get(&key) {
             Some(best) if (best.0, best.1) <= (candidate.0, candidate.1) => {}
             _ => {
-                chosen.insert(primary, candidate);
+                chosen.insert(key, candidate);
             }
         }
     }
-    chosen
-        .into_iter()
-        .map(|(primary, (_, _, label, shared))| (primary, (label.to_string(), shared)))
-        .collect()
+    let mut index = LabelIndex::new();
+    for ((primary, subdir), (_, _, label, shared)) in chosen {
+        index
+            .entry(primary)
+            .or_default()
+            .insert(subdir, (label.to_string(), shared));
+    }
+    index
 }
 
 /// Whether an entry has neither an attached file nor a project config of its
@@ -642,6 +671,7 @@ mod tests {
     fn pick(entries: &[Entry], primary: &Path) -> Option<String> {
         label_index_of(entries, crate::proxy::hostname::detect_checkout)
             .get(&normalize(primary))
+            .and_then(|labels| labels.get(Path::new("")))
             .map(|(label, _)| label.clone())
     }
 
@@ -688,6 +718,15 @@ mod tests {
             labelled(&wt_package, Some("web-package-wt")),
         ];
         assert_eq!(pick(&entries, &repo), None);
+        // It names the package, preferring the primary checkout's spelling.
+        let index = label_index_of(&entries, crate::proxy::hostname::detect_checkout);
+        assert_eq!(
+            index[&normalize(&repo)],
+            BTreeMap::from([(
+                PathBuf::from("packages/web"),
+                ("web-package".to_string(), false)
+            )])
+        );
     }
 
     #[test]
@@ -700,6 +739,7 @@ mod tests {
         let index = |entries: &[Entry]| {
             label_index_of(entries, crate::proxy::hostname::detect_checkout)
                 .remove(&normalize(&repo))
+                .and_then(|mut labels| labels.remove(Path::new("")))
         };
         assert_eq!(
             index(&[shared(&worktrees[0])]),
@@ -720,11 +760,14 @@ mod tests {
 
     #[test]
     fn shared_label_needs_the_registry_the_claimants_came_from() {
-        let entry = |shared| ("billing".to_string(), shared);
+        let entry = |shared| BTreeMap::from([(PathBuf::new(), ("billing".to_string(), shared))]);
         let api = normalize(Path::new("/a"));
         let web = normalize(Path::new("/b"));
         let seen = LabelIndex::from([(api.clone(), entry(true)), (web.clone(), entry(true))]);
-        let primaries = [api.as_path(), web.as_path()];
+        let primaries = [
+            (api.as_path(), Path::new("")),
+            (web.as_path(), Path::new("")),
+        ];
         assert!(shared_by_all(&seen, &seen, &primaries, "billing"));
 
         // A claimant that joined since may not be among `primaries`.

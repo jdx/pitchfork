@@ -702,6 +702,173 @@ EOF
   kill_port "$daemon_port"
 }
 
+@test "subdirectories and another directory can share one label" {
+  local project="$TEST_TEMP_DIR/mono" other="$TEST_TEMP_DIR/elsewhere" gen="$TEST_TEMP_DIR/gen-mono"
+  local url_script proxy_port app dir
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
+  proxy_port=$(free_port)
+
+  mkdir -p "$project/apps/api" "$project/apps/web" "$other" "$gen"
+  git init -q "$project"
+
+  local -A ports=([api]="$(free_port)" [web]="$(free_port)" [jobs]="$(free_port)")
+  local -A dirs=([api]="$project/apps/api" [web]="$project/apps/web" [jobs]="$other")
+  for app in api web jobs; do
+    cat > "$gen/$app.toml" <<EOT
+[daemons.$app]
+run = 'python3 -u $url_script ${ports[$app]} PITCHFORK_URL'
+port = ${ports[$app]}
+ready_http = "http://127.0.0.1:${ports[$app]}/"
+EOT
+    run pitchfork config add "$gen/$app.toml" --dir "${dirs[$app]}" \
+      --namespace "shop-$app" --label shop --shared
+    assert_success
+  done
+
+  # A directory that names the label without --shared, but has no daemon with a
+  # port, claims nothing.
+  local idle="$TEST_TEMP_DIR/idle/shop"
+  mkdir -p "$idle"
+  printf '[daemons.lint]\nrun = "sleep 60"\n' >"$gen/idle.toml"
+  run pitchfork config add "$gen/idle.toml" --dir "$idle" --namespace idle \
+    --label shop
+  assert_success
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  for app in api web jobs; do
+    dir="${dirs[$app]}"
+    cd "$dir"
+    run pitchfork start "$app"
+    assert_success
+    assert_output --partial "http://$app.shop.localhost:$proxy_port"
+  done
+  sleep 3
+
+  for app in api web jobs; do
+    run curl -s -H "Host: $app.shop.localhost" "http://127.0.0.1:$proxy_port/"
+    assert_success
+    assert_output --partial "http://$app.shop.localhost:$proxy_port"
+  done
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts | length'"
+  assert_output "0"
+
+  # A shared directory whose daemons all contest a label still contests it for
+  # the others, beside the directory that claims nothing.
+  local dupe="$TEST_TEMP_DIR/dupe/shop"
+  mkdir -p "$dupe"
+  printf '[daemons.one]\nrun = "sleep 60"\nport = 3981\nproxy = "api"\n[daemons.two]\nrun = "sleep 60"\nport = 3982\nproxy = "api"\n' >"$gen/dupe.toml"
+  run pitchfork config add "$gen/dupe.toml" --dir "$dupe" --namespace dupe \
+    --label shop --shared
+  assert_success
+  cd "${dirs[web]}"
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts[]' | grep -c \"label 'api'\""
+  assert_success
+
+  for app in api web jobs; do
+    run pitchfork stop "shop-$app/$app" || true
+    kill_port "${ports[$app]}"
+  done
+}
+
+# A monorepo whose apps are each registered with a label of their own.
+@test "a subdirectory registered with its own label is its own project" {
+  local project="$TEST_TEMP_DIR/mono" gen="$TEST_TEMP_DIR/gen-mono"
+  local url_script proxy_port app
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
+  proxy_port=$(free_port)
+
+  mkdir -p "$project/apps/billing" "$project/apps/identity" "$gen"
+  cd "$project"
+  git init -q .
+  git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+
+  local -A ports=([billing]="$(free_port)" [identity]="$(free_port)")
+  for app in billing identity; do
+    cat > "$gen/$app.toml" <<EOT
+[daemons.api]
+run = 'python3 -u $url_script ${ports[$app]} PITCHFORK_URL'
+port = ${ports[$app]}
+ready_http = "http://127.0.0.1:${ports[$app]}/"
+EOT
+    run pitchfork config add "$gen/$app.toml" --dir "$project/apps/$app" \
+      --namespace "$app-528f92b1" --label "$app"
+    assert_success
+  done
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  for app in billing identity; do
+    cd "$project/apps/$app"
+    run pitchfork start api
+    assert_success
+    assert_output --partial "http://api.$app.localhost:$proxy_port"
+  done
+  sleep 3
+
+  for app in billing identity; do
+    run curl -s -H "Host: api.$app.localhost" "http://127.0.0.1:$proxy_port/"
+    assert_success
+    assert_output --partial "http://api.$app.localhost:$proxy_port"
+  done
+  # Neither app is served under the repository's name.
+  run curl -s -o /dev/null -w '%{http_code}' -H "Host: api.mono.localhost" "http://127.0.0.1:$proxy_port/"
+  assert_output "404"
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts | length'"
+  assert_output "0"
+
+  for app in billing identity; do
+    run pitchfork stop "$app-528f92b1/api" || true
+    kill_port "${ports[$app]}"
+  done
+}
+
+@test "an empty checkout root does not contest a subdirectory's label" {
+  local project="$TEST_TEMP_DIR/mono" gen="$TEST_TEMP_DIR/gen-mono"
+  local proxy_port api_port url_script
+  proxy_port=$(free_port)
+  api_port=$(free_port)
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
+
+  mkdir -p "$project/apps/a/tools" "$gen"
+  cd "$project"
+  git init -q .
+
+  printf '[daemons.web]\nrun = "sleep 60"\nport = %s\n' "$(free_port)" >"$gen/a.toml"
+  cat >"$gen/tools.toml" <<EOT
+[daemons.api]
+run = 'python3 -u $url_script $api_port PITCHFORK_URL'
+port = $api_port
+ready_http = "http://127.0.0.1:$api_port/"
+EOT
+  run pitchfork config add "$gen/a.toml" --dir "$project/apps/a" --namespace a --label a
+  assert_success
+  # The same label as the checkout root, which has no daemon of its own.
+  run pitchfork config add "$gen/tools.toml" --dir "$project/apps/a/tools" \
+    --namespace tools --label mono
+  assert_success
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  cd "$project/apps/a/tools"
+  run pitchfork start api
+  assert_success
+  assert_output --partial "http://api.mono.localhost:$proxy_port"
+  sleep 3
+  run curl -s -H "Host: api.mono.localhost" "http://127.0.0.1:$proxy_port/"
+  assert_success
+  assert_output --partial "http://api.mono.localhost:$proxy_port"
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts | length'"
+  assert_output "0"
+  run pitchfork stop tools/api
+}
+
 @test "worktree_label from a registered external config renames the hostname" {
   local project="$TEST_TEMP_DIR/labelproj"
   local generated="$TEST_TEMP_DIR/generated-label"

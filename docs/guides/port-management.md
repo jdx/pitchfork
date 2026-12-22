@@ -591,7 +591,8 @@ stay `billing-api/api` and `billing-web/web`.
 
 - Every directory that claims the label must be registered with `--shared`. If
   one is not, such as a second clone that only has the same directory name, the
-  label routes to none of them.
+  label routes to none of them. A directory with no daemon that has a port
+  claims nothing, so it does not count.
 - A daemon label that two of the directories claim routes to neither. Set
   `proxy = "<label>"` on one of the daemons.
 - Linked worktrees with the same worktree label combine too: `api` in a `fix-1`
@@ -629,6 +630,36 @@ hostname, and `pitchfork proxy status` lists it under **Conflicts**. Set its
 daemon claims goes to none of them. If two subdirectories declare the same daemon
 ID, for example by setting the same `namespace`, neither copy gets a hostname,
 because only one of them can run at a time.
+
+A subdirectory registered with a `--label` of its own is a separate project
+instead, so each package of a monorepo can have its own hostnames:
+
+```sh
+pitchfork config add billing.toml --dir apps/billing --namespace billing --label billing
+pitchfork config add identity.toml --dir apps/identity --namespace identity --label identity
+```
+
+```text
+myrepo/apps/billing     api.billing.localhost
+myrepo/apps/identity    api.identity.localhost
+feature-a/apps/billing  api.feature-a.billing.localhost
+```
+
+Linked worktrees register their copy of the directory the same way, or set it up
+with their own `pitchfork.toml`. Directories below a labelled one use its
+hostnames. A label equal to that of the surrounding project changes nothing.
+
+The rule above about two subdirectories declaring one daemon ID applies within a
+project. Across separately labelled ones each copy has a hostname, but only the
+copy that is running is served.
+
+A label moves its subdirectory out of the surrounding project, which can change
+that project's addresses too:
+
+- A URL saved before the change may now be answered by the surrounding project's
+  `proxy = "@"` daemon, as one of its wildcard subdomains.
+- If the subdirectory was the only place that set `worktree_label` or
+  `primary_label`, set it at the repository root to keep the project's URLs.
 
 ### Rename or Disable a Hostname
 

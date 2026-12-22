@@ -840,7 +840,14 @@ fn collect_projects(
                             .get(&label)
                             .map_or(checkout.dir.as_path(), |d| d.checkout_dir.as_path()),
                         &config_dir,
-                        registry.shares_daemon_id(&namespace, &name),
+                        registry.id_use(
+                            &namespace,
+                            &name,
+                            checkout
+                                .daemons
+                                .get(&label)
+                                .map_or(checkout.dir.as_path(), |d| d.checkout_dir.as_path()),
+                        ),
                     )
                 });
                 let (status, port) = match daemon {
