@@ -1042,6 +1042,9 @@ impl ProjectHosts {
 #[derive(Debug, Clone, Default)]
 pub struct HostRegistry {
     pub projects: HashMap<String, ProjectHosts>,
+    /// Declarations of projects left out of `projects`, which still count in
+    /// [`HostRegistry::shares_daemon_id`].
+    unrouted_declared: Vec<(String, String, PathBuf)>,
     /// Label collisions found while loading, reported to the user as-is.
     pub errors: Vec<String>,
 }
@@ -1725,8 +1728,8 @@ impl HostRegistry {
                 registry.errors.extend(errors);
                 registry.insert(label.clone(), project);
             }
-            if colliding {
-                registry.projects.remove(&label);
+            if colliding && let Some(project) = registry.projects.remove(&label) {
+                registry.keep_declarations(&project);
             }
         }
 
@@ -1743,7 +1746,14 @@ impl HostRegistry {
             .any(|c| c.daemons.values().chain(c.unrouted()).next().is_some())
         {
             self.projects.insert(label, project);
+        } else {
+            self.keep_declarations(&project);
         }
+    }
+
+    fn keep_declarations(&mut self, project: &ProjectHosts) {
+        self.unrouted_declared
+            .extend(project.checkouts().flat_map(|c| c.declared.iter().cloned()));
     }
 
     /// Whether more than one checkout across all known projects would run this
@@ -1765,6 +1775,11 @@ impl HostRegistry {
                     .map(|d| (&d.namespace, &d.name, &d.checkout_dir))
                     .chain(c.declared.iter().map(|(ns, name, dir)| (ns, name, dir)))
             })
+            .chain(
+                self.unrouted_declared
+                    .iter()
+                    .map(|(ns, name, dir)| (ns, name, dir)),
+            )
             .filter(|(ns, name, _)| *ns == namespace && *name == daemon)
             .map(|(_, _, dir)| dir)
             .collect::<std::collections::HashSet<_>>()
@@ -2295,6 +2310,7 @@ mod tests {
         HostRegistry {
             projects,
             errors: vec![],
+            unrouted_declared: Vec::new(),
         }
     }
 
@@ -3179,6 +3195,25 @@ mod tests {
     }
 
     #[test]
+    fn test_shares_daemon_id_counts_projects_with_nothing_routed() {
+        let mut registry = HostRegistry::default();
+        for dir in ["/a/fix-1", "/b/fix-1"] {
+            let mut primary = checkout(dir, "fix-1", &[]);
+            primary.declared = vec![("fix-1".into(), "api".into(), PathBuf::from(dir))];
+            let project = ProjectHosts {
+                label: dir.to_string(),
+                primary,
+                primary_label: None,
+                worktrees: HashMap::new(),
+                rejected_worktrees: Vec::new(),
+            };
+            registry.insert(dir.to_string(), project);
+        }
+        assert!(registry.projects.is_empty());
+        assert!(registry.shares_daemon_id("fix-1", "api"));
+    }
+
+    #[test]
     fn test_definition_serves_dir() {
         let temp = tempfile::tempdir().unwrap();
         let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
@@ -3616,6 +3651,7 @@ mod tests {
                 },
             )]),
             errors: vec![],
+            unrouted_declared: Vec::new(),
         };
         assert!(registry.shares_daemon_id("myproj", "api"));
     }
@@ -3649,6 +3685,7 @@ mod tests {
                 )],
             )]),
             errors: vec![],
+            unrouted_declared: Vec::new(),
         };
         assert!(!registry.shares_daemon_id("myproj", "api"));
         assert!(!registry.shares_daemon_id("fix-1", "api"));
