@@ -85,6 +85,25 @@ pub fn namespace_has_running_daemon(namespace: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the supervisor may still start a process for a daemon that has none
+/// right now: between the two processes of a restart, or waiting to retry.
+fn is_pending(daemon: &crate::daemon::Daemon) -> bool {
+    daemon.status.is_restarting()
+        || daemon.status.is_waiting()
+        || (daemon.status.is_errored() && daemon.retry_count < daemon.retry.count())
+}
+
+fn namespace_has_pending_daemon(namespace: &str) -> bool {
+    crate::state_file::StateFile::read(&*env::PITCHFORK_STATE_FILE)
+        .map(|state| {
+            state
+                .daemons
+                .iter()
+                .any(|(id, d)| is_pending(d) && id.namespace() == namespace)
+        })
+        .unwrap_or(true)
+}
+
 pub fn resolve_path(dir: &Path, path: &str) -> PathBuf {
     let path = env::expand_tilde(path);
     normalize(&if path.is_absolute() {
@@ -371,7 +390,10 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Res
     let mut replaced_stale = false;
     if let Some(old) = editor.get(namespace)
         && normalize(&old.dir) != dir
-        && (path_is_gone(&old.dir) || (normalize(&old.dir).starts_with(&dir) && names_nothing(old)))
+        && (path_is_gone(&old.dir)
+            || (normalize(&old.dir).starts_with(&dir)
+                && names_nothing(old)
+                && !namespace_has_pending_daemon(namespace)))
         && !namespace_has_running_daemon(namespace)
     {
         editor.remove(namespace);
@@ -449,6 +471,20 @@ pub fn remove(file: &Path) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::pitchfork_toml::NamespaceEntryRaw;
+    #[test]
+    fn a_daemon_between_processes_is_pending() {
+        use crate::daemon_status::DaemonStatus;
+        let daemon = |status, retry_count| crate::daemon::Daemon {
+            status,
+            retry: crate::config_types::Retry(2),
+            retry_count,
+            ..Default::default()
+        };
+        assert!(is_pending(&daemon(DaemonStatus::Restarting, 0)));
+        assert!(is_pending(&daemon(DaemonStatus::Errored(1), 1)));
+        assert!(!is_pending(&daemon(DaemonStatus::Errored(1), 2)));
+        assert!(!is_pending(&daemon(DaemonStatus::Stopped, 0)));
+    }
     #[test]
     fn registry_paths_are_relative_to_project_and_old_entries_are_compatible() {
         let tmp = tempfile::tempdir().unwrap();
