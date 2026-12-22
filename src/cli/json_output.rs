@@ -159,12 +159,16 @@ pub struct JsonProxyProject {
     pub url: String,
     pub daemons: Vec<JsonProxyHost>,
     /// Daemons of the primary checkout that have a port but no hostname,
-    /// because a worktree of the project has the same label, or, when several
-    /// directories share the project's label, because another daemon does. The
-    /// latter are listed as `namespace/name`. Each one is also listed under
-    /// `conflicts`.
+    /// because a worktree of the project has the same label. Listed as
+    /// `namespace/name` when several directories share the project's label.
+    /// Each one is also listed under `conflicts`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shadowed: Vec<String>,
+    /// Daemons left without a hostname because directories sharing the
+    /// project's label claim the same daemon label, listed as `namespace/name`.
+    /// Each clash is also listed under `conflicts`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub colliding: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub worktrees: Vec<JsonProxyWorktree>,
 }
@@ -179,6 +183,9 @@ pub struct JsonProxyWorktree {
     /// URL of the stack page.
     pub url: String,
     pub daemons: Vec<JsonProxyHost>,
+    /// As on the project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub colliding: Vec<String>,
 }
 
 #[derive(Serialize)]

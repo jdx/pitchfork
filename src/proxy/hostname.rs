@@ -614,6 +614,10 @@ pub struct CheckoutHosts {
     /// project took their label. They are still daemons of this checkout, so
     /// they still count when telling checkouts that share a namespace apart.
     pub shadowed: Vec<DaemonHost>,
+    /// Daemons left without a hostname because directories sharing a project
+    /// label claim the same daemon label. Kept for the same reason as
+    /// `shadowed`.
+    pub colliding: Vec<DaemonHost>,
     /// Daemon labels claimed more than once, which route nowhere.
     pub contested: Vec<String>,
     /// The further directories combined into this checkout, when several
@@ -920,6 +924,7 @@ impl CheckoutHosts {
                 dir: root.to_path_buf(),
                 daemons,
                 shadowed: Vec::new(),
+                colliding: Vec::new(),
                 contested,
                 other_dirs: Vec::new(),
             },
@@ -937,6 +942,11 @@ impl CheckoutHosts {
         let mut labels: Vec<String> = self.daemons.keys().cloned().collect();
         labels.sort();
         labels
+    }
+
+    /// Daemons of this checkout that lost their hostname.
+    fn unrouted(&self) -> impl Iterator<Item = &DaemonHost> {
+        self.shadowed.iter().chain(&self.colliding)
     }
 }
 
@@ -1330,6 +1340,7 @@ fn load_project(
                 dir: primary.to_path_buf(),
                 daemons: HashMap::new(),
                 shadowed: Vec::new(),
+                colliding: Vec::new(),
                 contested: Vec::new(),
                 other_dirs: Vec::new(),
             },
@@ -1452,7 +1463,7 @@ fn merge_checkouts(
     let mut merged = parts.next()?;
     for part in parts {
         merged.other_dirs.push(part.dir);
-        merged.shadowed.extend(part.shadowed);
+        merged.colliding.extend(part.colliding);
         let mut daemons: Vec<(String, DaemonHost)> = part.daemons.into_iter().collect();
         daemons.sort_by(|a, b| a.0.cmp(&b.0));
         for (label, host) in daemons {
@@ -1479,11 +1490,11 @@ fn merge_checkouts(
             if !merged.contested.contains(&label) {
                 merged.contested.push(label);
             }
-            merged.shadowed.extend(other);
-            merged.shadowed.push(host);
+            merged.colliding.extend(other);
+            merged.colliding.push(host);
         }
         for label in part.contested {
-            merged.shadowed.extend(merged.daemons.remove(&label));
+            merged.colliding.extend(merged.daemons.remove(&label));
             if !merged.contested.contains(&label) {
                 merged.contested.push(label);
             }
@@ -1525,7 +1536,7 @@ fn shadow_primary_daemons(project: &mut ProjectHosts) -> Vec<String> {
              gets no hostname. Set a different `worktree_label` for the worktree, or set \
              `proxy = \"<label>\"` on '{id}'.",
             id = format_args!("{}/{}", daemon.namespace, daemon.name),
-            primary = project.primary.dir.display(),
+            primary = daemon.config_dir.display(),
             worktree = worktree_dir.display(),
             project = project.label,
         ));
@@ -1627,7 +1638,7 @@ impl HostRegistry {
         // otherwise become an empty one.
         if project
             .checkouts()
-            .any(|c| !c.daemons.is_empty() || !c.shadowed.is_empty())
+            .any(|c| c.daemons.values().chain(c.unrouted()).next().is_some())
         {
             self.projects.insert(label, project);
         }
@@ -1646,7 +1657,7 @@ impl HostRegistry {
         self.projects
             .values()
             .flat_map(ProjectHosts::checkouts)
-            .flat_map(|c| c.daemons.values().chain(&c.shadowed))
+            .flat_map(|c| c.daemons.values().chain(c.unrouted()))
             .filter(|d| d.namespace == namespace && d.name == daemon)
             .map(|d| &d.checkout_dir)
             .collect::<std::collections::HashSet<_>>()
@@ -1723,8 +1734,9 @@ impl HostRegistry {
                 Some(daemon) if daemon_label != APEX_LABEL => {
                     (extra.is_empty() || wildcard).then_some(daemon)
                 }
-                // An unclaimed name is a subdomain of the apex daemon.
-                _ => apex.filter(|_| wildcard),
+                // An unclaimed name is a subdomain of the apex daemon. A
+                // contested one is claimed, and routes nowhere.
+                _ => apex.filter(|_| wildcard && !checkout.contested.contains(daemon_label)),
             },
         };
 
@@ -1783,6 +1795,18 @@ mod tests {
 
     fn at(dir: &str, daemon: &str) -> Option<(PathBuf, String)> {
         Some((PathBuf::from(dir), daemon.to_string()))
+    }
+
+    #[test]
+    fn test_contested_label_does_not_fall_back_to_the_apex_daemon() {
+        let mut registry = apex_project(None);
+        let project = registry.projects.get_mut("shop").unwrap();
+        project.primary.daemons.remove("api");
+        project.primary.contested.push("api".to_string());
+
+        assert_eq!(served(&registry, "api.shop", true), None);
+        assert_eq!(served(&registry, "tenant.api.shop", true), None);
+        assert_eq!(served(&registry, "tenant.shop", true), at("/shop", "app"));
     }
 
     #[test]
@@ -1888,6 +1912,7 @@ mod tests {
                 })
                 .collect(),
             shadowed: Vec::new(),
+            colliding: Vec::new(),
             contested: Vec::new(),
             other_dirs: Vec::new(),
         }
@@ -2922,6 +2947,12 @@ mod tests {
             "a label both claim routes to neither: {errors:?}"
         );
         assert_eq!(project.primary.sole_dir(), None);
+        // Both copies lost to each other, in the worktree as in the primary,
+        // and neither to a worktree label.
+        for checkout in [&project.primary, &project.worktrees["fix-1"]] {
+            assert_eq!(checkout.colliding.len(), 2);
+            assert!(checkout.shadowed.is_empty());
+        }
 
         let mut registry = HostRegistry::default();
         registry.insert("billing".to_string(), project);

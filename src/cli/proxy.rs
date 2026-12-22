@@ -733,14 +733,19 @@ impl ProxyStatus {
                 for dir in &project.other_dirs {
                     println!("    Dir: {dir}");
                 }
-                print_hosts(&project.daemons, &project.shadowed, "    ");
+                print_hosts(
+                    &project.daemons,
+                    &project.shadowed,
+                    &project.colliding,
+                    "    ",
+                );
                 for wt in &project.worktrees {
                     println!("    {} — {}", wt.worktree, wt.url);
                     println!("      Dir: {}", wt.dir);
                     for dir in &wt.other_dirs {
                         println!("      Dir: {dir}");
                     }
-                    print_hosts(&wt.daemons, &[], "      ");
+                    print_hosts(&wt.daemons, &[], &wt.colliding, "      ");
                 }
                 println!();
             }
@@ -752,10 +757,10 @@ impl ProxyStatus {
 
 /// Print one checkout's daemon hostnames under a heading.
 ///
-/// Daemons that lost their hostname to a worktree label are listed after the
-/// rest, so a checkout whose daemons all clash is not shown as having none.
-fn print_hosts(hosts: &[JsonProxyHost], shadowed: &[String], indent: &str) {
-    if hosts.is_empty() && shadowed.is_empty() {
+/// Daemons that lost their hostname, to a worktree label (`shadowed`) or to
+/// another daemon (`colliding`), are listed after the rest, so a checkout whose daemons all clash is not shown as having none.
+fn print_hosts(hosts: &[JsonProxyHost], shadowed: &[String], colliding: &[String], indent: &str) {
+    if hosts.is_empty() && shadowed.is_empty() && colliding.is_empty() {
         println!("{indent}(no daemon with a port)");
         return;
     }
@@ -769,15 +774,14 @@ fn print_hosts(hosts: &[JsonProxyHost], shadowed: &[String], indent: &str) {
             host.daemon, host.url, host.status
         );
     }
-    for name in shadowed {
-        // Only directories sharing a label list qualified names, and their
-        // daemons lose a hostname to each other rather than to a worktree.
-        let reason = if name.contains('/') {
-            "another daemon has its label"
-        } else {
-            "a worktree has its label"
-        };
-        println!("{indent}{name} — no hostname: {reason} (see Conflicts)");
+    let lost = [
+        (shadowed, "a worktree has its label"),
+        (colliding, "another daemon has its label"),
+    ];
+    for (names, reason) in lost {
+        for name in names {
+            println!("{indent}{name} — no hostname: {reason} (see Conflicts)");
+        }
     }
 }
 
@@ -860,6 +864,21 @@ fn collect_projects(
             .collect::<Vec<_>>()
     };
 
+    // Names repeat across the directories of a shared label.
+    let names = |checkout: &crate::proxy::hostname::CheckoutHosts,
+                 daemons: &[crate::proxy::hostname::DaemonHost]| {
+        daemons
+            .iter()
+            .map(|d| {
+                if checkout.other_dirs.is_empty() {
+                    d.name.clone()
+                } else {
+                    format!("{}/{}", d.namespace, d.name)
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
     let registry = crate::proxy::hostname::HostRegistry::build();
     let conflicts = registry.errors.clone();
     let projects = registry
@@ -876,6 +895,7 @@ fn collect_projects(
                     Some(JsonProxyWorktree {
                         url: url(&suffix),
                         daemons: hosts(&registry, checkout, project, Some(&wt_label)),
+                        colliding: names(checkout, &checkout.colliding),
                         worktree: wt_label,
                         dir: checkout.dir.display().to_string(),
                         other_dirs: display_dirs(&checkout.other_dirs),
@@ -885,19 +905,8 @@ fn collect_projects(
             Some(JsonProxyProject {
                 url: url(&label),
                 daemons: hosts(&registry, &project.primary, project, None),
-                shadowed: project
-                    .primary
-                    .shadowed
-                    .iter()
-                    .map(|d| {
-                        // Names repeat across the directories of a shared label.
-                        if project.primary.other_dirs.is_empty() {
-                            d.name.clone()
-                        } else {
-                            format!("{}/{}", d.namespace, d.name)
-                        }
-                    })
-                    .collect(),
+                shadowed: names(&project.primary, &project.primary.shadowed),
+                colliding: names(&project.primary, &project.primary.colliding),
                 dir: project.primary.dir.display().to_string(),
                 other_dirs: display_dirs(&project.primary.other_dirs),
                 project: label,
