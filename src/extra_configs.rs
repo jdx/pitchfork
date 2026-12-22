@@ -24,6 +24,9 @@ pub struct Entry {
     pub source: &'static str,
 }
 
+/// Each registered primary checkout's label, and whether it is shared.
+type LabelIndex = std::collections::HashMap<PathBuf, (String, bool)>;
+
 #[derive(Default)]
 struct Cache {
     initialized: bool,
@@ -32,10 +35,7 @@ struct Cache {
     entries: Vec<Entry>,
     /// Registered labels keyed by the primary checkout they name, built from
     /// `entries` on first use so a hostname lookup never walks the filesystem.
-    label_index: Option<(
-        std::time::Instant,
-        std::collections::HashMap<PathBuf, (String, bool)>,
-    )>,
+    label_index: Option<(std::time::Instant, LabelIndex)>,
 }
 static CACHE: Lazy<Mutex<Cache>> = Lazy::new(|| Mutex::new(Cache::default()));
 
@@ -325,7 +325,7 @@ fn registration_for_checkout(primary: &Path) -> Option<(String, bool)> {
 fn label_index_of(
     entries: &[Entry],
     checkout_of: impl Fn(&Path) -> crate::proxy::hostname::Checkout,
-) -> std::collections::HashMap<PathBuf, (String, bool)> {
+) -> LabelIndex {
     let mut chosen: std::collections::HashMap<PathBuf, (bool, &Path, &str, bool)> =
         Default::default();
     for entry in entries {
