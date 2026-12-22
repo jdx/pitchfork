@@ -20,8 +20,8 @@ use std::time::SystemTime;
 pub use crate::config_types::{
     CpuLimit, CronRetrigger, Dir, HealthCmd, HealthHttp, HealthPort, MemoryLimit, OnOutputHook,
     PitchforkTomlAuto, PitchforkTomlCron, PitchforkTomlHooks, PortBump, PortConfig, ProxyConfig,
-    ProxyIdleTimeout, ProxyProtocol, ProxyTlsMode, ReadyCmd, ReadyHttp, ReadyOutput, ReadyPort,
-    Resources, Retry, StopConfig, StopSignal, WatchMode,
+    ProxyHostHeader, ProxyIdleTimeout, ProxyProtocol, ProxyTlsMode, ReadyCmd, ReadyHttp,
+    ReadyOutput, ReadyPort, Resources, Retry, StopConfig, StopSignal, WatchMode,
 };
 
 /// Raw slug entry as read from TOML (uses String for dir path).
@@ -514,6 +514,14 @@ struct PitchforkTomlDaemonRaw {
     /// HTTP version the proxy speaks to this daemon: `http1` or `h2c`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proxy_protocol: Option<ProxyProtocol>,
+    /// `Host` header the proxy sends to this daemon.
+    ///
+    /// - `local` (default): `localhost:<port>`, the address the proxy
+    ///   connects to. The requested hostname is in `X-Forwarded-Host`.
+    /// - `routed`: the hostname the proxy routed the request on, for apps
+    ///   that only read `Host`. A slug's `public_url` takes precedence. No
+    ///   effect with `proxy_protocol = "h2c"` or `proxy_tls = "passthrough"`.
+    pub proxy_host_header: Option<ProxyHostHeader>,
     /// Which of the daemon's ports the proxy hostname maps to.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proxy_tls_port: Option<u16>,
@@ -898,6 +906,17 @@ fn daemon_from_raw(
         .into());
     }
 
+    // HTTP/2 names the authority in the request URI, which the proxy also
+    // connects to, so an h2c daemon cannot be sent a different one.
+    if raw_daemon.proxy_host_header == Some(ProxyHostHeader::Routed)
+        && raw_daemon.proxy_protocol.is_some_and(ProxyProtocol::is_h2c)
+    {
+        warn!(
+            "daemon {short_name}: proxy_host_header = \"routed\" has no effect with \
+             proxy_protocol = \"h2c\""
+        );
+    }
+
     if let RunCommand::Argv(argv) = &raw_daemon.run {
         match argv.first().map(String::as_str) {
             None => {
@@ -982,6 +1001,7 @@ fn daemon_from_raw(
         proxy: raw_daemon.proxy,
         proxy_tls: raw_daemon.proxy_tls,
         proxy_protocol: raw_daemon.proxy_protocol,
+        proxy_host_header: raw_daemon.proxy_host_header,
         proxy_tls_port: raw_daemon.proxy_tls_port,
         proxy_port: raw_daemon.proxy_port,
         proxy_idle_timeout: raw_daemon.proxy_idle_timeout,
@@ -1047,6 +1067,7 @@ fn daemon_to_raw(daemon: &PitchforkTomlDaemon, config_namespace: &str) -> Pitchf
         proxy: daemon.proxy.clone(),
         proxy_tls: daemon.proxy_tls,
         proxy_protocol: daemon.proxy_protocol,
+        proxy_host_header: daemon.proxy_host_header,
         proxy_tls_port: daemon.proxy_tls_port,
         proxy_port: daemon.proxy_port,
         proxy_idle_timeout: daemon.proxy_idle_timeout,
@@ -3309,6 +3330,14 @@ pub struct PitchforkTomlDaemon {
     ///   proxy over HTTP/1.1 or HTTP/2; this only changes the hop to the
     ///   daemon. WebSocket upgrades are not available on an `h2c` daemon.
     pub proxy_protocol: Option<ProxyProtocol>,
+    /// `Host` header the proxy sends to this daemon.
+    ///
+    /// - `local` (default): `localhost:<port>`, the address the proxy
+    ///   connects to. The requested hostname is in `X-Forwarded-Host`.
+    /// - `routed`: the hostname the proxy routed the request on, for apps
+    ///   that only read `Host`. A slug's `public_url` takes precedence. No
+    ///   effect with `proxy_protocol = "h2c"` or `proxy_tls = "passthrough"`.
+    pub proxy_host_header: Option<ProxyHostHeader>,
     /// Which of the daemon's ports the proxy hostname maps to.
     ///
     /// Must name one of the ports in `port`. Defaults to the daemon's first

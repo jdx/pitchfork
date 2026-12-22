@@ -2,7 +2,7 @@
 name = "pitchfork-cli"
 description = "Daemons with DX"
 license = "MIT"
-version = "2.39.0"
+version = "2.40.0"
 edition = "2024"
 resolver = "3"
 rust-version = "1.95"
@@ -48,12 +48,12 @@ dunce = "1"
 exponential-backoff = "2"
 indexmap = { version = "2", features = ["serde"] }
 interprocess = { version = "2", features = ["tokio"] }
-itertools = "0.15"
+itertools = "0.16"
 jaq-core = "3"
 jaq-json = "2"
 jaq-std = "3"
 log = { version = "0.4", features = ["serde"] }
-mdns-sd = "0.22"
+mdns-sd = "0.23"
 mise-dotenv = "2026"
 miette = { version = "7", features = ["fancy"] }
 notify = { version = "9" }
@@ -63,7 +63,7 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
 ] }
-rusqlite = { version = "0.43", features = ["bundled", "chrono", "functions"] }
+rusqlite = { version = "0.44", features = ["bundled", "chrono", "functions"] }
 rev_lines = "0.3"
 rust-embed = { version = "8", features = ["axum"] }
 axum = { version = "0.8" }
