@@ -597,7 +597,12 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
             if active.len() > 1 {
                 // A label two projects claim routes to neither, so neither
                 // advertises it.
-                if !all_share_project_label(active.iter().copied(), &root.label, &seen) {
+                // The daemon's own project can be one with nothing to route.
+                // Another member may declare the same ID, and its URL is not
+                // this daemon's.
+                if !active.contains(&root)
+                    || !all_share_project_label(active.iter().copied(), &root.label, &seen)
+                {
                     return None;
                 }
                 members = active.into_iter().cloned().collect();
