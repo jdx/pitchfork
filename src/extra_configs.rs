@@ -342,6 +342,20 @@ fn label_index_of(
         .collect()
 }
 
+/// Whether an entry has neither an attached file nor a project config of its
+/// own, as one does after `remove` detaches its last file.
+fn names_nothing(entry: &NamespaceEntry) -> bool {
+    entry.config.is_empty()
+        && [
+            "pitchfork.toml",
+            "pitchfork.local.toml",
+            ".config/pitchfork.toml",
+            ".config/pitchfork.local.toml",
+        ]
+        .iter()
+        .all(|name| path_is_gone(&entry.dir.join(name)))
+}
+
 /// Mutate under the same locks as the other namespace and slug writers.
 ///
 /// A `label` replaces the one already recorded for the namespace; `None` leaves
@@ -352,10 +366,12 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Res
     let file = normalize(file);
     // A registration for this namespace whose directory is gone (a deleted
     // scratch project, say) must not block registering it at a new directory.
+    // Neither must one that `remove` left naming nothing when it moves up to a
+    // parent, as when several subprojects start sharing the namespace.
     let mut replaced_stale = false;
     if let Some(old) = editor.get(namespace)
         && normalize(&old.dir) != dir
-        && path_is_gone(&old.dir)
+        && (path_is_gone(&old.dir) || (normalize(&old.dir).starts_with(&dir) && names_nothing(old)))
         && !namespace_has_running_daemon(namespace)
     {
         editor.remove(namespace);
