@@ -778,6 +778,10 @@ protection against forged `X-Forwarded-*` headers still holds. Worktree
 subdomains of the slug (`<branch>.shop.<tld>`) and automatic hostnames keep
 their local values.
 
+To send a daemon its local hostname as `Host` instead of `localhost:<port>`,
+without a public URL, set
+[`proxy_host_header = "routed"`](/reference/configuration#proxy-host-header).
+
 A daemon with `proxy_protocol = "h2c"` is the exception for `Host`: HTTP/2
 sends the request authority in `:authority`, which is also the address the proxy
 connects to, so that daemon still sees its local authority. It does receive the

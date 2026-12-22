@@ -619,6 +619,8 @@ pub struct DaemonHost {
     pub proxy_tls: Option<crate::config_types::ProxyTlsMode>,
     /// `proxy_protocol` as the checkout's config had it, `None` when unset.
     pub proxy_protocol: Option<crate::config_types::ProxyProtocol>,
+    /// `proxy_host_header` as the checkout's config had it, `None` when unset.
+    pub proxy_host_header: Option<crate::config_types::ProxyHostHeader>,
     /// `proxy_tls_port`, or its shorter `proxy_port` spelling.
     pub proxy_tls_port: Option<u16>,
 }
@@ -681,6 +683,7 @@ fn load_project_dir(dir: &Path) -> Option<ProjectDirHosts> {
                     config_dir: dir.to_path_buf(),
                     proxy_tls: config.proxy_tls,
                     proxy_protocol: config.proxy_protocol,
+                    proxy_host_header: config.proxy_host_header,
                     proxy_tls_port: config.effective_proxy_tls_port(),
                 },
             )),
@@ -974,6 +977,8 @@ pub enum HostTarget {
         proxy_tls: Option<crate::config_types::ProxyTlsMode>,
         /// `proxy_protocol`, from the same read.
         proxy_protocol: Option<crate::config_types::ProxyProtocol>,
+        /// `proxy_host_header`, from the same read.
+        proxy_host_header: Option<crate::config_types::ProxyHostHeader>,
         /// `proxy_tls_port`, from the same read.
         proxy_tls_port: Option<u16>,
     },
@@ -1551,6 +1556,7 @@ impl HostRegistry {
                 daemon: daemon.name.clone(),
                 proxy_tls: daemon.proxy_tls,
                 proxy_protocol: daemon.proxy_protocol,
+                proxy_host_header: daemon.proxy_host_header,
                 proxy_tls_port: daemon.proxy_tls_port,
             },
             None => HostTarget::UnknownDaemon {
@@ -1694,6 +1700,7 @@ mod tests {
                             config_dir: PathBuf::from(dir),
                             proxy_tls: None,
                             proxy_protocol: None,
+                            proxy_host_header: None,
                             proxy_tls_port: None,
                         },
                     )
@@ -1985,6 +1992,7 @@ mod tests {
                 daemon: "api".into(),
                 proxy_tls: None,
                 proxy_protocol: None,
+                proxy_host_header: None,
                 proxy_tls_port: None,
             }
         );
@@ -2004,6 +2012,7 @@ mod tests {
                 daemon: "web".into(),
                 proxy_tls: None,
                 proxy_protocol: None,
+                proxy_host_header: None,
                 proxy_tls_port: None,
             }
         );
