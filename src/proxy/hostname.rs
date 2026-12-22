@@ -589,23 +589,30 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
         if all_share_project_label(claimants.iter().copied(), &root.label, &seen) {
             members = claimants.into_iter().cloned().collect();
         } else {
-            // A project with no daemon to route claims nothing.
-            let active: Vec<&ProjectRoot> = claimants
+            // A project with no daemon to route claims nothing, unless it is
+            // registered as shared, as in `HostRegistry::from_dirs`.
+            let mut active = 0;
+            let sharing: Vec<&ProjectRoot> = claimants
                 .into_iter()
-                .filter(|p| project_hosts_for(std::slice::from_ref(*p)).has_daemons())
+                .filter(|p| {
+                    let routes = project_hosts_for(std::slice::from_ref(*p)).has_daemons();
+                    active += usize::from(routes);
+                    routes || all_share_project_label(std::iter::once(*p), &root.label, &seen)
+                })
                 .collect();
-            if active.len() > 1 {
-                // A label two projects claim routes to neither, so neither
-                // advertises it.
-                // The daemon's own project can be one with nothing to route.
-                // Another member may declare the same ID, and its URL is not
-                // this daemon's.
-                if !active.contains(&root)
-                    || !all_share_project_label(active.iter().copied(), &root.label, &seen)
-                {
+            if sharing.len() > 1
+                && all_share_project_label(sharing.iter().copied(), &root.label, &seen)
+            {
+                // The daemon's own project can be one left out. Another member
+                // may declare the same ID, and its URL is not this daemon's.
+                if !sharing.contains(&root) {
                     return None;
                 }
-                members = active.into_iter().cloned().collect();
+                members = sharing.into_iter().cloned().collect();
+            } else if active > 1 {
+                // A label two projects claim routes to neither, so neither
+                // advertises it.
+                return None;
             }
         }
     }
@@ -677,6 +684,17 @@ pub fn host_for_daemon(
 
 // ─── registry ────────────────────────────────────────────────────────────────
 
+/// One directory's declaration of a daemon ID.
+#[derive(Debug, Clone)]
+pub struct Declaration {
+    pub namespace: String,
+    pub name: String,
+    /// Root of the checkout the directory is in.
+    pub checkout: PathBuf,
+    /// The directory that declares the daemon.
+    pub dir: PathBuf,
+}
+
 /// One checkout of a project and the daemons reachable within it.
 #[derive(Debug, Clone)]
 pub struct CheckoutHosts {
@@ -695,7 +713,7 @@ pub struct CheckoutHosts {
     /// `(namespace, name, checkout root)` of every daemon declared here, with
     /// or without a hostname. A primary checkout also holds its worktrees',
     /// so that one left out for a disputed label still counts.
-    pub declared: Vec<(String, String, PathBuf)>,
+    pub declared: Vec<Declaration>,
     /// Daemon labels claimed more than once, which route nowhere.
     pub contested: Vec<String>,
     /// The further directories combined into this checkout, when several
@@ -1033,7 +1051,12 @@ impl CheckoutHosts {
                 colliding: Vec::new(),
                 declared: declared
                     .into_iter()
-                    .map(|(ns, name, _)| (ns, name, root.to_path_buf()))
+                    .map(|(namespace, name, dir)| Declaration {
+                        namespace,
+                        name,
+                        checkout: root.to_path_buf(),
+                        dir,
+                    })
                     .collect(),
                 contested,
                 other_dirs: Vec::new(),
@@ -1118,7 +1141,7 @@ pub struct HostRegistry {
     pub projects: HashMap<String, ProjectHosts>,
     /// Declarations of projects left out of `projects`, which still count in
     /// [`HostRegistry::shares_daemon_id`].
-    unrouted_declared: Vec<(String, String, PathBuf)>,
+    unrouted_declared: Vec<Declaration>,
     /// Label collisions found while loading, reported to the user as-is.
     pub errors: Vec<String>,
 }
@@ -1871,17 +1894,23 @@ impl HostRegistry {
                 })
                 .collect();
             // A project with no daemon to route claims nothing, so it does not
-            // stop the others from sharing the label.
-            let active: Vec<ProjectRoot> = built
+            // stop the others from sharing the label. One registered as shared
+            // stays in: the labels it contests are still contested.
+            let joins = |root: &ProjectRoot, project: &ProjectHosts| {
+                project.has_daemons()
+                    || all_share_project_label(std::iter::once(root), &label, &seen)
+            };
+            let sharing: Vec<ProjectRoot> = built
                 .iter()
-                .filter(|(_, project, _)| project.has_daemons())
+                .filter(|(root, project, _)| joins(root, project))
                 .map(|(root, _, _)| root.clone())
                 .collect();
-            if active.len() > 1 && all_share_project_label(active.iter(), &label, &seen) {
-                for (_, project, _) in built.iter().filter(|(_, p, _)| !p.has_daemons()) {
+            if sharing.len() > 1 && all_share_project_label(sharing.iter(), &label, &seen) {
+                for (_, project, errors) in built.iter().filter(|(r, p, _)| !joins(r, p)) {
                     registry.keep_declarations(project);
+                    registry.errors.extend(errors.iter().cloned());
                 }
-                let (project, errors) = build_shared_project(&label, &active, worktree_dirs);
+                let (project, errors) = build_shared_project(&label, &sharing, worktree_dirs);
                 registry.errors.extend(errors);
                 registry.insert(label, project);
                 continue;
@@ -1961,12 +1990,16 @@ impl HostRegistry {
                 let hosted = c.daemons.values().chain(c.unrouted());
                 hosted
                     .map(|d| (&d.namespace, &d.name, &d.checkout_dir))
-                    .chain(c.declared.iter().map(|(ns, name, dir)| (ns, name, dir)))
+                    .chain(
+                        c.declared
+                            .iter()
+                            .map(|d| (&d.namespace, &d.name, &d.checkout)),
+                    )
             })
             .chain(
                 self.unrouted_declared
                     .iter()
-                    .map(|(ns, name, dir)| (ns, name, dir)),
+                    .map(|d| (&d.namespace, &d.name, &d.checkout)),
             )
             .filter(|(ns, name, _)| *ns == namespace && *name == daemon)
             .map(|(_, _, dir)| dir)
@@ -1976,26 +2009,26 @@ impl HostRegistry {
     }
 
     /// How widely this daemon ID is declared, as a route of `checkout` sees it.
+    ///
+    /// Reads only what the registry already holds: the proxy asks on every
+    /// request.
     pub fn id_use(&self, namespace: &str, daemon: &str, checkout: &Path) -> IdUse {
-        if !self.shares_daemon_id(namespace, daemon) {
-            return IdUse::Unique;
-        }
-        // Only declarations: a hosted daemon also names its checkout root.
         let here = self
             .projects
             .values()
             .flat_map(ProjectHosts::checkouts)
             .flat_map(|c| c.declared.iter())
             .chain(&self.unrouted_declared)
-            .filter(|(ns, name, _)| ns == namespace && name == daemon)
-            .map(|(_, _, dir)| dir)
-            .filter(|dir| checkout_root_of(dir) == checkout)
+            .filter(|d| d.namespace == namespace && d.name == daemon && d.checkout == checkout)
+            .map(|d| &d.dir)
             .collect::<std::collections::HashSet<_>>()
             .len();
         if here > 1 {
             IdUse::SharedInCheckout
-        } else {
+        } else if self.shares_daemon_id(namespace, daemon) {
             IdUse::Shared
+        } else {
+            IdUse::Unique
         }
     }
 
@@ -3059,6 +3092,26 @@ mod tests {
     /// directory that declared it, with the working directory as the
     /// fallback for older records.
     #[test]
+    fn test_id_use_sees_both_directories_of_a_loaded_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, _) = git_project(temp.path(), "shop", "fix-1");
+        let dirs = [repo.join("a"), repo.join("b")];
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("pitchfork.toml"),
+                "namespace = \"twice\"\n[daemons.api]\nrun = \"server\"\nport = 3000\n",
+            )
+            .unwrap();
+        }
+        let registry = HostRegistry::from_dirs(&dirs);
+        assert_eq!(
+            registry.id_use("twice", "api", &canonical(&repo)),
+            IdUse::SharedInCheckout
+        );
+    }
+
+    #[test]
     fn test_record_serves_route() {
         let temp = tempfile::tempdir().unwrap();
         let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
@@ -3089,14 +3142,23 @@ mod tests {
         let mut registry = HostRegistry::default();
         for dir in [wt.join("a"), wt.join("b")] {
             std::fs::create_dir_all(&dir).unwrap();
-            registry
-                .unrouted_declared
-                .push(("ns".into(), "api".into(), canonical(&dir)));
+            registry.unrouted_declared.push(Declaration {
+                namespace: "ns".into(),
+                name: "api".into(),
+                checkout: wt_root.clone(),
+                dir: canonical(&dir),
+            });
         }
         assert_eq!(
             registry.id_use("ns", "api", &wt_root),
             IdUse::SharedInCheckout
         );
+        registry.unrouted_declared.push(Declaration {
+            namespace: "ns".into(),
+            name: "api".into(),
+            checkout: repo_root.clone(),
+            dir: repo_root.join("a"),
+        });
         assert_eq!(registry.id_use("ns", "api", &repo_root), IdUse::Shared);
         assert_eq!(registry.id_use("ns", "web", &wt_root), IdUse::Unique);
 
@@ -3461,7 +3523,12 @@ mod tests {
         let mut registry = HostRegistry::default();
         for dir in ["/a/fix-1", "/b/fix-1"] {
             let mut primary = checkout(dir, "fix-1", &[]);
-            primary.declared = vec![("fix-1".into(), "api".into(), PathBuf::from(dir))];
+            primary.declared = vec![Declaration {
+                namespace: "fix-1".into(),
+                name: "api".into(),
+                checkout: PathBuf::from(dir),
+                dir: PathBuf::from(dir),
+            }];
             let project = ProjectHosts {
                 label: dir.to_string(),
                 primary,

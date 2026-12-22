@@ -755,6 +755,18 @@ EOT
   run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts | length'"
   assert_output "0"
 
+  # A shared directory whose daemons all contest a label still contests it for
+  # the others, beside the directory that claims nothing.
+  local dupe="$TEST_TEMP_DIR/dupe/shop"
+  mkdir -p "$dupe"
+  printf '[daemons.one]\nrun = "sleep 60"\nport = 3981\nproxy = "api"\n[daemons.two]\nrun = "sleep 60"\nport = 3982\nproxy = "api"\n' >"$gen/dupe.toml"
+  run pitchfork config add "$gen/dupe.toml" --dir "$dupe" --namespace dupe \
+    --label shop --shared
+  assert_success
+  cd "${dirs[web]}"
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts[]' | grep -c \"label 'api'\""
+  assert_success
+
   for app in api web jobs; do
     run pitchfork stop "shop-$app/$app" || true
     kill_port "${ports[$app]}"
