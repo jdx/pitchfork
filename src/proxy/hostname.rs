@@ -239,6 +239,19 @@ pub fn record_serves_route(
     !shared && running.primary != detect_checkout(checkout).primary
 }
 
+/// Whether the config file `definition` describes the daemon of a hostname
+/// routed to the project directory `dir`: it belongs to that directory or one
+/// above it, without crossing into another git checkout.
+pub fn definition_serves_dir(definition: &Path, dir: &Path) -> bool {
+    let Some(found) = crate::pitchfork_toml::project_dir_for_config(definition) else {
+        return false;
+    };
+    let dir = canonicalize_best_effort(dir);
+    let found = canonicalize_best_effort(&found);
+    dir.starts_with(&found)
+        && (!is_in_git_checkout(&found) || checkout_root_of(&found) == checkout_root_of(&dir))
+}
+
 /// Why a running record that [`record_serves_route`] refused cannot answer
 /// `host`, for the proxy's error page.
 ///
@@ -625,7 +638,8 @@ pub struct CheckoutHosts {
     /// `shadowed`.
     pub colliding: Vec<DaemonHost>,
     /// `(namespace, name, checkout root)` of every daemon declared here, with
-    /// or without a hostname.
+    /// or without a hostname. A primary checkout also holds its worktrees',
+    /// so that one left out for a disputed label still counts.
     pub declared: Vec<(String, String, PathBuf)>,
     /// Daemon labels claimed more than once, which route nowhere.
     pub contested: Vec<String>,
@@ -765,10 +779,13 @@ fn is_project_dir(dir: &Path) -> bool {
 /// and a hostname of either would be answered by whichever copy is running.
 /// `declared` lists every declaration, including those that lost their label
 /// to the root or to a collision: such a copy can still be the one running.
+/// The labels dropped are added to `contested`, so that neither the apex
+/// daemon nor another directory sharing the project takes them.
 fn drop_ids_declared_twice(
     root: &Path,
     declared: &[(String, String, PathBuf)],
     daemons: &mut HashMap<String, DaemonHost>,
+    contested: &mut Vec<String>,
 ) -> Vec<String> {
     let mut shared: Vec<(String, String)> = Vec::new();
     let mut errors = Vec::new();
@@ -792,7 +809,13 @@ fn drop_ids_declared_twice(
         ));
         shared.push(id);
     }
-    daemons.retain(|_, d| !shared.contains(&(d.namespace.clone(), d.name.clone())));
+    daemons.retain(|label, d| {
+        let dropped = shared.contains(&(d.namespace.clone(), d.name.clone()));
+        if dropped {
+            contested.push(label.clone());
+        }
+        !dropped
+    });
     errors
 }
 
@@ -924,7 +947,12 @@ impl CheckoutHosts {
         if failed_any && !loaded_any {
             return None;
         }
-        errors.extend(drop_ids_declared_twice(root, &declared, &mut daemons));
+        errors.extend(drop_ids_declared_twice(
+            root,
+            &declared,
+            &mut daemons,
+            &mut contested,
+        ));
         for host in daemons.values_mut() {
             host.checkout_dir = root.to_path_buf();
         }
@@ -1395,6 +1423,11 @@ fn load_project(
         errors.extend(wt_errors);
         found.push((wt_label, hosts));
     }
+    project.primary.declared.extend(
+        found
+            .iter()
+            .flat_map(|(_, hosts)| hosts.declared.iter().cloned()),
+    );
     let claimed: Vec<String> = found.iter().map(|(label, _)| label.clone()).collect();
     let (worktrees, wt_errors) = group_worktrees(label, found);
     let rejected = claimed
@@ -3097,6 +3130,65 @@ mod tests {
             assert_eq!(served(&registry, host, true), None, "{host}");
         }
         assert!(served(&registry, "other.billing", true).is_some());
+    }
+
+    #[test]
+    fn test_shares_daemon_id_counts_rejected_worktrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let (api, api_wt) = git_project(&temp.path().join("a"), "billing-api", "fix-1");
+        let (web, web_wt) = git_project(&temp.path().join("b"), "billing-web", "fix-1");
+        for dir in [&api, &web] {
+            write_config(dir, &[("web", "")]);
+        }
+        write_config(&api_wt, &[("api", "")]);
+        std::fs::write(
+            web_wt.join("pitchfork.toml"),
+            "worktree_label = \"release\"\n[daemons.api]\nrun = \"server\"\nport = 3000\n",
+        )
+        .unwrap();
+        let web_wt2 = temp.path().join("b").join("fix-2");
+        let admin = web.join(".git/worktrees/fix-2");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&web_wt2).unwrap();
+        std::fs::write(
+            web_wt2.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", web_wt2.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::copy(
+            web_wt.join("pitchfork.toml"),
+            web_wt2.join("pitchfork.toml"),
+        )
+        .unwrap();
+
+        // `web`'s two worktrees both claim `release`, so neither is routed.
+        let members = [(canonical(&web), Vec::new())];
+        let (project, errors) = build_shared_project("billing", &members, worktree_dirs);
+        assert!(!project.worktrees.contains_key("release"), "{errors:?}");
+        let members = [(canonical(&api), Vec::new()), (canonical(&web), Vec::new())];
+        let (project, _) = build_shared_project("billing", &members, worktree_dirs);
+        let mut registry = HostRegistry::default();
+        registry.insert("billing".to_string(), project);
+        assert!(registry.shares_daemon_id("fix-1", "api"));
+    }
+
+    #[test]
+    fn test_definition_serves_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, wt) = git_project(temp.path(), "shop", "fix-1");
+        let config = |dir: &Path| dir.join("pitchfork.toml");
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        assert!(definition_serves_dir(&config(&repo), &repo));
+        assert!(definition_serves_dir(&config(&repo), &repo.join("app")));
+        assert!(!definition_serves_dir(&config(&repo), &wt));
+        assert!(!definition_serves_dir(&config(&wt), &repo));
+        assert!(definition_serves_dir(&config(temp.path()), temp.path()));
     }
 
     #[test]

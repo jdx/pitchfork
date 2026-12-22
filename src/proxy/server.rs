@@ -153,6 +153,9 @@ pub struct CachedSlugEntry {
     pub daemon_name: String,
     /// Project directory for this slug (needed for auto-start).
     pub dir: std::path::PathBuf,
+    /// Set for an automatic hostname, which names one checkout: auto-start
+    /// then refuses a definition that reloading found somewhere else.
+    pub own_definition_only: bool,
     /// Worktrees (git) / workspaces (jj) discovered under this slug's project directory.
     pub worktrees: Vec<crate::proxy::worktree::WorktreeEntry>,
     /// Sanitized worktree prefixes (ASCII-lowercased) that were discovered but
@@ -469,6 +472,7 @@ fn build_slug_entries(
                 namespace: ns,
                 daemon_name,
                 dir,
+                own_definition_only: false,
                 worktrees,
                 rejected_worktree_prefixes,
                 tls,
@@ -3926,6 +3930,20 @@ async fn try_auto_start(
             ));
         }
     };
+    // Reloading fills an ID the checkout no longer defines from another
+    // registered project, which this hostname must not start.
+    if cached.own_definition_only
+        && !pt.daemons[&daemon_id]
+            .path
+            .as_deref()
+            .is_some_and(|path| crate::proxy::hostname::definition_serves_dir(path, &config_dir))
+    {
+        log::debug!(
+            "Auto-start: {} no longer defines daemon {daemon_id}",
+            config_dir.display()
+        );
+        return ResolveResult::NotFound;
+    }
     // The daemon's own `proxy_auto_start` overrides the global setting.
     let enabled = pt.daemons[&daemon_id]
         .proxy_auto_start
@@ -4417,6 +4435,7 @@ async fn resolve_registry_daemon(
         // The daemon may be declared in a subdirectory of the checkout, whose
         // configuration the checkout root does not read.
         dir: config_dir.to_path_buf(),
+        own_definition_only: true,
         worktrees: vec![],
         rejected_worktree_prefixes: std::collections::HashSet::new(),
         tls: *route,
@@ -5481,6 +5500,7 @@ mod tests {
             namespace: None,
             daemon_name: name.to_string(),
             dir: std::path::PathBuf::from(format!("/tmp/{name}")),
+            own_definition_only: false,
             worktrees: vec![],
             rejected_worktree_prefixes: std::collections::HashSet::new(),
             tls: ProxyTlsRoute::default(),
