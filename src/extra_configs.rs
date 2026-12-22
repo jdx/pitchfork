@@ -287,17 +287,30 @@ pub fn label_for_checkout(primary: &Path) -> Option<String> {
     registration_for_checkout(primary).map(|(label, _)| label)
 }
 
-/// Whether the registration that labels this primary checkout shares `label`.
+/// Whether the registration labelling each of these primary checkouts shares
+/// `label`.
 ///
-/// The label and the flag come from one registry snapshot, so a re-registration
-/// cannot lend one label's consent to another.
-pub fn label_is_shared_for(primary: &Path, label: &str) -> bool {
-    registration_for_checkout(primary).is_some_and(|(registered, shared)| {
-        shared && crate::proxy::hostname::sanitize_label(&registered).as_deref() == Some(label)
+/// Every label and flag comes from one registry snapshot, so edits made while
+/// this runs cannot combine grants that never existed together.
+pub fn label_is_shared_by_all(primaries: &[&Path], label: &str) -> bool {
+    with_label_index(|index| {
+        primaries.iter().all(|primary| {
+            index
+                .get(&normalize(primary))
+                .is_some_and(|(registered, shared)| {
+                    *shared
+                        && crate::proxy::hostname::sanitize_label(registered).as_deref()
+                            == Some(label)
+                })
+        })
     })
 }
 
 fn registration_for_checkout(primary: &Path) -> Option<(String, bool)> {
+    with_label_index(|index| index.get(&normalize(primary)).cloned())
+}
+
+fn with_label_index<T>(read: impl FnOnce(&LabelIndex) -> T) -> T {
     // Refreshes the cache, and drops the index with it, when the registry changed.
     drop(entries());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -317,9 +330,8 @@ fn registration_for_checkout(primary: &Path) -> Option<(String, bool)> {
             label_index_of(entries, crate::proxy::hostname::detect_checkout),
         ));
     }
-    label_index
-        .as_ref()
-        .and_then(|(_, index)| index.get(&normalize(primary)).cloned())
+    let (_, index) = label_index.as_ref().expect("the index was just built");
+    read(index)
 }
 
 /// Every registered label, keyed by the primary checkout it names.
