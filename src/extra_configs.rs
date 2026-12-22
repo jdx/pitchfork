@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -29,11 +30,12 @@ struct Cache {
     entries: Vec<Entry>,
     /// Registered labels keyed by the primary checkout they name, built from
     /// `entries` on first use so a hostname lookup never walks the filesystem.
-    label_index: Option<(
-        std::time::Instant,
-        std::collections::HashMap<PathBuf, String>,
-    )>,
+    label_index: Option<(std::time::Instant, LabelIndex)>,
 }
+
+/// Registered labels by primary checkout, then by the directory they name
+/// relative to the checkout root (empty for the root itself).
+type LabelIndex = std::collections::HashMap<PathBuf, BTreeMap<PathBuf, String>>;
 static CACHE: Lazy<Mutex<Cache>> = Lazy::new(|| Mutex::new(Cache::default()));
 
 /// Canonicalize existing paths and normalize missing paths for unregistering.
@@ -279,6 +281,19 @@ const LABEL_INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 /// runs in, which is often a worktree, and the project's hostnames must not
 /// change depending on which checkout registered first.
 pub fn label_for_checkout(primary: &Path) -> Option<String> {
+    labels_in_checkout(primary).remove(Path::new(""))
+}
+
+/// The hostname labels registrations name for subdirectories of the project
+/// whose primary checkout is `primary`, keyed by the path below the checkout
+/// root. A monorepo registers each of its packages this way.
+pub fn labels_below_checkout(primary: &Path) -> BTreeMap<PathBuf, String> {
+    let mut labels = labels_in_checkout(primary);
+    labels.remove(Path::new(""));
+    labels
+}
+
+fn labels_in_checkout(primary: &Path) -> BTreeMap<PathBuf, String> {
     // Refreshes the cache, and drops the index with it, when the registry changed.
     drop(entries());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,9 +316,11 @@ pub fn label_for_checkout(primary: &Path) -> Option<String> {
     label_index
         .as_ref()
         .and_then(|(_, index)| index.get(&normalize(primary)).cloned())
+        .unwrap_or_default()
 }
 
-/// Every registered label, keyed by the primary checkout it names.
+/// Every registered label, keyed by the primary checkout and the directory
+/// below the checkout root that it names.
 ///
 /// A registration made from the primary itself wins over one made from a linked
 /// worktree, and among worktrees the lowest path wins, so the result never
@@ -311,8 +328,9 @@ pub fn label_for_checkout(primary: &Path) -> Option<String> {
 fn label_index_of(
     entries: &[Entry],
     checkout_of: impl Fn(&Path) -> crate::proxy::hostname::Checkout,
-) -> std::collections::HashMap<PathBuf, String> {
-    let mut chosen: std::collections::HashMap<PathBuf, (bool, &Path, &str)> = Default::default();
+) -> LabelIndex {
+    let mut chosen: std::collections::HashMap<(PathBuf, PathBuf), (bool, &Path, &str)> =
+        Default::default();
     for entry in entries {
         let Some(label) = entry
             .label
@@ -324,22 +342,26 @@ fn label_index_of(
         let checkout = checkout_of(&entry.dir);
         // A registration for a subdirectory (a monorepo package, say) names
         // that directory's project, not the repository around it.
-        if checkout.root() != entry.dir {
+        let Ok(subdir) = entry.dir.strip_prefix(checkout.root()) else {
             continue;
-        }
-        let primary = checkout.primary.clone();
+        };
+        let key = (checkout.primary.clone(), subdir.to_path_buf());
         let candidate = (checkout.worktree.is_some(), entry.dir.as_path(), label);
-        match chosen.get(&primary) {
+        match chosen.get(&key) {
             Some(best) if (best.0, best.1) <= (candidate.0, candidate.1) => {}
             _ => {
-                chosen.insert(primary, candidate);
+                chosen.insert(key, candidate);
             }
         }
     }
-    chosen
-        .into_iter()
-        .map(|(primary, (_, _, label))| (primary, label.to_string()))
-        .collect()
+    let mut index = LabelIndex::new();
+    for ((primary, subdir), (_, _, label)) in chosen {
+        index
+            .entry(primary)
+            .or_default()
+            .insert(subdir, label.to_string());
+    }
+    index
 }
 
 /// Mutate under the same locks as the other namespace and slug writers.
@@ -537,7 +559,7 @@ mod tests {
     fn pick(entries: &[Entry], primary: &Path) -> Option<String> {
         label_index_of(entries, crate::proxy::hostname::detect_checkout)
             .get(&normalize(primary))
-            .cloned()
+            .and_then(|labels| labels.get(Path::new("")).cloned())
     }
 
     #[test]
@@ -583,6 +605,12 @@ mod tests {
             labelled(&wt_package, Some("web-package-wt")),
         ];
         assert_eq!(pick(&entries, &repo), None);
+        // It names the package, preferring the primary checkout's spelling.
+        let index = label_index_of(&entries, crate::proxy::hostname::detect_checkout);
+        assert_eq!(
+            index[&normalize(&repo)],
+            BTreeMap::from([(PathBuf::from("packages/web"), "web-package".to_string())])
+        );
     }
 
     #[test]

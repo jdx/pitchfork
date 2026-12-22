@@ -857,7 +857,7 @@ fn collect_projects(
                         url: url(&suffix),
                         daemons: hosts(&registry, checkout, project, Some(&wt_label)),
                         worktree: wt_label,
-                        dir: checkout.dir.display().to_string(),
+                        dir: project.dir_in(checkout).display().to_string(),
                     })
                 })
                 .collect();
@@ -870,7 +870,7 @@ fn collect_projects(
                     .iter()
                     .map(|d| d.name.clone())
                     .collect(),
-                dir: project.primary.dir.display().to_string(),
+                dir: project.dir_in(&project.primary).display().to_string(),
                 project: label,
                 worktrees,
             })

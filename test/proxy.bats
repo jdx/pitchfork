@@ -702,6 +702,60 @@ EOF
   kill_port "$daemon_port"
 }
 
+# A monorepo whose apps are each registered with a label of their own.
+@test "a subdirectory registered with its own label is its own project" {
+  local project="$TEST_TEMP_DIR/mono" gen="$TEST_TEMP_DIR/gen-mono"
+  local url_script proxy_port app
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
+  proxy_port=$(free_port)
+
+  mkdir -p "$project/apps/billing" "$project/apps/identity" "$gen"
+  cd "$project"
+  git init -q .
+  git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+
+  local -A ports=([billing]="$(free_port)" [identity]="$(free_port)")
+  for app in billing identity; do
+    cat > "$gen/$app.toml" <<EOT
+[daemons.api]
+run = 'python3 -u $url_script ${ports[$app]} PITCHFORK_URL'
+port = ${ports[$app]}
+ready_http = "http://127.0.0.1:${ports[$app]}/"
+EOT
+    run pitchfork config add "$gen/$app.toml" --dir "$project/apps/$app" \
+      --namespace "$app-528f92b1" --label "$app"
+    assert_success
+  done
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  for app in billing identity; do
+    cd "$project/apps/$app"
+    run pitchfork start api
+    assert_success
+    assert_output --partial "http://api.$app.localhost:$proxy_port"
+  done
+  sleep 3
+
+  for app in billing identity; do
+    run curl -s -H "Host: api.$app.localhost" "http://127.0.0.1:$proxy_port/"
+    assert_success
+    assert_output --partial "http://api.$app.localhost:$proxy_port"
+  done
+  # Neither app is served under the repository's name.
+  run curl -s -o /dev/null -w '%{http_code}' -H "Host: api.mono.localhost" "http://127.0.0.1:$proxy_port/"
+  assert_output "404"
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts | length'"
+  assert_output "0"
+
+  for app in billing identity; do
+    run pitchfork stop "$app-528f92b1/api" || true
+    kill_port "${ports[$app]}"
+  done
+}
+
 @test "worktree_label from a registered external config renames the hostname" {
   local project="$TEST_TEMP_DIR/labelproj"
   local generated="$TEST_TEMP_DIR/generated-label"

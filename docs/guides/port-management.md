@@ -602,6 +602,24 @@ daemon claims goes to none of them. If two subdirectories declare the same daemo
 ID, for example by setting the same `namespace`, neither copy gets a hostname,
 because only one of them can run at a time.
 
+A subdirectory registered with a `--label` of its own is a separate project
+instead, so each package of a monorepo can have its own hostnames:
+
+```sh
+pitchfork config add billing.toml --dir apps/billing --namespace billing --label billing
+pitchfork config add identity.toml --dir apps/identity --namespace identity --label identity
+```
+
+```text
+myrepo/apps/billing     api.billing.localhost
+myrepo/apps/identity    api.identity.localhost
+feature-a/apps/billing  api.feature-a.billing.localhost
+```
+
+Linked worktrees register their copy of the directory the same way, or set it up
+with their own `pitchfork.toml`. Directories below a labelled one use its
+hostnames. A label equal to that of the surrounding project changes nothing.
+
 ### Rename or Disable a Hostname
 
 Use `proxy` to override the daemon label or disable its automatic hostname:

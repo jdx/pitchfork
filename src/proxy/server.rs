@@ -4305,7 +4305,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
                 daemons: entry
                     .map(|p| p.daemon_hosts(None, &p.primary))
                     .unwrap_or_default(),
-                dir: entry.map(|p| p.primary.dir.clone()),
+                dir: entry.map(|p| p.dir_in(&p.primary)),
                 project,
                 worktree: None,
             }
@@ -4318,7 +4318,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
                     .zip(checkout)
                     .map(|(p, c)| p.daemon_hosts(Some(&worktree), c))
                     .unwrap_or_default(),
-                dir: checkout.map(|c| c.dir.clone()),
+                dir: entry.zip(checkout).map(|(p, c)| p.dir_in(c)),
                 project,
                 worktree: Some(worktree),
             }

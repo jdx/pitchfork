@@ -505,25 +505,36 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
     }
     let base = crate::pitchfork_toml::project_dir_for_config(path)?;
     let checkout = detect_checkout(&base);
-    let project_label = project_label(&checkout.primary)?;
-    let mut candidates = candidate_dirs();
-    if project_label_is_ambiguous(&project_label, &checkout.primary, &candidates) {
-        return None;
-    }
+    let below_root = canonicalize_best_effort(&base)
+        .strip_prefix(checkout.root())
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
 
     // The daemon's own directory counts as known, as its checkout does.
+    let mut candidates = candidate_dirs();
     candidates.push(base);
-    let nested = projects_by_primary(&candidates)
-        .into_iter()
-        .find(|(primary, _)| *primary == checkout.primary)
-        .map(|(_, nested)| nested)
-        .unwrap_or_default();
-    let project = project_hosts_for(&checkout.primary, &project_label, &nested);
+    let projects = known_projects(&candidates);
+    // The closest project at or above the daemon's directory declares it.
+    let root = projects
+        .iter()
+        .filter(|p| p.primary == checkout.primary && below_root.starts_with(&p.subdir))
+        .max_by_key(|p| p.subdir.components().count())?;
+    // A label two projects claim routes to neither, so neither advertises it.
+    if projects.iter().filter(|p| p.label == root.label).count() > 1 {
+        return None;
+    }
+    let project = project_hosts_for(root);
     let (hosts, worktree) = match &checkout.worktree {
         Some(dir) => {
             // A worktree missing from the project either collided with another
             // worktree's label or failed to load; either way it is not routed.
-            let label = worktree_label(dir, &nested)?;
+            let configured: Vec<PathBuf> = Some(&root.subdir)
+                .filter(|s| !s.as_os_str().is_empty())
+                .into_iter()
+                .chain(&root.nested)
+                .cloned()
+                .collect();
+            let label = worktree_label(dir, &configured)?;
             (project.worktrees.get(&label)?, Some(label))
         }
         None => (&project.primary, project.primary_label.clone()),
@@ -532,7 +543,7 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
         return None;
     }
 
-    let host = join_labels(&daemon, worktree.as_deref(), &project_label);
+    let host = join_labels(&daemon, worktree.as_deref(), &root.label);
     if !hostname_fits(&host) {
         log::warn!(
             "'{host}' plus the configured proxy.tld is over the {MAX_HOSTNAME_LEN}-byte DNS \
@@ -712,6 +723,15 @@ fn checkout_project_dir(root: &Path) -> Option<PathBuf> {
     Some(found)
 }
 
+/// Whether a project rooted at `subdir` of a checkout is configured there.
+fn has_project_dir(root: &Path, subdir: &Path) -> bool {
+    if subdir.as_os_str().is_empty() {
+        checkout_project_dir(root).is_some()
+    } else {
+        is_project_dir(&root.join(subdir))
+    }
+}
+
 fn is_project_dir(dir: &Path) -> bool {
     PitchforkToml::project_dir_for(dir)
         .is_some_and(|found| canonicalize_best_effort(&found) == canonicalize_best_effort(dir))
@@ -760,7 +780,8 @@ impl CheckoutHosts {
     /// Load the routable daemons of one checkout, along with any collisions
     /// found while doing so.
     ///
-    /// The configuration at the checkout root comes first. Each directory in
+    /// The configuration of the project's own directory, `subdir` of the
+    /// checkout (empty for the checkout itself), comes first. Each directory in
     /// `nested` — a path relative to the root, such as `app` for a monorepo
     /// that keeps its `pitchfork.toml` in `app/` — then adds its daemons under
     /// the labels still free. The same relative paths apply to every checkout
@@ -773,7 +794,8 @@ impl CheckoutHosts {
     /// of the root's own daemons contest, which routes nowhere. A label
     /// claimed more than once among the subdirectories is dropped, for the
     /// same reason as a collision within one config.
-    fn load(root: &Path, nested: &[PathBuf]) -> Option<(Self, Vec<String>)> {
+    fn load(root: &Path, subdir: &Path, nested: &[PathBuf]) -> Option<(Self, Vec<String>)> {
+        let main = join_subdir(root, subdir);
         let mut daemons: HashMap<String, DaemonHost> = HashMap::new();
         let mut errors = Vec::new();
         // Labels no daemon gets, because more than one claims them.
@@ -783,10 +805,10 @@ impl CheckoutHosts {
         let mut failed_any = false;
         // With no project configuration at or above the root, the root's
         // namespace is the global one, and global daemons belong to no project.
-        if checkout_project_dir(root).is_some() {
+        if has_project_dir(root, subdir) {
             // A checkout whose root config cannot be read is left out, so it
             // cannot collide with a healthy checkout's label.
-            let found = load_project_dir(root)?;
+            let found = load_project_dir(&main)?;
             loaded_any = true;
             errors.extend(found.errors);
             daemons.extend(found.daemons);
@@ -795,7 +817,7 @@ impl CheckoutHosts {
                 found
                     .declared
                     .into_iter()
-                    .map(|(ns, name)| (ns, name, root.to_path_buf())),
+                    .map(|(ns, name)| (ns, name, main.clone())),
             );
         }
         let root_labels: Vec<String> = daemons.keys().chain(&contested).cloned().collect();
@@ -838,10 +860,10 @@ impl CheckoutHosts {
             for (label, host) in found.daemons {
                 if root_labels.contains(&label) {
                     errors.push(format!(
-                        "daemon hostname label '{label}' in {} is used at the checkout root, \
+                        "daemon hostname label '{label}' is used by the project at {}, \
                          so '{}/{}' in {} has no hostname. Set `proxy = \"<label>\"` on it to \
                          give it one.",
-                        root.display(),
+                        main.display(),
                         host.namespace,
                         host.name,
                         dir.display(),
@@ -907,6 +929,9 @@ impl CheckoutHosts {
 #[derive(Debug, Clone)]
 pub struct ProjectHosts {
     pub label: String,
+    /// Where the project sits below each checkout root, empty unless it is a
+    /// subdirectory with a label of its own.
+    pub subdir: PathBuf,
     pub primary: CheckoutHosts,
     /// The primary checkout's `primary_label`, when set and not taken by a
     /// worktree.
@@ -916,6 +941,11 @@ pub struct ProjectHosts {
 }
 
 impl ProjectHosts {
+    /// The directory of this project in one of its checkouts.
+    pub fn dir_in(&self, checkout: &CheckoutHosts) -> PathBuf {
+        join_subdir(&checkout.dir, &self.subdir)
+    }
+
     /// Every checkout of this project: its primary and each linked worktree.
     pub fn checkouts(&self) -> impl Iterator<Item = &CheckoutHosts> {
         std::iter::once(&self.primary).chain(self.worktrees.values())
@@ -1125,29 +1155,6 @@ fn candidate_dirs() -> Vec<PathBuf> {
     candidates
 }
 
-/// Whether another known project claims the same project label.
-///
-/// Such a label routes to neither project, so nothing may advertise a URL
-/// under it. This reads configuration files but never enumerates worktrees,
-/// which keeps it cheap enough for the per-daemon display paths.
-fn project_label_is_ambiguous(label: &str, primary: &Path, candidates: &[PathBuf]) -> bool {
-    let mut seen: Vec<PathBuf> = Vec::new();
-    for dir in candidates {
-        if !dir.exists() {
-            continue;
-        }
-        let other = detect_checkout(dir).primary;
-        if other == primary || seen.contains(&other) {
-            continue;
-        }
-        seen.push(other.clone());
-        if project_label(&other).as_deref() == Some(label) {
-            return true;
-        }
-    }
-    false
-}
-
 /// The error for two projects that reduce to one label.
 ///
 /// When either label came from a registration, a registered label outranks a
@@ -1259,33 +1266,130 @@ fn projects_by_primary(dirs: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
     primaries
 }
 
+/// One project of a repository: the checkout itself, or a subdirectory that a
+/// registration gave a label of its own.
+#[derive(Debug, Clone)]
+struct ProjectRoot {
+    /// The primary checkout.
+    primary: PathBuf,
+    /// Where the project sits below the checkout root, empty for the checkout.
+    subdir: PathBuf,
+    label: String,
+    /// Subdirectories, relative to the checkout root, whose daemons use this
+    /// project's hostnames.
+    nested: Vec<PathBuf>,
+}
+
+/// `subdir` of a checkout or worktree root.
+fn join_subdir(root: &Path, subdir: &Path) -> PathBuf {
+    if subdir.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(subdir)
+    }
+}
+
+/// Divide a repository's project directories into projects.
+///
+/// A subdirectory registered with a label other than that of the project
+/// around it is a project of its own, along with whatever is configured below
+/// it. Every other subdirectory belongs to the closest project above it.
+/// `label` is the checkout's own, `None` when it cannot have one.
+fn split_projects(
+    primary: PathBuf,
+    label: Option<String>,
+    nested: Vec<PathBuf>,
+) -> Vec<ProjectRoot> {
+    // Subdirectory and label; the checkout comes first.
+    let mut roots: Vec<(PathBuf, Option<String>)> = vec![(PathBuf::new(), label)];
+    let closest = |roots: &[(PathBuf, Option<String>)], dir: &Path| {
+        roots
+            .iter()
+            .rposition(|(subdir, _)| dir.starts_with(subdir))
+            .unwrap_or(0)
+    };
+    // Sorted by path, so a directory is seen before anything below it.
+    for (subdir, registered) in crate::extra_configs::labels_below_checkout(&primary) {
+        if !nested.contains(&subdir) {
+            continue;
+        }
+        let Some(registered) = sanitize_label(&registered) else {
+            continue;
+        };
+        if roots[closest(&roots, &subdir)].1.as_ref() != Some(&registered) {
+            roots.push((subdir, Some(registered)));
+        }
+    }
+    let mut members: Vec<Vec<PathBuf>> = vec![Vec::new(); roots.len()];
+    for dir in nested {
+        let idx = closest(&roots, &dir);
+        if roots[idx].0 != dir {
+            members[idx].push(dir);
+        }
+    }
+    roots
+        .into_iter()
+        .zip(members)
+        .filter_map(|((subdir, label), nested)| {
+            Some(ProjectRoot {
+                primary: primary.clone(),
+                subdir,
+                label: label?,
+                nested,
+            })
+        })
+        .collect()
+}
+
+/// Every project among the known directories.
+fn known_projects(dirs: &[PathBuf]) -> Vec<ProjectRoot> {
+    projects_by_primary(dirs)
+        .into_iter()
+        .flat_map(|(primary, nested)| {
+            let label = project_label(&primary);
+            split_projects(primary, label, nested)
+        })
+        .collect()
+}
+
 /// Build one project's checkouts: its primary and every linked worktree.
 ///
 /// Returns the project together with the label collisions found inside it.
 /// Configuration is read fresh on every call, so a collision introduced by an
 /// edit takes effect immediately; only `worktree_dirs` may be cached.
-fn build_project_hosts(
-    primary: &Path,
-    label: &str,
-    worktrees: &[PathBuf],
-    nested: &[PathBuf],
-) -> (ProjectHosts, Vec<String>) {
+fn build_project_hosts(root: &ProjectRoot, worktrees: &[PathBuf]) -> (ProjectHosts, Vec<String>) {
+    let ProjectRoot {
+        primary,
+        subdir,
+        label,
+        nested,
+    } = root;
+    // Where `worktree_label` and `primary_label` are looked for below a
+    // checkout root.
+    let configured: Vec<PathBuf> = Some(subdir)
+        .filter(|s| !s.as_os_str().is_empty())
+        .into_iter()
+        .chain(nested)
+        .cloned()
+        .collect();
     // An unreadable primary checkout routes nothing itself, but its healthy
     // worktrees still do.
-    let (primary_hosts, mut errors) = CheckoutHosts::load(primary, nested).unwrap_or_else(|| {
-        (
-            CheckoutHosts {
-                dir: primary.to_path_buf(),
-                daemons: HashMap::new(),
-                shadowed: Vec::new(),
-            },
-            Vec::new(),
-        )
-    });
+    let (primary_hosts, mut errors) =
+        CheckoutHosts::load(primary, subdir, nested).unwrap_or_else(|| {
+            (
+                CheckoutHosts {
+                    dir: primary.to_path_buf(),
+                    daemons: HashMap::new(),
+                    shadowed: Vec::new(),
+                },
+                Vec::new(),
+            )
+        });
     let mut project = ProjectHosts {
-        label: label.to_string(),
+        label: label.clone(),
+        subdir: subdir.clone(),
         primary: primary_hosts,
-        primary_label: primary_label(primary, nested),
+        primary_label: primary_label(primary, &configured),
         worktrees: HashMap::new(),
     };
 
@@ -1294,16 +1398,16 @@ fn build_project_hosts(
         // With known subdirectories, a worktree that has none of them and no
         // root config either (a branch without the project) would only take
         // its label from a worktree that does.
-        if !nested.is_empty()
-            && checkout_project_dir(wt_dir).is_none()
+        if !configured.is_empty()
+            && !has_project_dir(wt_dir, subdir)
             && !nested.iter().any(|rel| is_project_dir(&wt_dir.join(rel)))
         {
             continue;
         }
-        let Some(wt_label) = worktree_label(wt_dir, nested) else {
+        let Some(wt_label) = worktree_label(wt_dir, &configured) else {
             continue;
         };
-        let Some((hosts, wt_errors)) = CheckoutHosts::load(wt_dir, nested) else {
+        let Some((hosts, wt_errors)) = CheckoutHosts::load(wt_dir, subdir, nested) else {
             continue;
         };
         errors.extend(wt_errors);
@@ -1373,9 +1477,9 @@ fn shadow_primary_daemons(project: &mut ProjectHosts) -> Vec<String> {
 
 /// Build a project the way the proxy routes it, reusing a brief cache of its
 /// worktree enumeration.
-fn project_hosts_for(primary: &Path, label: &str, nested: &[PathBuf]) -> ProjectHosts {
-    let worktrees = cached_worktree_dirs(primary);
-    let (project, errors) = build_project_hosts(primary, label, &worktrees, nested);
+fn project_hosts_for(root: &ProjectRoot) -> ProjectHosts {
+    let worktrees = cached_worktree_dirs(&root.primary);
+    let (project, errors) = build_project_hosts(root, &worktrees);
     for err in errors {
         warn_once(&err);
     }
@@ -1400,31 +1504,30 @@ impl HostRegistry {
     pub fn from_dirs(dirs: &[PathBuf]) -> Self {
         let mut registry = Self::default();
         let mut colliding: Vec<String> = Vec::new();
-        for (primary, nested) in projects_by_primary(dirs) {
-            let Some(label) = project_label(&primary) else {
-                continue;
-            };
-
+        for root in known_projects(dirs) {
+            let label = root.label.clone();
             if let Some(existing) = registry.projects.get(&label) {
-                if existing.primary.dir != primary {
-                    let registered = registered_project_label(&existing.primary.dir).is_some()
-                        || registered_project_label(&primary).is_some();
-                    registry.errors.push(project_label_collision_message(
-                        &label,
-                        &existing.primary.dir,
-                        &primary,
-                        registered,
-                    ));
-                    // Neither is routed: answering for one of them would serve
-                    // the wrong project's daemons under a URL the other
-                    // checkout advertises for itself.
-                    colliding.push(label);
-                }
+                let existing_dir = existing.dir_in(&existing.primary);
+                // A subdirectory is only a project because it was registered.
+                let registered = !existing.subdir.as_os_str().is_empty()
+                    || !root.subdir.as_os_str().is_empty()
+                    || registered_project_label(&existing.primary.dir).is_some()
+                    || registered_project_label(&root.primary).is_some();
+                registry.errors.push(project_label_collision_message(
+                    &label,
+                    &existing_dir,
+                    &join_subdir(&root.primary, &root.subdir),
+                    registered,
+                ));
+                // Neither is routed: answering for one of them would serve the
+                // wrong project's daemons under a URL the other checkout
+                // advertises for itself.
+                colliding.push(label);
                 continue;
             }
 
-            let worktrees = worktree_dirs(&primary);
-            let (project, errors) = build_project_hosts(&primary, &label, &worktrees, &nested);
+            let worktrees = worktree_dirs(&root.primary);
+            let (project, errors) = build_project_hosts(&root, &worktrees);
             registry.errors.extend(errors);
             // A directory with no routable daemon anywhere in it is not a
             // project worth a hostname; an ad-hoc daemon's working directory
@@ -1570,12 +1673,22 @@ impl HostRegistry {
 mod tests {
     use super::*;
 
+    fn unsplit(primary: &Path, label: &str) -> ProjectRoot {
+        ProjectRoot {
+            primary: primary.to_path_buf(),
+            subdir: PathBuf::new(),
+            label: label.to_string(),
+            nested: Vec::new(),
+        }
+    }
+
     fn apex_project(primary_label: Option<&str>) -> HostRegistry {
         let mut registry = HostRegistry::default();
         registry.projects.insert(
             "shop".to_string(),
             ProjectHosts {
                 label: "shop".to_string(),
+                subdir: PathBuf::new(),
                 primary: checkout("/shop", "shop", &[(APEX_LABEL, "app"), ("api", "api")]),
                 primary_label: primary_label.map(str::to_string),
                 worktrees: HashMap::from([(
@@ -1929,6 +2042,7 @@ mod tests {
             ProjectHosts {
                 primary_label: None,
                 label: "myproj".to_string(),
+                subdir: PathBuf::new(),
                 primary: checkout("/repos/myproj", "myproj", &[("api", "api")]),
                 worktrees,
             },
@@ -1955,7 +2069,8 @@ mod tests {
         )
         .unwrap();
 
-        let (hosts, errors) = CheckoutHosts::load(&project, &[]).expect("checkout loads");
+        let (hosts, errors) =
+            CheckoutHosts::load(&project, Path::new(""), &[]).expect("checkout loads");
         assert!(errors.is_empty(), "{errors:?}");
 
         let secure = hosts.daemons.get("secure").expect("secure is routable");
@@ -2629,7 +2744,7 @@ mod tests {
         std::fs::remove_dir_all(&good).unwrap();
         std::fs::remove_dir_all(repo.join(".git/worktrees/fix-1")).unwrap();
         let (project, errors) =
-            build_project_hosts(&repo, "shop", std::slice::from_ref(&nested), &[]);
+            build_project_hosts(&unsplit(&repo, "shop"), std::slice::from_ref(&nested));
         assert!(errors.is_empty(), "{errors:?}");
         assert!(project.worktrees["fix-1"].daemons.is_empty());
     }
@@ -2835,7 +2950,7 @@ mod tests {
         )
         .unwrap();
 
-        let (hosts, errors) = CheckoutHosts::load(&repo, &[]).unwrap();
+        let (hosts, errors) = CheckoutHosts::load(&repo, Path::new(""), &[]).unwrap();
         assert_eq!(hosts.labels(), vec!["other".to_string()]);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("foo-bar"), "{}", errors[0]);
@@ -3030,6 +3145,7 @@ mod tests {
         let mut project = ProjectHosts {
             primary_label: None,
             label: "myproj".into(),
+            subdir: PathBuf::new(),
             primary: checkout("/repos/myproj", "myproj", &[("api", "api")]),
             worktrees,
         };
@@ -3048,6 +3164,7 @@ mod tests {
             projects: HashMap::from([(
                 "myproj".to_string(),
                 ProjectHosts {
+                    subdir: PathBuf::new(),
                     primary_label: None,
                     label: "myproj".into(),
                     primary,
@@ -3071,6 +3188,7 @@ mod tests {
             (
                 label.to_string(),
                 ProjectHosts {
+                    subdir: PathBuf::new(),
                     primary_label: None,
                     label: label.to_string(),
                     primary,
