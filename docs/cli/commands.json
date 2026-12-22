@@ -1297,6 +1297,21 @@
                 }
               },
               {
+                "name": "shared",
+                "usage": "--shared",
+                "help": "Let other directories registered with this label and `--shared` serve under it too",
+                "help_first_line": "Let other directories registered with this label and `--shared` serve under it too",
+                "short": [],
+                "long": [
+                  "shared"
+                ],
+                "hide": false,
+                "global": false,
+                "requires": [
+                  "--label"
+                ]
+              },
+              {
                 "name": "help",
                 "usage": "-h --help",
                 "help": "Print help",

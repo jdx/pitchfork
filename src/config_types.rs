@@ -2335,6 +2335,23 @@ impl std::fmt::Display for ProxyProtocol {
 }
 
 // ---------------------------------------------------------------------------
+// ProxyHostHeader
+// ---------------------------------------------------------------------------
+
+/// The `Host` header the reverse proxy sends to a daemon.
+#[derive(
+    Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyHostHeader {
+    /// `localhost:<port>`, the address the proxy connects to.
+    #[default]
+    Local,
+    /// The hostname the proxy routed the request on.
+    Routed,
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

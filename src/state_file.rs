@@ -2,6 +2,7 @@ use crate::daemon::Daemon;
 use crate::daemon_id::DaemonId;
 use crate::error::FileError;
 use crate::{Result, env};
+use miette::{IntoDiagnostic, WrapErr};
 use once_cell::sync::Lazy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -84,15 +85,24 @@ impl StateFile {
 
     pub fn read<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        if !path.exists() {
+        // Only a file that is not there means an empty state. One that cannot be
+        // read may record running daemons.
+        let failed = || format!("failed to read state file {}", path.display());
+        if !std::fs::exists(path)
+            .into_diagnostic()
+            .wrap_err_with(failed)?
+        {
             return Ok(Self::new(path.to_path_buf()));
         }
         let canonical_path = normalized_lock_path(path);
         let _lock = xx::fslock::get(&canonical_path, false)?;
-        let raw = xx::file::read_to_string(path).unwrap_or_else(|e| {
-            warn!("Error reading state file {path:?}: {e}");
-            String::new()
-        });
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::new(path.to_path_buf()));
+            }
+            Err(e) => return Err(e).into_diagnostic().wrap_err_with(failed),
+        };
 
         // Try to parse directly (new format with qualified IDs)
         match toml::from_str::<Self>(&raw) {
@@ -666,6 +676,16 @@ fn normalized_lock_path(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::daemon_status::DaemonStatus;
+
+    #[test]
+    fn an_unreadable_state_file_is_not_an_empty_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A directory exists but cannot be read as a file, for any user.
+        let path = tmp.path().join("state.toml");
+        std::fs::create_dir(&path).unwrap();
+        assert!(StateFile::read(&path).is_err());
+        assert!(StateFile::read(tmp.path().join("absent.toml")).is_ok());
+    }
 
     #[test]
     fn program_status_survives_exit_only_when_finished() {

@@ -413,6 +413,10 @@
             "string",
             "null"
           ]
+        },
+        "shared": {
+          "description": "Whether other directories whose registrations also set this may serve\nunder the same `label`.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -685,6 +689,17 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "proxy_host_header": {
+          "description": "`Host` header the proxy sends to this daemon.\n\n- `local` (default): `localhost:<port>`, the address the proxy\n  connects to. The requested hostname is in `X-Forwarded-Host`.\n- `routed`: the hostname the proxy routed the request on, for apps\n  that only read `Host`. A slug's `public_url` takes precedence. No\n  effect with `proxy_protocol = \"h2c\"` or `proxy_tls = \"passthrough\"`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProxyHostHeader"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "proxy_idle_timeout": {
@@ -1020,6 +1035,21 @@
         },
         {
           "type": "string"
+        }
+      ]
+    },
+    "ProxyHostHeader": {
+      "description": "The `Host` header the reverse proxy sends to a daemon.",
+      "oneOf": [
+        {
+          "description": "`localhost:<port>`, the address the proxy connects to.",
+          "type": "string",
+          "const": "local"
+        },
+        {
+          "description": "The hostname the proxy routed the request on.",
+          "type": "string",
+          "const": "routed"
         }
       ]
     },

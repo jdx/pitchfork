@@ -19,8 +19,16 @@ pub struct Entry {
     pub config: Vec<PathBuf>,
     /// Hostname label the registration names for the project, if any.
     pub label: Option<String>,
+    /// Whether other directories may serve under the same label.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     pub source: &'static str,
 }
+
+/// Registered labels and their `shared` flags, by primary checkout and then by
+/// the directory they name relative to the checkout root (empty for the root
+/// itself).
+pub type LabelIndex = std::collections::HashMap<PathBuf, BTreeMap<PathBuf, (String, bool)>>;
 
 #[derive(Default)]
 struct Cache {
@@ -32,10 +40,6 @@ struct Cache {
     /// `entries` on first use so a hostname lookup never walks the filesystem.
     label_index: Option<(std::time::Instant, LabelIndex)>,
 }
-
-/// Registered labels by primary checkout, then by the directory they name
-/// relative to the checkout root (empty for the root itself).
-type LabelIndex = std::collections::HashMap<PathBuf, BTreeMap<PathBuf, String>>;
 static CACHE: Lazy<Mutex<Cache>> = Lazy::new(|| Mutex::new(Cache::default()));
 
 /// Canonicalize existing paths and normalize missing paths for unregistering.
@@ -87,6 +91,28 @@ pub fn namespace_has_running_daemon(namespace: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the supervisor may still start a process for a daemon that has none
+/// right now: between the two processes of a restart, or waiting to retry.
+fn is_pending(daemon: &crate::daemon::Daemon) -> bool {
+    daemon.status.is_restarting()
+        || daemon.status.is_waiting()
+        || (daemon.status.is_errored() && daemon.retry_count < daemon.retry.count())
+}
+
+/// Whether a daemon in `namespace` has a process or may still be given one.
+/// Both come from one read: a restart written between two reads would pass both.
+fn namespace_has_live_daemon(namespace: &str) -> bool {
+    crate::state_file::StateFile::read(&*env::PITCHFORK_STATE_FILE)
+        .map(|state| {
+            state.daemons.iter().any(|(id, d)| {
+                // A disabled daemon is not retried.
+                (d.pid.is_some() || (is_pending(d) && !state.disabled.contains(id)))
+                    && id.namespace() == namespace
+            })
+        })
+        .unwrap_or(true)
+}
+
 pub fn resolve_path(dir: &Path, path: &str) -> PathBuf {
     let path = env::expand_tilde(path);
     normalize(&if path.is_absolute() {
@@ -121,6 +147,7 @@ fn entries_of(namespaces: IndexMap<String, NamespaceEntry>) -> Vec<Entry> {
                 dir,
                 config,
                 label: entry.label,
+                shared: entry.shared,
                 source: "registry",
             }
         })
@@ -206,6 +233,7 @@ pub fn entries() -> Vec<Entry> {
             dir,
             config,
             label: None,
+            shared: false,
             source: "env",
         });
     }
@@ -281,19 +309,62 @@ const LABEL_INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 /// runs in, which is often a worktree, and the project's hostnames must not
 /// change depending on which checkout registered first.
 pub fn label_for_checkout(primary: &Path) -> Option<String> {
-    labels_in_checkout(primary).remove(Path::new(""))
+    registration_for_checkout(primary).map(|(label, _)| label)
 }
 
 /// The hostname labels registrations name for subdirectories of the project
 /// whose primary checkout is `primary`, keyed by the path below the checkout
 /// root. A monorepo registers each of its packages this way.
 pub fn labels_below_checkout(primary: &Path) -> BTreeMap<PathBuf, String> {
-    let mut labels = labels_in_checkout(primary);
-    labels.remove(Path::new(""));
-    labels
+    with_label_index(|index| {
+        index
+            .get(&normalize(primary))
+            .into_iter()
+            .flatten()
+            .filter(|(subdir, _)| !subdir.as_os_str().is_empty())
+            .map(|(subdir, (label, _))| (subdir.clone(), label.clone()))
+            .collect()
+    })
 }
 
-fn labels_in_checkout(primary: &Path) -> BTreeMap<PathBuf, String> {
+/// Whether the registration labelling each of these projects, given as a
+/// primary checkout and a directory below it, shares `label`.
+///
+/// Every label and flag comes from one registry snapshot, so edits made while
+/// this runs cannot combine grants that never existed together.
+pub fn label_is_shared_by_all(projects: &[(&Path, &Path)], label: &str, seen: &LabelIndex) -> bool {
+    with_label_index(|index| shared_by_all(index, seen, projects, label))
+}
+
+/// Every registered label and its `shared` flag, as they stand now.
+pub fn label_snapshot() -> LabelIndex {
+    with_label_index(LabelIndex::clone)
+}
+
+fn shared_by_all(
+    index: &LabelIndex,
+    seen: &LabelIndex,
+    projects: &[(&Path, &Path)],
+    label: &str,
+) -> bool {
+    index == seen
+        && projects.iter().all(|(primary, subdir)| {
+            index
+                .get(&normalize(primary))
+                .and_then(|labels| labels.get(*subdir))
+                .is_some_and(|(registered, shared)| {
+                    *shared
+                        && crate::proxy::hostname::sanitize_label(registered).as_deref()
+                            == Some(label)
+                })
+        })
+}
+
+fn registration_for_checkout(primary: &Path) -> Option<(String, bool)> {
+    with_label_index(|index| index.get(&normalize(primary))?.get(Path::new("")).cloned())
+}
+
+fn with_label_index<T>(read: impl FnOnce(&LabelIndex) -> T) -> T {
     // Refreshes the cache, and drops the index with it, when the registry changed.
     drop(entries());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -313,10 +384,8 @@ fn labels_in_checkout(primary: &Path) -> BTreeMap<PathBuf, String> {
             label_index_of(entries, crate::proxy::hostname::detect_checkout),
         ));
     }
-    label_index
-        .as_ref()
-        .and_then(|(_, index)| index.get(&normalize(primary)).cloned())
-        .unwrap_or_default()
+    let (_, index) = label_index.as_ref().expect("the index was just built");
+    read(index)
 }
 
 /// Every registered label, keyed by the primary checkout and the directory
@@ -329,7 +398,7 @@ fn label_index_of(
     entries: &[Entry],
     checkout_of: impl Fn(&Path) -> crate::proxy::hostname::Checkout,
 ) -> LabelIndex {
-    let mut chosen: std::collections::HashMap<(PathBuf, PathBuf), (bool, &Path, &str)> =
+    let mut chosen: std::collections::HashMap<(PathBuf, PathBuf), (bool, &Path, &str, bool)> =
         Default::default();
     for entry in entries {
         let Some(label) = entry
@@ -346,7 +415,12 @@ fn label_index_of(
             continue;
         };
         let key = (checkout.primary.clone(), subdir.to_path_buf());
-        let candidate = (checkout.worktree.is_some(), entry.dir.as_path(), label);
+        let candidate = (
+            checkout.worktree.is_some(),
+            entry.dir.as_path(),
+            label,
+            entry.shared,
+        );
         match chosen.get(&key) {
             Some(best) if (best.0, best.1) <= (candidate.0, candidate.1) => {}
             _ => {
@@ -355,30 +429,48 @@ fn label_index_of(
         }
     }
     let mut index = LabelIndex::new();
-    for ((primary, subdir), (_, _, label)) in chosen {
+    for ((primary, subdir), (_, _, label, shared)) in chosen {
         index
             .entry(primary)
             .or_default()
-            .insert(subdir, label.to_string());
+            .insert(subdir, (label.to_string(), shared));
     }
     index
 }
 
+/// Whether an entry has neither an attached file nor a project config of its
+/// own, as one does after `remove` detaches its last file.
+fn names_nothing(entry: &NamespaceEntry) -> bool {
+    entry.config.is_empty()
+        && [
+            "pitchfork.toml",
+            "pitchfork.local.toml",
+            ".config/pitchfork.toml",
+            ".config/pitchfork.local.toml",
+        ]
+        .iter()
+        .all(|name| path_is_gone(&entry.dir.join(name)))
+}
+
 /// Mutate under the same locks as the other namespace and slug writers.
 ///
-/// A `label` replaces the one already recorded for the namespace; `None` leaves
-/// it alone. Returns whether anything was written.
-pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Result<bool> {
+/// A `label`, with whether it is shared, replaces the one already recorded for
+/// the namespace; `None` leaves both alone. Returns whether anything was written.
+pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<(&str, bool)>) -> Result<bool> {
     let mut editor = Editor::open()?;
     let dir = normalize(dir);
     let file = normalize(file);
     // A registration for this namespace whose directory is gone (a deleted
     // scratch project, say) must not block registering it at a new directory.
+    // Neither must one that `remove` left naming nothing when it moves up to a
+    // parent, as when several subprojects start sharing the namespace.
     let mut replaced_stale = false;
     if let Some(old) = editor.get(namespace)
         && normalize(&old.dir) != dir
-        && path_is_gone(&old.dir)
-        && !namespace_has_running_daemon(namespace)
+        && ((path_is_gone(&old.dir) && !namespace_has_running_daemon(namespace))
+            || (normalize(&old.dir).starts_with(&dir)
+                && names_nothing(old)
+                && !namespace_has_live_daemon(namespace)))
     {
         editor.remove(namespace);
         replaced_stale = true;
@@ -399,12 +491,14 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<&str>) -> Res
         dir,
         config: Vec::new(),
         label: None,
+        shared: false,
     });
     let mut changed = replaced_stale;
-    if let Some(label) = label
-        && entry.label.as_deref() != Some(label)
+    if let Some((label, shared)) = label
+        && (entry.label.as_deref() != Some(label) || entry.shared != shared)
     {
         entry.label = Some(label.to_string());
+        entry.shared = shared;
         changed = true;
     }
     if !entry.config.contains(&file) {
@@ -429,6 +523,7 @@ fn detach_file(entry: &mut NamespaceEntry, file: &Path) -> bool {
     let detached = before != entry.config.len();
     if detached && entry.config.is_empty() {
         entry.label = None;
+        entry.shared = false;
     }
     detached
 }
@@ -455,6 +550,20 @@ pub fn remove(file: &Path) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::pitchfork_toml::NamespaceEntryRaw;
+    #[test]
+    fn a_daemon_between_processes_is_pending() {
+        use crate::daemon_status::DaemonStatus;
+        let daemon = |status, retry_count| crate::daemon::Daemon {
+            status,
+            retry: crate::config_types::Retry(2),
+            retry_count,
+            ..Default::default()
+        };
+        assert!(is_pending(&daemon(DaemonStatus::Restarting, 0)));
+        assert!(is_pending(&daemon(DaemonStatus::Errored(1), 1)));
+        assert!(!is_pending(&daemon(DaemonStatus::Errored(1), 2)));
+        assert!(!is_pending(&daemon(DaemonStatus::Stopped, 0)));
+    }
     #[test]
     fn registry_paths_are_relative_to_project_and_old_entries_are_compatible() {
         let tmp = tempfile::tempdir().unwrap();
@@ -483,6 +592,7 @@ mod tests {
             dir: "/old".into(),
             config: vec![],
             label: None,
+            shared: false,
         };
         let text = toml::to_string(&raw).unwrap();
         assert!(!text.contains("config"));
@@ -500,6 +610,7 @@ mod tests {
             dir: PathBuf::from("/shop"),
             config: vec![a.clone(), b.clone()],
             label: Some("shop".into()),
+            shared: false,
         };
         assert!(!detach_file(&mut entry, Path::new("/gen/none.toml")));
         assert_eq!(entry.label.as_deref(), Some("shop"));
@@ -532,6 +643,7 @@ mod tests {
             dir: normalize(dir),
             config: vec![],
             label: label.map(String::from),
+            shared: false,
             source: "registry",
         }
     }
@@ -559,7 +671,8 @@ mod tests {
     fn pick(entries: &[Entry], primary: &Path) -> Option<String> {
         label_index_of(entries, crate::proxy::hostname::detect_checkout)
             .get(&normalize(primary))
-            .and_then(|labels| labels.get(Path::new("")).cloned())
+            .and_then(|labels| labels.get(Path::new("")))
+            .map(|(label, _)| label.clone())
     }
 
     #[test]
@@ -609,7 +722,32 @@ mod tests {
         let index = label_index_of(&entries, crate::proxy::hostname::detect_checkout);
         assert_eq!(
             index[&normalize(&repo)],
-            BTreeMap::from([(PathBuf::from("packages/web"), "web-package".to_string())])
+            BTreeMap::from([(
+                PathBuf::from("packages/web"),
+                ("web-package".to_string(), false)
+            )])
+        );
+    }
+
+    #[test]
+    fn sharing_follows_the_registration_that_names_the_label() {
+        let (_temp, repo, worktrees) = repo_with_worktrees(&["a"]);
+        let shared = |dir: &Path| Entry {
+            shared: true,
+            ..labelled(dir, Some("billing"))
+        };
+        let index = |entries: &[Entry]| {
+            label_index_of(entries, crate::proxy::hostname::detect_checkout)
+                .remove(&normalize(&repo))
+                .and_then(|mut labels| labels.remove(Path::new("")))
+        };
+        assert_eq!(
+            index(&[shared(&worktrees[0])]),
+            Some(("billing".to_string(), true))
+        );
+        assert_eq!(
+            index(&[shared(&worktrees[0]), labelled(&repo, Some("billing"))]),
+            Some(("billing".to_string(), false))
         );
     }
 
@@ -618,5 +756,23 @@ mod tests {
         let (_temp, repo, worktrees) = repo_with_worktrees(&["feature"]);
         let entries = vec![labelled(&worktrees[0], None)];
         assert_eq!(pick(&entries, &repo), None);
+    }
+
+    #[test]
+    fn shared_label_needs_the_registry_the_claimants_came_from() {
+        let entry = |shared| BTreeMap::from([(PathBuf::new(), ("billing".to_string(), shared))]);
+        let api = normalize(Path::new("/a"));
+        let web = normalize(Path::new("/b"));
+        let seen = LabelIndex::from([(api.clone(), entry(true)), (web.clone(), entry(true))]);
+        let primaries = [
+            (api.as_path(), Path::new("")),
+            (web.as_path(), Path::new("")),
+        ];
+        assert!(shared_by_all(&seen, &seen, &primaries, "billing"));
+
+        // A claimant that joined since may not be among `primaries`.
+        let mut now = seen.clone();
+        now.insert(normalize(Path::new("/c")), entry(false));
+        assert!(!shared_by_all(&now, &seen, &primaries, "billing"));
     }
 }

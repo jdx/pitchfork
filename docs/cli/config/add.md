@@ -15,4 +15,5 @@ The registration is stored in `registry.toml` in the user config directory.
 - **`--dir <DIR>`**
 - **`--namespace <NAMESPACE>`**
 - **`--label <LABEL>`** — Hostname label for the project, when the namespace is only an identifier
+- **`--shared`** — Let other directories registered with this label and `--shared` serve under it too
 - **`-h --help`** — Print help

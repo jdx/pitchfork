@@ -106,6 +106,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::config_types::ProxyHostHeader;
 use crate::daemon_id::DaemonId;
 use crate::pitchfork_toml::{ProxyProtocol, ProxyTlsMode};
 use crate::proxy::activity::{ACTIVITY, ActivityGuard, GuardedBody};
@@ -137,6 +138,8 @@ pub struct ProxyTlsRoute {
     pub mode: ProxyTlsMode,
     /// The HTTP version spoken to the daemon.
     pub protocol: ProxyProtocol,
+    /// The `Host` header sent to the daemon.
+    pub host_header: ProxyHostHeader,
     /// The daemon port this hostname maps to. `None` means the first port,
     /// which is what a single-port daemon always wants.
     pub port: Option<u16>,
@@ -153,6 +156,9 @@ pub struct CachedSlugEntry {
     pub daemon_name: String,
     /// Project directory for this slug (needed for auto-start).
     pub dir: std::path::PathBuf,
+    /// Set for an automatic hostname, which names one checkout: auto-start
+    /// then refuses a definition that reloading found somewhere else.
+    pub own_definition_only: bool,
     /// Worktrees (git) / workspaces (jj) discovered under this slug's project directory.
     pub worktrees: Vec<crate::proxy::worktree::WorktreeEntry>,
     /// Sanitized worktree prefixes (ASCII-lowercased) that were discovered but
@@ -340,6 +346,7 @@ pub(crate) fn read_proxy_tls_route(
     Ok(pt.daemons.get(&id).map(|cfg| ProxyTlsRoute {
         mode: cfg.proxy_tls.unwrap_or_default(),
         protocol: cfg.proxy_protocol.unwrap_or_default(),
+        host_header: cfg.proxy_host_header.unwrap_or_default(),
         port: cfg.effective_proxy_tls_port(),
     }))
 }
@@ -469,6 +476,7 @@ fn build_slug_entries(
                 namespace: ns,
                 daemon_name,
                 dir,
+                own_definition_only: false,
                 worktrees,
                 rejected_worktree_prefixes,
                 tls,
@@ -678,6 +686,10 @@ fn match_worktree_prefix<'a>(cached: &'a CachedSlugEntry, prefix: &str) -> Prefi
 /// daemon's port list, and the daemon behind a worktree hostname is a different
 /// process with its own ports, so the hostname falls back to that daemon's own
 /// first port rather than to a number chosen for another checkout.
+///
+/// `proxy_host_header` is not inherited either. It is each daemon's own opt-in
+/// to a `Host` other than `localhost`, so without the worktree's config the
+/// daemon gets the default.
 fn worktree_route(cached: &CachedSlugEntry, sanitized_branch: &str) -> ProxyTlsRoute {
     cached
         .worktree_tls
@@ -686,6 +698,7 @@ fn worktree_route(cached: &CachedSlugEntry, sanitized_branch: &str) -> ProxyTlsR
         .unwrap_or(ProxyTlsRoute {
             mode: cached.tls.mode,
             protocol: cached.tls.protocol,
+            host_header: ProxyHostHeader::Local,
             port: None,
         })
 }
@@ -738,7 +751,7 @@ enum ResolveResult {
     ///
     /// The guard records the forwarded work as the daemon's activity, and has
     /// to be held for as long as that work lasts.
-    Ready(u16, Option<ActivityGuard>, ProxyProtocol),
+    Ready(u16, Option<ActivityGuard>, ProxyTlsRoute),
     /// Daemon is currently starting (auto-start in progress or just triggered).
     Starting { slug: String },
     /// No matching slug or daemon found.
@@ -752,6 +765,8 @@ enum ResolveResult {
         /// The checkout the hostname resolved to, which is what maps the page
         /// back to its URL in the web UI: hostname labels are sanitized and can
         /// be overridden, so they are not the names those URLs use.
+        /// `None` when several directories share the label, since the web UI
+        /// has a page for each and none for them together.
         dir: Option<std::path::PathBuf>,
     },
     /// The hostname named a project or daemon that does not exist.
@@ -2969,6 +2984,34 @@ fn entry_public_url(
         .flatten()
 }
 
+/// The `Host` header for a daemon that is not sent `localhost:<port>`.
+///
+/// A slug with a public URL keeps that URL's host, so the backend sees the
+/// address the user browses. Otherwise a daemon with `proxy_host_header =
+/// "routed"` gets the hostname it was routed on, with the request's port when
+/// it is numeric and nothing else of what the client wrote.
+///
+/// An h2c backend gets neither: HTTP/2 carries `:authority` in the request URI,
+/// which the client also dials, so it stays local there.
+fn upstream_host_header(
+    route: &ProxyTlsRoute,
+    public_url: Option<&crate::proxy::public_url::PublicUrl>,
+    host: &str,
+    raw_host: &str,
+) -> Option<HeaderValue> {
+    if route.protocol.is_h2c() {
+        return None;
+    }
+    let authority = match public_url {
+        Some(public) => public.authority.clone(),
+        None if route.host_header == ProxyHostHeader::Routed => {
+            format!("{host}{}", host_port_suffix(raw_host))
+        }
+        None => return None,
+    };
+    HeaderValue::from_str(&authority).ok()
+}
+
 /// Main proxy request handler.
 ///
 /// Parses the `Host` header, resolves the target daemon, and forwards the request.
@@ -3063,8 +3106,8 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
         None
     };
 
-    let (target_port, activity, protocol, public_url) = if let Some(port) = target_port {
-        (port, None, ProxyProtocol::Http1, None)
+    let (target_port, activity, route, public_url) = if let Some(port) = target_port {
+        (port, None, ProxyTlsRoute::default(), None)
     } else {
         // A passthrough hostname must never be forwarded as plain HTTP: the
         // daemon expects a TLS handshake on that port, so the request would
@@ -3077,9 +3120,7 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
         }
         let (resolved, public_url) = resolve_target_with_public_url(&host, &state.tld).await;
         match resolved {
-            ResolveResult::Ready(port, activity, protocol) => {
-                (port, activity, protocol, public_url)
-            }
+            ResolveResult::Ready(port, activity, route) => (port, activity, route, public_url),
             ResolveResult::Starting { slug } => {
                 return starting_html_response(&slug, &raw_host);
             }
@@ -3115,6 +3156,7 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
                 return page_placeholder_response(
                     &project,
                     worktree.as_deref(),
+                    dir.is_none(),
                     &daemons,
                     &state.tld,
                     &host_port_suffix(&raw_host),
@@ -3178,7 +3220,7 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
         }
     };
 
-    let h2c = protocol.is_h2c();
+    let h2c = route.protocol.is_h2c();
     if h2c && req.headers().contains_key(axum::http::header::UPGRADE) {
         return error_response(
             StatusCode::NOT_IMPLEMENTED,
@@ -3212,19 +3254,14 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
         }
     }
 
-    // Update the request URI and Host header. A slug with a public URL keeps
-    // that URL's host, so the backend sees the address the user browses. An
-    // h2c backend is the exception for `Host`: HTTP/2 carries `:authority` in
-    // the request URI, which the client also dials, so it stays local there.
+    // Update the request URI and Host header. The URI always names the local
+    // address the proxy connects to.
     *req.uri_mut() = forward_uri;
-    let host_value = match &public_url {
-        Some(public) if !h2c => HeaderValue::from_str(&public.authority).ok(),
-        _ => None,
-    }
-    .unwrap_or_else(|| {
-        HeaderValue::from_str(&format!("localhost:{target_port}"))
-            .unwrap_or_else(|_| HeaderValue::from_static("localhost"))
-    });
+    let host_value = upstream_host_header(&route, public_url.as_ref(), &host, &raw_host)
+        .unwrap_or_else(|| {
+            HeaderValue::from_str(&format!("localhost:{target_port}"))
+                .unwrap_or_else(|_| HeaderValue::from_static("localhost"))
+        });
     req.headers_mut().insert(HOST, host_value);
 
     // Inject X-Forwarded-* headers
@@ -3495,9 +3532,7 @@ async fn resolve_with_context(ctx: RouteContext) -> ResolveResult {
         // namespace to narrow by, the first match is used — as before.
         [(id, d), ..] => match select_daemon_port(&ctx.route, d) {
             Some(port) => match begin_running(id, deadline).await {
-                Running::Yes(activity) => {
-                    ResolveResult::Ready(port, Some(activity), ctx.route.protocol)
-                }
+                Running::Yes(activity) => ResolveResult::Ready(port, Some(activity), ctx.route),
                 Running::Stopping => ResolveResult::Starting {
                     slug: ctx.cached.slug.clone(),
                 },
@@ -3923,6 +3958,20 @@ async fn try_auto_start(
             ));
         }
     };
+    // Reloading fills an ID the checkout no longer defines from another
+    // registered project, which this hostname must not start.
+    if cached.own_definition_only
+        && !pt.daemons[&daemon_id]
+            .path
+            .as_deref()
+            .is_some_and(|path| crate::proxy::hostname::definition_serves_dir(path, &config_dir))
+    {
+        log::debug!(
+            "Auto-start: {} no longer defines daemon {daemon_id}",
+            config_dir.display()
+        );
+        return ResolveResult::NotFound;
+    }
     // The daemon's own `proxy_auto_start` overrides the global setting.
     let enabled = pt.daemons[&daemon_id]
         .proxy_auto_start
@@ -4175,7 +4224,7 @@ async fn wait_for_active_port(
                     return match ACTIVITY.begin(daemon_id) {
                         Some(activity) => {
                             log::info!("Auto-start: daemon {daemon_id} is ready on port {port}");
-                            ResolveResult::Ready(port, Some(activity), route.protocol)
+                            ResolveResult::Ready(port, Some(activity), *route)
                         }
                         None => ResolveResult::Starting {
                             slug: slug.to_string(),
@@ -4271,6 +4320,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
             ref daemon,
             proxy_tls,
             proxy_protocol,
+            proxy_host_header,
             proxy_tls_port,
             ..
         } => {
@@ -4281,6 +4331,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
             let route = ProxyTlsRoute {
                 mode: proxy_tls.unwrap_or_default(),
                 protocol: proxy_protocol.unwrap_or_default(),
+                host_header: proxy_host_header.unwrap_or_default(),
                 port: proxy_tls_port,
             };
             // When several checkouts share this daemon's namespace — in this
@@ -4305,7 +4356,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
                 daemons: entry
                     .map(|p| p.daemon_hosts(None, &p.primary))
                     .unwrap_or_default(),
-                dir: entry.map(|p| p.dir_in(&p.primary)),
+                dir: entry.and_then(|p| p.primary.sole_dir()),
                 project,
                 worktree: None,
             }
@@ -4318,7 +4369,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
                     .zip(checkout)
                     .map(|(p, c)| p.daemon_hosts(Some(&worktree), c))
                     .unwrap_or_default(),
-                dir: entry.zip(checkout).map(|(p, c)| p.dir_in(c)),
+                dir: checkout.and_then(|c| c.sole_dir()),
                 project,
                 worktree: Some(worktree),
             }
@@ -4395,7 +4446,21 @@ async fn resolve_registry_daemon(
         };
         match begin_running(&d.id, deadline).await {
             Running::Yes(activity) => {
-                return ResolveResult::Ready(port, Some(activity), route.protocol);
+                // The checkout and port were read from this instance. One that
+                // replaced it meanwhile has to be checked in its own right.
+                let replaced = SUPERVISOR
+                    .state_file
+                    .lock()
+                    .await
+                    .daemons
+                    .get(&d.id)
+                    .is_none_or(|current| current.pid != d.pid);
+                if replaced {
+                    return ResolveResult::Starting {
+                        slug: host.to_string(),
+                    };
+                }
+                return ResolveResult::Ready(port, Some(activity), *route);
             }
             Running::Stopping => {
                 return ResolveResult::Starting {
@@ -4414,6 +4479,7 @@ async fn resolve_registry_daemon(
         // The daemon may be declared in a subdirectory of the checkout, whose
         // configuration the checkout root does not read.
         dir: config_dir.to_path_buf(),
+        own_definition_only: true,
         worktrees: vec![],
         rejected_worktree_prefixes: std::collections::HashSet::new(),
         tls: *route,
@@ -4647,6 +4713,7 @@ fn page_redirect_response(base: &str, path: &str) -> Response {
 fn page_placeholder_response(
     project: &str,
     worktree: Option<&str>,
+    shared: bool,
     daemons: &[String],
     tld: &str,
     port_suffix: &str,
@@ -4678,6 +4745,12 @@ fn page_placeholder_response(
     // proxy knows, including ones known only from a slug or the state file. The
     // two cases need different advice.
     let explanation = match web_url {
+        Some(url) if shared => format!(
+            "<p>Several directories share this {page}'s address. The web UI has a page for \
+             each of them: <a href=\"{url}/projects\">open the project list</a>.</p>",
+            url = escape_html(url),
+        ),
+        _ if shared => format!("<p>Several directories share this {page}'s address.</p>"),
         Some(url) => format!(
             "<p>This address is reserved for the {page} page, which the web UI serves.              No registered project covers this checkout, so it has no page yet: add its              directory under <code>[namespaces]</code> in your user config, or run              <code>pitchfork proxy add</code> from it.              <a href=\"{url}/projects\">Open the project list</a>.</p>",
             url = escape_html(url),
@@ -5335,7 +5408,7 @@ mod tests {
             String::from_utf8(bytes.to_vec()).unwrap()
         }
 
-        let disabled = page_placeholder_response("shop", None, &[], "localhost", "", None);
+        let disabled = page_placeholder_response("shop", None, false, &[], "localhost", "", None);
         assert_eq!(disabled.status(), StatusCode::OK);
         let disabled = body_of(disabled).await;
         assert!(disabled.contains("auto_start"), "{disabled}");
@@ -5344,6 +5417,7 @@ mod tests {
         let running = page_placeholder_response(
             "shop",
             Some("feature-a"),
+            false,
             &[],
             "localhost",
             "",
@@ -5470,6 +5544,7 @@ mod tests {
             namespace: None,
             daemon_name: name.to_string(),
             dir: std::path::PathBuf::from(format!("/tmp/{name}")),
+            own_definition_only: false,
             worktrees: vec![],
             rejected_worktree_prefixes: std::collections::HashSet::new(),
             tls: ProxyTlsRoute::default(),
@@ -5515,6 +5590,7 @@ mod tests {
             let route = ProxyTlsRoute {
                 mode,
                 protocol: Default::default(),
+                host_header: ProxyHostHeader::Local,
                 port: None,
             };
 
@@ -5544,6 +5620,7 @@ mod tests {
     fn test_select_daemon_port_passthrough_prefers_declared_first_port() {
         let route = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: None,
         };
@@ -5574,6 +5651,7 @@ mod tests {
     fn test_select_daemon_port_honors_configured_port() {
         let route = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(9443),
         };
@@ -5588,6 +5666,7 @@ mod tests {
     fn test_select_daemon_port_follows_auto_bump() {
         let route = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(9443),
         };
@@ -5602,6 +5681,7 @@ mod tests {
     fn test_select_daemon_port_skips_a_configured_port_resolved_to_zero() {
         let route = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(9443),
         };
@@ -5623,6 +5703,7 @@ mod tests {
     fn test_select_daemon_port_refuses_a_port_the_daemon_never_bound() {
         let route = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(9443),
         };
@@ -5641,6 +5722,7 @@ mod tests {
     fn test_select_daemon_port_honors_configured_port_when_terminating() {
         let route = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Terminate,
             port: Some(9080),
         };
@@ -5659,7 +5741,7 @@ mod tests {
         std::fs::write(
             dir.path().join("pitchfork.toml"),
             "[daemons.grpc]\nrun = \"serve\"\nport = 50051\nproxy_protocol = \"h2c\"\n\n\
-             [daemons.web]\nrun = \"serve\"\nport = 3000\n",
+             [daemons.web]\nrun = \"serve\"\nport = 3000\nproxy_host_header = \"routed\"\n",
         )
         .unwrap();
         let ns = crate::pitchfork_toml::PitchforkToml::namespace_for_dir(dir.path()).unwrap();
@@ -5671,6 +5753,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(web.protocol, ProxyProtocol::Http1);
+        assert_eq!(grpc.host_header, ProxyHostHeader::Local);
+        assert_eq!(web.host_header, ProxyHostHeader::Routed);
     }
 
     /// The h2c client reaches a daemon that only speaks HTTP/2, given a request
@@ -5705,6 +5789,53 @@ mod tests {
         assert_eq!(resp.version(), axum::http::Version::HTTP_2);
         let collected = resp.into_body().collect().await.unwrap();
         assert_eq!(collected.to_bytes(), "ok");
+    }
+
+    #[test]
+    fn test_unknown_worktree_does_not_inherit_the_host_header() {
+        let mut cached = make_entry("api");
+        cached.tls.protocol = ProxyProtocol::H2c;
+        cached.tls.host_header = ProxyHostHeader::Routed;
+        let route = worktree_route(&cached, "fix-1");
+        assert_eq!(route.protocol, ProxyProtocol::H2c);
+        assert_eq!(route.host_header, ProxyHostHeader::Local);
+    }
+
+    #[test]
+    fn test_upstream_host_header() {
+        let local = ProxyTlsRoute::default();
+        let routed = ProxyTlsRoute {
+            host_header: ProxyHostHeader::Routed,
+            ..local
+        };
+        let host = |route: &ProxyTlsRoute, public, raw_host| {
+            upstream_host_header(route, public, "t.api.localhost", raw_host)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(host(&local, None, "t.api.localhost:8443"), None);
+        assert_eq!(
+            host(&routed, None, "t.api.localhost:8443").as_deref(),
+            Some("t.api.localhost:8443")
+        );
+        assert_eq!(
+            host(&routed, None, "t.api.localhost").as_deref(),
+            Some("t.api.localhost")
+        );
+        // Only a numeric port is carried over from the client.
+        assert_eq!(
+            host(&routed, None, "t.api.localhost:1@evil.example").as_deref(),
+            Some("t.api.localhost")
+        );
+        let public = crate::proxy::public_url::PublicUrl::parse("https://dev.example.com").unwrap();
+        assert_eq!(
+            host(&routed, Some(&public), "api.localhost").as_deref(),
+            Some("dev.example.com")
+        );
+        let h2c = ProxyTlsRoute {
+            protocol: ProxyProtocol::H2c,
+            ..routed
+        };
+        assert_eq!(host(&h2c, Some(&public), "api.localhost"), None);
     }
 
     /// A directory that says nothing about the daemon reads as no route at
@@ -5756,6 +5887,7 @@ mod tests {
 
         let known = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(8443),
         };
@@ -5777,6 +5909,7 @@ mod tests {
     fn test_known_route_requires_the_same_target() {
         let known = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(8443),
         };
@@ -5813,6 +5946,7 @@ mod tests {
         let mut entry = make_entry("spliced");
         entry.tls = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(8443),
         };
@@ -5825,6 +5959,7 @@ mod tests {
             "feature-known".to_string(),
             ProxyTlsRoute {
                 protocol: Default::default(),
+                host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Terminate,
                 port: None,
             },
@@ -5853,6 +5988,7 @@ mod tests {
             worktree_route(cached, "feature-unknown"),
             ProxyTlsRoute {
                 protocol: Default::default(),
+                host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Passthrough,
                 port: None,
             }
@@ -5862,6 +5998,7 @@ mod tests {
             worktree_route(cached, "feature-known"),
             ProxyTlsRoute {
                 protocol: Default::default(),
+                host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Terminate,
                 port: None,
             }
@@ -5875,6 +6012,7 @@ mod tests {
         let mut entry = make_entry("myapp");
         entry.tls = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Terminate,
             port: None,
         };
@@ -5886,6 +6024,7 @@ mod tests {
             "feature-b".to_string(),
             ProxyTlsRoute {
                 protocol: Default::default(),
+                host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Passthrough,
                 port: Some(9443),
             },
@@ -6148,6 +6287,7 @@ mod tests {
         let mut spliced = make_entry("spliced");
         spliced.tls = ProxyTlsRoute {
             protocol: Default::default(),
+            host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(8443),
         };
@@ -6159,6 +6299,7 @@ mod tests {
             "feature-b".to_string(),
             ProxyTlsRoute {
                 protocol: Default::default(),
+                host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Terminate,
                 port: None,
             },

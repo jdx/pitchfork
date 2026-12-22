@@ -702,6 +702,56 @@ EOF
   kill_port "$daemon_port"
 }
 
+@test "subdirectories and another directory can share one label" {
+  local project="$TEST_TEMP_DIR/mono" other="$TEST_TEMP_DIR/elsewhere" gen="$TEST_TEMP_DIR/gen-mono"
+  local url_script proxy_port app dir
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
+  proxy_port=$(free_port)
+
+  mkdir -p "$project/apps/api" "$project/apps/web" "$other" "$gen"
+  git init -q "$project"
+
+  local -A ports=([api]="$(free_port)" [web]="$(free_port)" [jobs]="$(free_port)")
+  local -A dirs=([api]="$project/apps/api" [web]="$project/apps/web" [jobs]="$other")
+  for app in api web jobs; do
+    cat > "$gen/$app.toml" <<EOT
+[daemons.$app]
+run = 'python3 -u $url_script ${ports[$app]} PITCHFORK_URL'
+port = ${ports[$app]}
+ready_http = "http://127.0.0.1:${ports[$app]}/"
+EOT
+    run pitchfork config add "$gen/$app.toml" --dir "${dirs[$app]}" \
+      --namespace "shop-$app" --label shop --shared
+    assert_success
+  done
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  for app in api web jobs; do
+    dir="${dirs[$app]}"
+    cd "$dir"
+    run pitchfork start "$app"
+    assert_success
+    assert_output --partial "http://$app.shop.localhost:$proxy_port"
+  done
+  sleep 3
+
+  for app in api web jobs; do
+    run curl -s -H "Host: $app.shop.localhost" "http://127.0.0.1:$proxy_port/"
+    assert_success
+    assert_output --partial "http://$app.shop.localhost:$proxy_port"
+  done
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts | length'"
+  assert_output "0"
+
+  for app in api web jobs; do
+    run pitchfork stop "shop-$app/$app" || true
+    kill_port "${ports[$app]}"
+  done
+}
+
 # A monorepo whose apps are each registered with a label of their own.
 @test "a subdirectory registered with its own label is its own project" {
   local project="$TEST_TEMP_DIR/mono" gen="$TEST_TEMP_DIR/gen-mono"
@@ -876,6 +926,44 @@ EOF
   assert_output --partial "web — http://web.clashproj.localhost:7789 ["
   assert_output --partial "api — no hostname: a worktree has its label (see Conflicts)"
   assert_output --partial "api — http://api.api.clashproj.localhost:7789 ["
+}
+
+@test "proxy_host_header = routed sends the routed hostname as Host" {
+  if ! command -v python3 >/dev/null 2>&1; then
+    skip "python3 not available"
+  fi
+
+  local proj="$TEST_TEMP_DIR/routed-host"
+  mkdir -p "$proj"
+  cd "$proj"
+
+  local echo_script daemon_port proxy_port
+  echo_script="$(to_shell_path "$(script_path header_echo_server.py)")"
+  daemon_port=$(free_port)
+  proxy_port=$(free_port)
+
+  create_pitchfork_toml <<EOF
+[daemons.api]
+run = 'python3 -u $echo_script $daemon_port'
+port = $daemon_port
+ready_http = "http://127.0.0.1:$daemon_port/"
+proxy_host_header = "routed"
+EOF
+
+  PITCHFORK_PROXY_ENABLE=true \
+    PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost \
+    PITCHFORK_PROXY_PORT=$proxy_port \
+    pitchfork supervisor start --force >/dev/null 2>&1
+
+  run pitchfork start api
+  assert_success
+  sleep 2
+
+  run curl -s -H "Host: api.routed-host.localhost:$proxy_port" "http://127.0.0.1:$proxy_port/"
+  assert_success
+  assert_line "host=api.routed-host.localhost:$proxy_port"
+  assert_line "x-forwarded-host=api.routed-host.localhost:$proxy_port"
 }
 
 @test "a slug with a public URL forwards that URL's host, scheme and port" {
@@ -1911,6 +1999,60 @@ EOF
 
   pitchfork stop --all || true
   kill_port "$app_port"
+}
+
+@test "directories registered with a shared label serve one project" {
+  local gen="$TEST_TEMP_DIR/gen" api_port web_port proxy_port url_script
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
+  api_port=$(free_port)
+  web_port=$(free_port)
+  proxy_port=$(free_port)
+  mkdir -p "$gen" "$TEST_TEMP_DIR/billing-api" "$TEST_TEMP_DIR/billing-web"
+
+  local svc port
+  for svc in api web; do
+    port=$api_port
+    [ "$svc" = web ] && port=$web_port
+    cat > "$gen/$svc.toml" <<EOT
+[daemons.$svc]
+run = 'python3 -u $url_script $port PITCHFORK_URL'
+port = $port
+ready_http = "http://127.0.0.1:$port/"
+EOT
+    run pitchfork config add "$gen/$svc.toml" --dir "$TEST_TEMP_DIR/billing-$svc" \
+      --namespace "billing-$svc" --label billing --shared
+    assert_success
+  done
+
+  local -a proxy_env=(PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false
+    PITCHFORK_PROXY_TLD=localhost "PITCHFORK_PROXY_PORT=$proxy_port")
+  env "${proxy_env[@]}" pitchfork supervisor start --force >/dev/null 2>&1
+
+  for svc in api web; do
+    cd "$TEST_TEMP_DIR/billing-$svc"
+    run env "${proxy_env[@]}" pitchfork start "$svc"
+    assert_success
+  done
+  sleep 3
+
+  for svc in api web; do
+    run curl -s -H "Host: $svc.billing.localhost" "http://127.0.0.1:$proxy_port/"
+    assert_success
+    assert_output --partial "http://$svc.billing.localhost:$proxy_port"
+  done
+
+  # Registering one without --shared takes the label away from both.
+  run pitchfork config add "$gen/web.toml" --dir "$TEST_TEMP_DIR/billing-web" \
+    --namespace billing-web --label billing
+  assert_success
+  run env "${proxy_env[@]}" pitchfork proxy status
+  assert_success
+  assert_output --partial "claimed by two directories"
+  refute_output --partial "api.billing.localhost"
+
+  pitchfork stop --all || true
+  kill_port "$api_port"
+  kill_port "$web_port"
 }
 
 # mise registers each checkout under a generated namespace that keeps daemon IDs

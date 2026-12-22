@@ -767,6 +767,32 @@ Accepts `true` (the default), `false`, or a string label. Automatic hostnames
 require a `port`. Existing slug mappings are independent of this setting. See
 [hostnames](/guides/port-management#hostnames).
 
+### `proxy_host_header` {#proxy-host-header}
+
+The `Host` header the proxy sends to this daemon. Defaults to `"local"`.
+
+| Value | Behavior |
+|-------|----------|
+| `"local"` | `Host` is `localhost:<port>`. The requested hostname is in `X-Forwarded-Host`. |
+| `"routed"` | `Host` is the hostname the proxy routed the request on, with the request's port if it has one. |
+
+```toml
+[daemons.web]
+run = "bin/rails server -p 3000"
+port = 3000
+proxy_host_header = "routed"
+```
+
+Use `"routed"` for an app that reads only `Host`, for example to pick a tenant
+from the first label or to set a cookie domain. A request to
+`https://web.myapp.localhost:8443` then reaches the daemon with
+`Host: web.myapp.localhost:8443`, and a [wildcard](/guides/port-management#wildcard-subdomain-matching)
+or worktree subdomain keeps its own name. A dev server that checks allowed hosts
+needs these names in its list. A slug's
+[`public_url`](/guides/port-management#slug-public-url) takes precedence for the
+slug's own hostname. The setting has no effect with `proxy_protocol = "h2c"` or
+`proxy_tls = "passthrough"`.
+
 ### `proxy_protocol`
 
 The HTTP version the proxy speaks to this daemon. Defaults to `"http1"`.
