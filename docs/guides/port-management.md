@@ -573,6 +573,34 @@ for the primary checkout's registration. Registering again with a different
 `--label` replaces it; registering without `--label` keeps it. Removing the
 project's last registered file (`pitchfork config remove`) also forgets the label.
 
+#### One Label for Several Directories {#shared-labels}
+
+A system that lives in several repositories can give all of them one project
+label. Register each with the same `--label` and `--shared`:
+
+```sh
+pitchfork config add /home/user/billing-api/pitchfork.toml \
+  --dir /home/user/billing-api --namespace billing-api --label billing --shared
+pitchfork config add /home/user/billing-web/pitchfork.toml \
+  --dir /home/user/billing-web --namespace billing-web --label billing --shared
+```
+
+Their `api` and `web` daemons are then served at `api.billing.<tld>` and
+`web.billing.<tld>`. Each directory keeps its own namespace, so the daemon IDs
+stay `billing-api/api` and `billing-web/web`.
+
+- Every directory that claims the label must be registered with `--shared`. If
+  one is not, such as a second clone that only has the same directory name, the
+  label routes to none of them.
+- A daemon label that two of the directories claim routes to neither. Set
+  `proxy = "<label>"` on one of the daemons.
+- Linked worktrees with the same worktree label combine too: `api` in a `fix-1`
+  worktree of one repository and `web` in a `fix-1` worktree of the other are
+  `api.fix-1.billing.<tld>` and `web.fix-1.billing.<tld>`.
+- Directories that set `primary_label` must set the same one.
+
+`--label` without `--shared` stops sharing for that registration.
+
 Daemons defined in global configuration have no project hostname; use a
 [slug](#slugs-legacy) to route them. A linked worktree of a bare git repository
 is treated as a separate project, using `<daemon>.<project>.<tld>`.

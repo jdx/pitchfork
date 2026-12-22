@@ -1855,6 +1855,60 @@ EOF
   kill_port "$app_port"
 }
 
+@test "directories registered with a shared label serve one project" {
+  local gen="$TEST_TEMP_DIR/gen" api_port web_port proxy_port url_script
+  url_script="$(to_shell_path "$(script_path echo_env_server.py)")"
+  api_port=$(free_port)
+  web_port=$(free_port)
+  proxy_port=$(free_port)
+  mkdir -p "$gen" "$TEST_TEMP_DIR/billing-api" "$TEST_TEMP_DIR/billing-web"
+
+  local svc port
+  for svc in api web; do
+    port=$api_port
+    [ "$svc" = web ] && port=$web_port
+    cat > "$gen/$svc.toml" <<EOT
+[daemons.$svc]
+run = 'python3 -u $url_script $port PITCHFORK_URL'
+port = $port
+ready_http = "http://127.0.0.1:$port/"
+EOT
+    run pitchfork config add "$gen/$svc.toml" --dir "$TEST_TEMP_DIR/billing-$svc" \
+      --namespace "billing-$svc" --label billing --shared
+    assert_success
+  done
+
+  local -a proxy_env=(PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false
+    PITCHFORK_PROXY_TLD=localhost "PITCHFORK_PROXY_PORT=$proxy_port")
+  env "${proxy_env[@]}" pitchfork supervisor start --force >/dev/null 2>&1
+
+  for svc in api web; do
+    cd "$TEST_TEMP_DIR/billing-$svc"
+    run env "${proxy_env[@]}" pitchfork start "$svc"
+    assert_success
+  done
+  sleep 3
+
+  for svc in api web; do
+    run curl -s -H "Host: $svc.billing.localhost" "http://127.0.0.1:$proxy_port/"
+    assert_success
+    assert_output --partial "http://$svc.billing.localhost:$proxy_port"
+  done
+
+  # Registering one without --shared takes the label away from both.
+  run pitchfork config add "$gen/web.toml" --dir "$TEST_TEMP_DIR/billing-web" \
+    --namespace billing-web --label billing
+  assert_success
+  run env "${proxy_env[@]}" pitchfork proxy status
+  assert_success
+  assert_output --partial "claimed by two directories"
+  refute_output --partial "api.billing.localhost"
+
+  pitchfork stop --all || true
+  kill_port "$api_port"
+  kill_port "$web_port"
+}
+
 # mise registers each checkout under a generated namespace that keeps daemon IDs
 # unique, and passes the hostname it advertises as --label.
 @test "registered label names the project hostname, not the generated namespace" {

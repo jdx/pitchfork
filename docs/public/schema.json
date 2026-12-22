@@ -413,6 +413,10 @@
             "string",
             "null"
           ]
+        },
+        "shared": {
+          "description": "Whether other directories whose registrations also set this may serve\nunder the same `label`.",
+          "type": "boolean"
         }
       },
       "required": [

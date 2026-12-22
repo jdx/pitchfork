@@ -35,6 +35,10 @@ struct Add {
     /// Hostname label for the project, when the namespace is only an identifier
     #[usage(long)]
     label: Option<String>,
+    /// Let other directories registered with this label and `--shared` serve
+    /// under it too
+    #[usage(long, requires = "label")]
+    shared: bool,
 }
 
 /// Detach a configuration file, including a file that no longer exists.
@@ -101,7 +105,8 @@ impl Config {
                     &toml::to_string(&value).into_diagnostic()?,
                     &dir.join("pitchfork.toml"),
                 )?;
-                extra_configs::add(&namespace, &dir, &file, args.label.as_deref())?;
+                let label = args.label.as_deref().map(|label| (label, args.shared));
+                extra_configs::add(&namespace, &dir, &file, label)?;
                 Ok(())
             }
             Some(Commands::Remove(args)) => {
