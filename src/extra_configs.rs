@@ -98,10 +98,11 @@ fn is_pending(daemon: &crate::daemon::Daemon) -> bool {
 fn namespace_has_live_daemon(namespace: &str) -> bool {
     crate::state_file::StateFile::read(&*env::PITCHFORK_STATE_FILE)
         .map(|state| {
-            state
-                .daemons
-                .iter()
-                .any(|(id, d)| (d.pid.is_some() || is_pending(d)) && id.namespace() == namespace)
+            state.daemons.iter().any(|(id, d)| {
+                // A disabled daemon is not retried.
+                (d.pid.is_some() || (is_pending(d) && !state.disabled.contains(id)))
+                    && id.namespace() == namespace
+            })
         })
         .unwrap_or(true)
 }
