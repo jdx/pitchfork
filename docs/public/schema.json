@@ -687,6 +687,17 @@
             "null"
           ]
         },
+        "proxy_host_header": {
+          "description": "`Host` header the proxy sends to this daemon.\n\n- `local` (default): `localhost:<port>`, the address the proxy\n  connects to. The requested hostname is in `X-Forwarded-Host`.\n- `routed`: the hostname the proxy routed the request on, for apps\n  that only read `Host`. A slug's `public_url` takes precedence. No\n  effect with `proxy_protocol = \"h2c\"` or `proxy_tls = \"passthrough\"`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProxyHostHeader"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "proxy_idle_timeout": {
           "description": "Idle timeout when the proxy auto-starts this daemon, for example `\"15m\"`.\nAccepts a duration string or `false`; `\"0\"` also disables idle shutdown.\n\nWhen omitted, a daemon started through its URL uses\n`settings.proxy.idle_timeout`; a dependency inherits the requested\ndaemon's timeout. An explicit `false` exempts this daemon in either case.\n\nThe timeout is recorded at startup. Explicitly started daemons are\nexempt; live dependents, active proxy connections, and tracked shell\nsessions prevent idle shutdown.",
           "anyOf": [
@@ -1020,6 +1031,21 @@
         },
         {
           "type": "string"
+        }
+      ]
+    },
+    "ProxyHostHeader": {
+      "description": "The `Host` header the reverse proxy sends to a daemon.",
+      "oneOf": [
+        {
+          "description": "`localhost:<port>`, the address the proxy connects to.",
+          "type": "string",
+          "const": "local"
+        },
+        {
+          "description": "The hostname the proxy routed the request on.",
+          "type": "string",
+          "const": "routed"
         }
       ]
     },

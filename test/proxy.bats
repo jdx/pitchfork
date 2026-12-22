@@ -782,6 +782,44 @@ EOF
   assert_output --partial "api — http://api.api.clashproj.localhost:7789 ["
 }
 
+@test "proxy_host_header = routed sends the routed hostname as Host" {
+  if ! command -v python3 >/dev/null 2>&1; then
+    skip "python3 not available"
+  fi
+
+  local proj="$TEST_TEMP_DIR/routed-host"
+  mkdir -p "$proj"
+  cd "$proj"
+
+  local echo_script daemon_port proxy_port
+  echo_script="$(to_shell_path "$(script_path header_echo_server.py)")"
+  daemon_port=$(free_port)
+  proxy_port=$(free_port)
+
+  create_pitchfork_toml <<EOF
+[daemons.api]
+run = 'python3 -u $echo_script $daemon_port'
+port = $daemon_port
+ready_http = "http://127.0.0.1:$daemon_port/"
+proxy_host_header = "routed"
+EOF
+
+  PITCHFORK_PROXY_ENABLE=true \
+    PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost \
+    PITCHFORK_PROXY_PORT=$proxy_port \
+    pitchfork supervisor start --force >/dev/null 2>&1
+
+  run pitchfork start api
+  assert_success
+  sleep 2
+
+  run curl -s -H "Host: api.routed-host.localhost:$proxy_port" "http://127.0.0.1:$proxy_port/"
+  assert_success
+  assert_line "host=api.routed-host.localhost:$proxy_port"
+  assert_line "x-forwarded-host=api.routed-host.localhost:$proxy_port"
+}
+
 @test "a slug with a public URL forwards that URL's host, scheme and port" {
   local proj="$TEST_TEMP_DIR/slug-public"
   mkdir -p "$proj"
