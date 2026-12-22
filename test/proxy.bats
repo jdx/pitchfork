@@ -756,6 +756,37 @@ EOT
   done
 }
 
+@test "an empty checkout root does not contest a subdirectory's label" {
+  local project="$TEST_TEMP_DIR/mono" gen="$TEST_TEMP_DIR/gen-mono"
+  local proxy_port
+  proxy_port=$(free_port)
+
+  mkdir -p "$project/apps/a/tools" "$gen"
+  cd "$project"
+  git init -q .
+
+  printf '[daemons.web]\nrun = "sleep 60"\nport = %s\n' "$(free_port)" >"$gen/a.toml"
+  printf '[daemons.api]\nrun = "sleep 60"\nport = %s\n' "$(free_port)" >"$gen/tools.toml"
+  run pitchfork config add "$gen/a.toml" --dir "$project/apps/a" --namespace a --label a
+  assert_success
+  # The same label as the checkout root, which has no daemon of its own.
+  run pitchfork config add "$gen/tools.toml" --dir "$project/apps/a/tools" \
+    --namespace tools --label mono
+  assert_success
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  cd "$project/apps/a/tools"
+  run pitchfork start api
+  assert_success
+  assert_output --partial "http://api.mono.localhost:$proxy_port"
+  run bash -c "pitchfork proxy status --json 2>/dev/null | jq -r '.conflicts | length'"
+  assert_output "0"
+  run pitchfork stop tools/api
+}
+
 @test "worktree_label from a registered external config renames the hostname" {
   local project="$TEST_TEMP_DIR/labelproj"
   local generated="$TEST_TEMP_DIR/generated-label"

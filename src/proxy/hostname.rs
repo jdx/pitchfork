@@ -520,7 +520,15 @@ pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Opti
         .filter(|p| p.primary == checkout.primary && below_root.starts_with(&p.subdir))
         .max_by_key(|p| p.subdir.components().count())?;
     // A label two projects claim routes to neither, so neither advertises it.
-    if projects.iter().filter(|p| p.label == root.label).count() > 1 {
+    // A project with no daemon to route claims nothing.
+    let claimants: Vec<_> = projects.iter().filter(|p| p.label == root.label).collect();
+    if claimants.len() > 1
+        && claimants
+            .iter()
+            .filter(|p| project_hosts_for(p).has_daemons())
+            .count()
+            > 1
+    {
         return None;
     }
     let project = project_hosts_for(root);
@@ -941,6 +949,11 @@ pub struct ProjectHosts {
 }
 
 impl ProjectHosts {
+    fn has_daemons(&self) -> bool {
+        self.checkouts()
+            .any(|c| !c.daemons.is_empty() || !c.shadowed.is_empty())
+    }
+
     /// The directory of this project in one of its checkouts.
     pub fn dir_in(&self, checkout: &CheckoutHosts) -> PathBuf {
         join_subdir(&checkout.dir, &self.subdir)
@@ -1506,6 +1519,15 @@ impl HostRegistry {
         let mut colliding: Vec<String> = Vec::new();
         for root in known_projects(dirs) {
             let label = root.label.clone();
+            let worktrees = worktree_dirs(&root.primary);
+            let (project, errors) = build_project_hosts(&root, &worktrees);
+            registry.errors.extend(errors);
+            // A directory with no routable daemon anywhere in it is not a
+            // project worth a hostname; an ad-hoc daemon's working directory
+            // would otherwise become an empty one.
+            if !project.has_daemons() {
+                continue;
+            }
             if let Some(existing) = registry.projects.get(&label) {
                 let existing_dir = existing.dir_in(&existing.primary);
                 // A subdirectory is only a project because it was registered.
@@ -1526,18 +1548,6 @@ impl HostRegistry {
                 continue;
             }
 
-            let worktrees = worktree_dirs(&root.primary);
-            let (project, errors) = build_project_hosts(&root, &worktrees);
-            registry.errors.extend(errors);
-            // A directory with no routable daemon anywhere in it is not a
-            // project worth a hostname; an ad-hoc daemon's working directory
-            // would otherwise become an empty one.
-            if project
-                .checkouts()
-                .all(|c| c.daemons.is_empty() && c.shadowed.is_empty())
-            {
-                continue;
-            }
             registry.projects.insert(label, project);
         }
         for label in colliding {
