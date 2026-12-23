@@ -11,6 +11,9 @@ using pitchfork. Say what you were trying to do, what you ran, the relevant
 config, and what happened. Reports found by reading the source or by having an
 agent search the code will be closed.
 
+Comment on someone else's report only if you hit it too and have something new.
+Otherwise, 👍 it.
+
 Pitchfork welcomes focused fixes and improvements. For a non-obvious change,
 discuss the direction first in [GitHub Discussions](https://github.com/jdx/pitchfork/discussions)
 or [Discord](https://discord.gg/UBa7pJUN7Z). The project has a specific scope;
