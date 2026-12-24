@@ -79,7 +79,12 @@ impl Guard {
             Method::GET | Method::HEAD | Method::OPTIONS
         );
         if !safe && self.is_cross_origin(headers, host) {
-            return Some("Request from another origin refused.".to_string());
+            return Some(
+                "Request from another origin refused. If this is the web UI behind a proxy, \
+                 add its address as the browser shows it, port included, to \
+                 web.allowed_hosts and restart the supervisor."
+                    .to_string(),
+            );
         }
         None
     }
@@ -109,7 +114,10 @@ impl Guard {
         };
         // A page can only add X-Forwarded-Host to a request to another origin
         // after a CORS preflight, which this server never grants.
-        let forwarded = header_str(headers, "x-forwarded-host");
+        // Each proxy appends to it, so the browser's destination comes first.
+        let forwarded = header_str(headers, "x-forwarded-host")
+            .and_then(|hosts| hosts.split(',').next())
+            .map(str::trim);
         // Browsers leave the scheme's default port out of an Origin.
         let default_port = if scheme == "https" { ":443" } else { ":80" };
         let is_origin = |h: &str| {
@@ -120,6 +128,11 @@ impl Guard {
         // A proxy that names the original host may serve another scheme.
         if forwarded.is_some_and(is_origin) {
             return false;
+        }
+        // It names the destination, so what the proxy put in `Host` cannot make
+        // a page under another name the same origin. The port may be missing.
+        if forwarded.is_some_and(|f| hostname(f) != hostname(authority)) {
+            return true;
         }
         if self.0.https && scheme != "https" {
             return true;
@@ -356,6 +369,36 @@ mod tests {
                 ("origin", "http://pitchfork.test"),
             ]
         ));
+    }
+
+    #[test]
+    fn forwarded_host_decides_over_the_rewritten_host() {
+        let guard = Guard::new("", true, false, "ui.test:8080");
+        let post = |headers: &[(&str, &str)]| allowed(&guard, Method::POST, headers);
+        let rewritten = ("host", "localhost:3120");
+        // A page at the address the proxy connects to is not the web UI's.
+        assert!(!post(&[
+            rewritten,
+            ("x-forwarded-host", "ui.test:8080"),
+            ("origin", "http://localhost:3120"),
+        ]));
+        for forwarded in ["ui.test:8080", "ui.test:8080, inner.test"] {
+            assert!(post(&[
+                rewritten,
+                ("x-forwarded-host", forwarded),
+                ("origin", "http://ui.test:8080"),
+            ]));
+        }
+        // nginx's `X-Forwarded-Host $host` drops the port, `Host` keeps it.
+        let headers = |origin| {
+            [
+                ("host", "ui.test:8080"),
+                ("x-forwarded-host", "ui.test"),
+                ("origin", origin),
+            ]
+        };
+        assert!(post(&headers("http://ui.test:8080")));
+        assert!(!post(&headers("http://ui.test:9090")));
     }
 
     #[test]
