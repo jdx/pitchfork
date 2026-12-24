@@ -1055,6 +1055,23 @@ How often the TUI checks for keyboard input and other events. This affects input
 
 Most users won't need to change this. Lower values make the UI more responsive but use more CPU.
 
+## `web.allowed_hosts`
+
+- **Type:** `string`
+- **Set with:** `PITCHFORK_WEB_ALLOWED_HOSTS`
+
+Extra hostnames the web UI and API answer to, separated by commas
+
+A listener on loopback answers to `localhost`, names under `.localhost` and IP addresses. Add the name here when a reverse proxy passes the original `Host` header through. Requests that carry a valid `X-Pitchfork-Token` are accepted under any name.
+
+A listener on a non-loopback address answers to every name unless this is set.
+
+**Example:**
+```toml
+[settings.web]
+allowed_hosts = "pitchfork.example.com"
+```
+
 ## `web.auto_start`
 
 - **Type:** `bool`

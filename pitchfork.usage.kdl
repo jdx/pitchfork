@@ -1756,6 +1756,9 @@ config {
     prop "tui.dark_theme" type="string" default="" help="Theme for a dark terminal" long_help="Theme for a dark terminal\n\nUsed instead of `theme` when `theme` is `auto` and the terminal's background is dark. Same values as `theme`. Empty keeps `auto`." {
         env "PITCHFORK_TUI_DARK_THEME"
     }
+    prop "web.allowed_hosts" type="string" default="" help="Extra hostnames the web UI and API answer to, separated by commas" long_help="Extra hostnames the web UI and API answer to, separated by commas\n\nA listener on loopback answers to `localhost`, names under `.localhost` and IP addresses. Add the name here when a reverse proxy passes the original `Host` header through. Requests that carry a valid `X-Pitchfork-Token` are accepted under any name.\n\nA listener on a non-loopback address answers to every name unless this is set.\n\n**Example:**\n```toml\n[settings.web]\nallowed_hosts = \"pitchfork.example.com\"\n```" {
+        env "PITCHFORK_WEB_ALLOWED_HOSTS"
+    }
     prop "web.auto_start" type="bool" default=#false help="Automatically start web UI when supervisor starts" long_help="Automatically start web UI when supervisor starts\n\nWhen enabled, the web UI server will automatically start alongside the supervisor.\n\nBy default, this is disabled. You can also start the web UI manually with:\n```text\npitchfork supervisor start --web-port=3120\n```" {
         env "PITCHFORK_WEB_AUTO_START"
     }

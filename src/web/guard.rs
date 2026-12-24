@@ -1,0 +1,277 @@
+//! Checks which hostnames and origins the web UI and API answer to.
+//!
+//! - The `Host` must be a name for this machine, or one from
+//!   `web.allowed_hosts`.
+//! - A request that changes something must come from the web UI's own origin.
+//!
+//! A request with a valid API token skips both.
+
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{HeaderMap, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(super) struct Guard(Arc<Inner>);
+
+struct Inner {
+    token: String,
+    /// Extra hostnames from `web.allowed_hosts`, lowercase.
+    allowed: Vec<String>,
+    /// Whether `Host` is checked. A listener open to the network is reached by
+    /// names pitchfork cannot know, so there it is only checked once
+    /// `web.allowed_hosts` says what they are.
+    check_host: bool,
+}
+
+impl Guard {
+    pub(super) fn new(token: &str, loopback: bool, allowed_hosts: &str) -> Self {
+        let allowed: Vec<String> = allowed_hosts
+            .split(',')
+            .map(|h| hostname(h.trim()))
+            .filter(|h| !h.is_empty())
+            .collect();
+        Self(Arc::new(Inner {
+            token: token.to_string(),
+            check_host: loopback || !allowed.is_empty(),
+            allowed,
+        }))
+    }
+
+    /// Why the request is refused, or `None` to let it through.
+    fn refusal(&self, request: &Request<Body>) -> Option<String> {
+        let headers = request.headers();
+        if !self.0.token.is_empty()
+            && header_str(headers, "x-pitchfork-token") == Some(&self.0.token)
+        {
+            return None;
+        }
+
+        // HTTP/2 carries the host in the URI instead of a header.
+        let host = request
+            .uri()
+            .authority()
+            .map(|a| a.as_str())
+            .or_else(|| header_str(headers, header::HOST.as_str()));
+
+        if self.0.check_host
+            && let Some(host) = host
+            && !self.is_allowed_host(host)
+        {
+            return Some(format!(
+                "Host '{}' is not allowed. To use the web UI under this name, add it to \
+                 web.allowed_hosts and restart the supervisor.",
+                hostname(host)
+            ));
+        }
+
+        let safe = matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS
+        );
+        if !safe && self.is_cross_origin(headers, host) {
+            return Some("Request from another origin refused.".to_string());
+        }
+        None
+    }
+
+    fn is_allowed_host(&self, authority: &str) -> bool {
+        let host = hostname(authority);
+        is_local_name(&host) || self.0.allowed.contains(&host)
+    }
+
+    fn is_cross_origin(&self, headers: &HeaderMap, host: Option<&str>) -> bool {
+        // Browsers send this to HTTPS and localhost URLs, and pages cannot set
+        // it. It stays right behind a proxy that rewrites `Host`.
+        if let Some(site) = header_str(headers, "sec-fetch-site") {
+            return !matches!(site, "same-origin" | "none");
+        }
+        let Some(origin) = headers.get(header::ORIGIN) else {
+            // Not a browser: they send an Origin with every such request.
+            return false;
+        };
+        let Some((_, authority)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
+            return true;
+        };
+        // A page can only add X-Forwarded-Host to a request to another origin
+        // after a CORS preflight, which this server never grants.
+        let same = [host, header_str(headers, "x-forwarded-host")]
+            .into_iter()
+            .flatten()
+            .any(|h| h.eq_ignore_ascii_case(authority));
+        !same && !self.0.allowed.contains(&hostname(authority))
+    }
+}
+
+pub(super) async fn check(guard: Guard, request: Request<Body>, next: Next) -> Response {
+    if let Some(reason) = guard.refusal(&request) {
+        warn!("Web request to {} refused: {reason}", request.uri());
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+    next.run(request).await
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// The host of an `authority`, without its port, brackets or trailing dot, in
+/// lowercase.
+fn hostname(authority: &str) -> String {
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        // More than one colon is a bare IPv6 address, not a port.
+        None => match authority.split_once(':') {
+            Some((host, port)) if !port.contains(':') => host,
+            _ => authority,
+        },
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// `localhost`, a name under it, or an IP address.
+fn is_local_name(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<Ipv4Addr>().is_ok()
+        || host.parse::<Ipv6Addr>().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: Method, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri("/api/daemons");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    fn allowed(guard: &Guard, method: Method, headers: &[(&str, &str)]) -> bool {
+        guard.refusal(&request(method, headers)).is_none()
+    }
+
+    #[test]
+    fn local_hosts_are_allowed() {
+        let guard = Guard::new("", true, "");
+        for host in [
+            "localhost",
+            "localhost:3120",
+            "LOCALHOST.:3120",
+            "127.0.0.1:3120",
+            "[::1]:3120",
+            "pitchfork.localhost",
+        ] {
+            assert!(allowed(&guard, Method::GET, &[("host", host)]), "{host}");
+        }
+    }
+
+    #[test]
+    fn other_hosts_are_refused_on_loopback() {
+        let guard = Guard::new("", true, "");
+        for host in [
+            "example.com",
+            "example.com:3120",
+            "localhost.example.com",
+            "127.0.0.1.example.com",
+            "notlocalhost",
+            "",
+        ] {
+            assert!(!allowed(&guard, Method::GET, &[("host", host)]), "{host}");
+        }
+    }
+
+    #[test]
+    fn http2_authority_is_checked() {
+        let guard = Guard::new("", true, "");
+        let to = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        assert!(guard.refusal(&to("https://localhost:3120/")).is_none());
+        assert!(guard.refusal(&to("https://example.com:3120/")).is_some());
+    }
+
+    #[test]
+    fn configured_hosts_are_allowed() {
+        let guard = Guard::new("", true, "Ps.Example.com, other.test");
+        assert!(allowed(&guard, Method::GET, &[("host", "ps.example.com")]));
+        assert!(allowed(&guard, Method::GET, &[("host", "other.test:80")]));
+        assert!(!allowed(&guard, Method::GET, &[("host", "example.com")]));
+    }
+
+    #[test]
+    fn network_listener_checks_host_only_when_configured() {
+        let host = [("host", "devbox.lan:3120")];
+        assert!(allowed(&Guard::new("t", false, ""), Method::GET, &host));
+        assert!(!allowed(
+            &Guard::new("t", false, "a.lan"),
+            Method::GET,
+            &host
+        ));
+    }
+
+    #[test]
+    fn valid_token_skips_the_checks() {
+        let guard = Guard::new("secret", true, "");
+        let with = |token| {
+            [
+                ("host", "pitchfork.example.com"),
+                ("origin", "https://elsewhere.example"),
+                ("x-pitchfork-token", token),
+            ]
+        };
+        assert!(allowed(&guard, Method::POST, &with("secret")));
+        assert!(!allowed(&guard, Method::POST, &with("wrong")));
+        // With no token configured, an empty one proves nothing.
+        assert!(!allowed(&Guard::new("", true, ""), Method::POST, &with("")));
+    }
+
+    #[test]
+    fn cross_origin_changes_are_refused() {
+        let guard = Guard::new("", true, "");
+        for from in [
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+            ("origin", "https://example.com"),
+            ("origin", "http://localhost:8080"),
+            ("origin", "null"),
+        ] {
+            for method in [Method::POST, Method::DELETE] {
+                assert!(
+                    !allowed(&guard, method, &[("host", "localhost:3120"), from]),
+                    "{from:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn own_and_non_browser_changes_are_allowed() {
+        let guard = Guard::new("", true, "");
+        let host = ("host", "localhost:3120");
+        for headers in [
+            // curl
+            vec![host],
+            vec![host, ("origin", "http://localhost:3120")],
+            // The Vite dev server, which rewrites Host but not Origin
+            vec![
+                host,
+                ("origin", "http://localhost:5173"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            // pitchfork's own proxy, over plain HTTP on a custom TLD
+            vec![
+                host,
+                ("origin", "http://pitchfork.test"),
+                ("x-forwarded-host", "pitchfork.test"),
+            ],
+        ] {
+            assert!(allowed(&guard, Method::POST, &headers), "{headers:?}");
+        }
+    }
+}

@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::guard::{self, Guard};
 use super::routes;
 use super::static_files::{set_static_base, set_static_token, static_handler};
 
@@ -66,7 +67,14 @@ fn generate_token() -> String {
     format!("{}{}", a.simple(), b.simple())
 }
 
-/// Build the API router (no CSRF - SPA uses JSON).
+/// Put the checks on who may send requests in front of everything `app` serves.
+fn guarded(app: Router, guard: Guard) -> Router {
+    app.layer(middleware::from_fn(move |req, next| {
+        guard::check(guard.clone(), req, next)
+    }))
+}
+
+/// Build the API router. `guarded` keeps other origins out.
 fn api_router(token: String) -> Router {
     let token_clone = token.clone();
     Router::new()
@@ -348,6 +356,8 @@ pub async fn serve(port: u16, web_path: Option<String>) -> Result<()> {
             )
             .nest(&base_path, inner)
     };
+    let guard = Guard::new(&token, is_loopback(bind_address), &s.web.allowed_hosts);
+    let app = guarded(app, guard);
 
     let (listener, actual_port) = try_bind(bind_address, port, port_attempts).await?;
     let _ = super::WEB_PORT.set(actual_port);
@@ -398,7 +408,8 @@ pub async fn serve_api(port: u16, _web_path: Option<String>) -> Result<()> {
         eprintln!("pitchfork API security token (auto-generated): {}", token);
     }
 
-    let app = api_router(token);
+    let guard = Guard::new(&token, is_loopback(bind_address), &s.web.allowed_hosts);
+    let app = guarded(api_router(token), guard);
 
     let (listener, _actual_port) = try_bind(bind_address, port, port_attempts).await?;
     let actual_addr = listener.local_addr().unwrap();
@@ -412,6 +423,34 @@ pub async fn serve_api(port: u16, _web_path: Option<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checks cover static files too.
+    #[tokio::test]
+    async fn guard_covers_api_and_static_files() {
+        let _ = crate::tls::ring_provider().install_default();
+        let app = guarded(
+            api_router(String::new()).fallback(static_handler),
+            Guard::new("", true, ""),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = reqwest::Client::new();
+        for path in ["/", "/index.html", "/api/namespaces"] {
+            let url = format!("http://{addr}{path}");
+            let get = client.get(&url).header("host", "example.com");
+            assert_eq!(get.send().await.unwrap().status(), 403, "{path}");
+        }
+        let post = client
+            .post(format!("http://{addr}/api/daemons/a%2Fb/stop"))
+            .header("origin", "https://example.com");
+        assert_eq!(post.send().await.unwrap().status(), 403);
+        let get = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_ne!(get.status(), 403);
+
+        server.abort();
+    }
 
     #[test]
     fn tls_pair_must_be_both_or_neither() {

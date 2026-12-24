@@ -1998,6 +1998,13 @@
       "description": "Partial mirror of [`SettingsWeb`].",
       "type": "object",
       "properties": {
+        "allowed_hosts": {
+          "description": "Extra hostnames the web UI and API answer to, separated by commas",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "auto_start": {
           "description": "Automatically start web UI when supervisor starts",
           "type": [
