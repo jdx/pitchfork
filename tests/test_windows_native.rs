@@ -872,8 +872,11 @@ on_retry = {retry_hook}
     // both before stopping.
     let retry_hook_ran = || std::fs::read_to_string(&retry_marker).is_ok_and(|text| text == "R");
     let state_path = test.root.join("state/state.toml");
-    let read_state =
-        || toml::from_str::<toml::Value>(&std::fs::read_to_string(&state_path).ok()?).ok();
+    let read_state = || -> Option<toml::Value> {
+        // The lock the supervisor holds while it replaces the file.
+        let _lock = xx::fslock::get(&state_path.canonicalize().ok()?, false).ok()?;
+        toml::from_str(&std::fs::read_to_string(&state_path).ok()?).ok()
+    };
     let failure_saved = || {
         read_state().is_some_and(|state| {
             state
