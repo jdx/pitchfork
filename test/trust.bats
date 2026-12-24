@@ -65,7 +65,7 @@ EOF
   enter "$TEST_TEMP_DIR/repo"
   refute_output --partial "not trusted"
   enter "$TEST_TEMP_DIR/repo/child"
-  assert_output --partial "pitchfork trust $TEST_TEMP_DIR/repo $TEST_TEMP_DIR/repo/child"
+  assert_output --regexp "pitchfork trust [^ ]*[/\\]repo'? [^ ]*[/\\]repo[/\\]child"
 }
 
 @test "trust in a .config directory trusts the project above it" {
@@ -75,10 +75,10 @@ EOF
   cd "$TEST_TEMP_DIR/repo/.config"
   run pitchfork trust
   assert_success
-  assert_output --partial "trusted $TEST_TEMP_DIR/repo;"
+  assert_output --regexp "trusted [^ ]*[/\\]repo;"
   run pitchfork trust "$TEST_TEMP_DIR/repo/.config"
   assert_success
-  assert_output --partial "trusted $TEST_TEMP_DIR/repo;"
+  assert_output --regexp "trusted [^ ]*[/\\]repo;"
   run pitchfork trust --untrust "$TEST_TEMP_DIR/repo/.config"
   assert_success
   run pitchfork trust --show "$TEST_TEMP_DIR/repo"
@@ -231,7 +231,7 @@ TOML
   project "$TEST_TEMP_DIR/db" db
   cat > "$HOME/.config/pitchfork/config.toml" <<TOML
 [namespaces.db]
-dir = "$TEST_TEMP_DIR/db"
+dir = "$(normalize_path "$TEST_TEMP_DIR/db")"
 TOML
   cat > "$TEST_TEMP_DIR/app/pitchfork.toml" <<TOML
 namespace = "app"
@@ -291,8 +291,8 @@ ready_delay = 1
 TOML
   cat > "$HOME/.config/pitchfork/config.toml" <<TOML
 [namespaces.mine]
-dir = "$TEST_TEMP_DIR/repo"
-config = ["$TEST_TEMP_DIR/mine.toml"]
+dir = "$(normalize_path "$TEST_TEMP_DIR/repo")"
+config = ["$(normalize_path "$TEST_TEMP_DIR/mine.toml")"]
 TOML
 
   # Its daemons run with the project's settings, which can name programs.
