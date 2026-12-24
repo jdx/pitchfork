@@ -1,3 +1,4 @@
+mod guard;
 pub(crate) mod routes;
 mod server;
 mod static_files;

@@ -1200,6 +1200,24 @@ pub struct SettingsTui {
 #[derive(usage_rs::Config, Debug, Clone, PartialEq)]
 #[usage(prefix = "web")]
 pub struct SettingsWeb {
+    /// Extra hostnames the web UI and API answer to, separated by commas
+    ///
+    /// A listener on loopback answers to `localhost`, names under `.localhost`
+    /// and IP addresses. Add the name here when a reverse proxy passes the
+    /// original `Host` header through. Requests that carry a valid
+    /// `X-Pitchfork-Token` are accepted under any name.
+    ///
+    /// A listener on a non-loopback address answers to every name unless this
+    /// is set.
+    ///
+    /// **Example:**
+    /// ```toml
+    /// [settings.web]
+    /// allowed_hosts = "pitchfork.example.com"
+    /// ```
+    #[usage(env = "PITCHFORK_WEB_ALLOWED_HOSTS", default = "")]
+    pub allowed_hosts: String,
+
     /// Automatically start web UI when supervisor starts
     ///
     /// When enabled, the web UI server will automatically start alongside the supervisor.
@@ -2235,6 +2253,8 @@ settings_partial! {
 settings_partial! {
     /// Partial mirror of [`SettingsWeb`].
     SettingsWebPartial {
+        /// Extra hostnames the web UI and API answer to, separated by commas
+        allowed_hosts: String,
         /// Automatically start web UI when supervisor starts
         auto_start: bool,
         /// URL path prefix for the web UI (e.g. "ps" serves at /ps/)
@@ -2588,11 +2608,12 @@ mod tests {
             .collect();
         // 75 before either change, plus `supervisor.oneshot_timeout` from main,
         // `proxy.dns` / `proxy.dns_port`, `proxy.idle_timeout`, `boot.executable`, `tui.theme`, `tui.light_theme`, `tui.dark_theme`,
-        // `web.tls_cert` / `web.tls_key`, `tui.compact`, and
+        // `web.tls_cert` / `web.tls_key`, `web.allowed_hosts`, `tui.compact`, and
         // `supervisor.resources.cpu` / `supervisor.resources.memory`.
-        assert_eq!(keys.len(), 88, "{keys:?}");
+        assert_eq!(keys.len(), 89, "{keys:?}");
         assert!(keys.contains(&"supervisor.resources.cpu"));
         assert!(keys.contains(&"supervisor.resources.memory"));
+        assert!(keys.contains(&"web.allowed_hosts"));
         assert!(keys.contains(&"web.tls_cert"));
         assert!(keys.contains(&"web.tls_key"));
         assert!(keys.contains(&"boot.executable"));

@@ -111,6 +111,34 @@ auto_start = true
 base_path = "ps"
 ```
 
+### Hostnames
+
+While it listens on a loopback address, the web UI and API answer to
+`localhost`, names under `.localhost`, IP addresses, and
+`pitchfork.<tld>` through pitchfork's own [reverse proxy](/guides/port-management).
+Any other name gets a `403` response. If another reverse proxy passes the original
+`Host` header through, list its hostname:
+
+```toml
+[settings.web]
+allowed_hosts = "pitchfork.example.com"   # separate several with commas
+```
+
+If a proxy on plain HTTP replaces `Host`, or drops the port from it, without setting
+`X-Forwarded-Host`, write the entry as the browser shows it, with any port:
+`pitchfork.example.com:8080`. Such a proxy in front of a web UI that serves
+[HTTPS](#https) has to set `X-Forwarded-Host` instead.
+
+If the proxy replaces `Host` with a name that is not local, such as a container name,
+list that name as well and have the proxy set `X-Forwarded-Host`. List only addresses that serve this web UI, since pages there may
+make changes through it.
+
+Requests that carry a valid `X-Pitchfork-Token` are accepted under any name. On a
+non-loopback address, every name is accepted unless `allowed_hosts` is set.
+
+Pages from other origins cannot start, stop, or change anything through the API,
+unless they send a valid token.
+
 ### HTTPS
 
 The web UI serves plain HTTP by default. To serve it over HTTPS, point

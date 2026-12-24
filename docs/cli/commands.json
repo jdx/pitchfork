@@ -8117,6 +8117,38 @@
         "default_list": [],
         "extensions": []
       },
+      "web.allowed_hosts": {
+        "default": "",
+        "default_note": null,
+        "data_type": "string",
+        "value_type": {
+          "kind": "base",
+          "of": "string"
+        },
+        "env": "PITCHFORK_WEB_ALLOWED_HOSTS",
+        "envs": [
+          "PITCHFORK_WEB_ALLOWED_HOSTS"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Extra hostnames the web UI and API answer to, separated by commas",
+        "long_help": "Extra hostnames the web UI and API answer to, separated by commas\n\nA listener on loopback answers to `localhost`, names under `.localhost` and IP addresses. Add the name here when a reverse proxy passes the original `Host` header through. Requests that carry a valid `X-Pitchfork-Token` are accepted under any name.\n\nA listener on a non-loopback address answers to every name unless this is set.\n\n**Example:**\n```toml\n[settings.web]\nallowed_hosts = \"pitchfork.example.com\"\n```",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
       "web.auto_start": {
         "default": false,
         "default_note": null,

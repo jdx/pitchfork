@@ -39,6 +39,7 @@ These similarly named variables do different jobs:
 | `PITCHFORK_WEB_AUTO_START=true` | Enable the web UI through the settings system |
 | `PITCHFORK_WEB_BIND_PORT=3120` | Choose the settings-based default port; does not enable the UI alone |
 | `PITCHFORK_WEB_PATH=ps` | Serve the UI under `/ps/` for this invocation |
+| `PITCHFORK_WEB_ALLOWED_HOSTS=pitchfork.example.com` | Accept more [hostnames](/guides/web-ui#hostnames), separated by commas |
 
 ```sh
 PITCHFORK_WEB_PORT=3120 pitchfork supervisor start --force
