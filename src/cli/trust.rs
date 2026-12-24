@@ -138,9 +138,13 @@ impl Trust {
             );
         }
         // A `.config` directory holds the configuration of the one above it.
-        let config = normalized.join("pitchfork.toml");
-        let project = trust::project_dir_of(&config)
-            .filter(|_| config.exists())
+        let config = ["pitchfork.toml", "pitchfork.local.toml"]
+            .map(|name| normalized.join(name))
+            .into_iter()
+            .find(|path| path.exists());
+        let project = config
+            .as_deref()
+            .and_then(trust::project_dir_of)
             .unwrap_or(&normalized);
         if self.untrust {
             return Ok(project.to_path_buf());

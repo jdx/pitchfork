@@ -71,8 +71,8 @@ WARN  not starting daemons automatically: ~/projects/myapp is not trusted. To tr
   you trust that project too.
 - `~/.config/pitchfork/config.toml` and `/etc/pitchfork/config.toml` are yours, so
   they need no trust. Neither do files you registered with `pitchfork config add`,
-  but if the project also has a `pitchfork.toml` of its own, their daemons wait
-  until you trust it, because they run with its settings.
+  but if the project also has a `pitchfork.toml` that is neither registered nor
+  trusted, their daemons wait until you trust it, because they run with its settings.
 - `pitchfork start` and the other commands you type work in any project.
 
 `pitchfork trust --show` lists the projects that apply to the current directory, and

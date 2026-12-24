@@ -79,6 +79,7 @@ EOF
   run pitchfork trust "$TEST_TEMP_DIR/repo/.config"
   assert_success
   assert_output --regexp "trusted [^ ]*[/\\]repo;"
+  mv "$TEST_TEMP_DIR/repo/.config/pitchfork.toml" "$TEST_TEMP_DIR/repo/.config/pitchfork.local.toml"
   run pitchfork trust --untrust "$TEST_TEMP_DIR/repo/.config"
   assert_success
   run pitchfork trust --show "$TEST_TEMP_DIR/repo"
@@ -224,6 +225,47 @@ TOML
 
   enter "$TEST_TEMP_DIR/new"
   assert_output --partial "new is not trusted"
+}
+
+@test "the upgrade asks about a dependency's project whose auto-start daemons never ran" {
+  mkdir -p "$HOME/.config/pitchfork" "$TEST_TEMP_DIR/app"
+  project "$TEST_TEMP_DIR/db" db
+  # Only started because app needs it.
+  sed -i.bak '/^auto/d' "$TEST_TEMP_DIR/db/pitchfork.toml"
+  cat > "$HOME/.config/pitchfork/config.toml" <<TOML
+[namespaces.db]
+dir = "$(normalize_path "$TEST_TEMP_DIR/db")"
+TOML
+  cat > "$TEST_TEMP_DIR/app/pitchfork.toml" <<TOML
+namespace = "app"
+
+[daemons.web]
+run = "sleep 120"
+auto = ["start"]
+depends = ["db/svc"]
+ready_delay = 1
+TOML
+  cd "$TEST_TEMP_DIR/app"
+  run pitchfork start web
+  assert_success
+  run pitchfork stop web db/svc
+  assert_success
+
+  rm "$PITCHFORK_STATE_DIR/trusted.toml"
+  run pitchfork trust --show "$TEST_TEMP_DIR/db"
+  assert_output --partial "db: trusted"
+
+  cat >> "$TEST_TEMP_DIR/db/pitchfork.toml" <<TOML
+
+[daemons.never]
+run = "sleep 120"
+auto = ["start"]
+TOML
+  rm "$PITCHFORK_STATE_DIR/trusted.toml"
+  run pitchfork trust --show "$TEST_TEMP_DIR/db"
+  assert_output --partial "db: untrusted"
+  run pitchfork trust --show "$TEST_TEMP_DIR/app"
+  assert_output --partial "app: trusted"
 }
 
 @test "an untrusted project's daemon does not start as a dependency" {

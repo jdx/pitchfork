@@ -208,14 +208,13 @@ fn previously_auto_started(state: &StateFile) -> BTreeSet<PathBuf> {
             }
         }
     }
-    // A project above whose own auto-start daemons never ran is still one to
-    // ask about.
+    // A project above, or one depended on, whose own auto-start daemons never
+    // ran is still one to ask about.
     let ran = |dir: &PathBuf| {
-        project_configs(dir).iter().all(|path| {
-            PitchforkToml::read(path).is_ok_and(|config| {
-                config.daemons.iter().all(|(id, d)| {
-                    !d.auto.contains(&PitchforkTomlAuto::Start) || state.daemons.contains_key(id)
-                })
+        // Merged, since `pitchfork.local.toml` can turn `auto` off.
+        PitchforkToml::all_merged_from_uncached(&project_configs(dir)).is_ok_and(|config| {
+            config.daemons.iter().all(|(id, d)| {
+                !d.auto.contains(&PitchforkTomlAuto::Start) || state.daemons.contains_key(id)
             })
         })
     };
@@ -225,7 +224,7 @@ fn previously_auto_started(state: &StateFile) -> BTreeSet<PathBuf> {
         let dependencies = PitchforkToml::all_merged_all_namespaces_from_blocking(&dir)
             .map(|config| dependency_projects(id, &config, |dep| state.daemons.contains_key(dep)))
             .unwrap_or_default();
-        for project in std::iter::once(dir).chain(dependencies) {
+        for project in std::iter::once(dir).chain(dependencies.into_iter().filter(ran)) {
             dirs.extend(projects_above(&project).into_iter().filter(ran));
             dirs.insert(project);
         }
@@ -861,7 +860,15 @@ mod tests {
             [root.clone(), used.clone()].into()
         );
         std::fs::write(&above, "[daemons.up]\nrun = \"true\"\nauto = [\"start\"]\n").unwrap();
-        assert_eq!(previously_auto_started(&state), [used].into());
+        assert_eq!(previously_auto_started(&state), [used.clone()].into());
+
+        // Turned off by the local file, it was never going to run.
+        std::fs::write(
+            root.join("pitchfork.local.toml"),
+            "[daemons.up]\nrun = \"true\"\nauto = []\n",
+        )
+        .unwrap();
+        assert_eq!(previously_auto_started(&state), [root, used].into());
     }
 
     #[test]
