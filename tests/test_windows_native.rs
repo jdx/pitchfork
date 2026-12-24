@@ -867,11 +867,35 @@ on_retry = {retry_hook}
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Shutdown waits for retry hooks and flushes the detailed failure to disk.
+    // On Windows, `supervisor stop` kills the supervisor's process tree. It
+    // does not wait for a running hook or flush the state file, so wait for
+    // both before stopping.
+    let retry_hook_ran = || std::fs::read_to_string(&retry_marker).is_ok_and(|text| text == "R");
+    let state_path = test.root.join("state/state.toml");
+    let read_state =
+        || toml::from_str::<toml::Value>(&std::fs::read_to_string(&state_path).ok()?).ok();
+    let failure_saved = || {
+        read_state().is_some_and(|state| {
+            state
+                .get("daemons")
+                .and_then(|daemons| daemons.get("native/demo"))
+                .and_then(|daemon| daemon.get("status"))
+                .is_some_and(|status| status.get("failed").is_some())
+        })
+    };
+    let deadline = Instant::now() + DEADLINE;
+    while !(retry_hook_ran() && failure_saved()) {
+        assert!(
+            Instant::now() < deadline,
+            "retry hook ran: {}, failure saved: {}\n{}",
+            retry_hook_ran(),
+            failure_saved(),
+            test.supervisor_log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     test.success(&["supervisor", "stop"]);
-    let state: toml::Value =
-        toml::from_str(&std::fs::read_to_string(test.root.join("state/state.toml")).unwrap())
-            .unwrap();
+    let state = read_state().expect("state file is readable after the supervisor stops");
     let daemon = &state["daemons"]["native/demo"];
     assert!(
         daemon["status"]["failed"]
