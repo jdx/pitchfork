@@ -103,6 +103,8 @@ auto = ["start", "stop"]
 ready_delay = 1
 EOF
 
+  run pitchfork trust
+  assert_success
   run pitchfork project enter --pid $$
   assert_success
 
@@ -143,6 +145,8 @@ auto = ["start"]
 ready_delay = 1
 EOF
 
+  run pitchfork trust "$other_dir"
+  assert_success
   run pitchfork project enter --pid $$ --directory "$other_dir"
   assert_success
 
@@ -168,6 +172,8 @@ auto = ["start"]
 ready_delay = 1
 EOF
 
+  run pitchfork trust
+  assert_success
   run pitchfork project enter --pid $$
   assert_success
   wait_for_status project/svc running
@@ -221,6 +227,8 @@ EOF
   spawn_liveness_helper
   local liveness_pid="$LIVENESS_HELPER_PID"
 
+  run pitchfork trust "$dir1" "$dir2"
+  assert_success
   run pitchfork project enter --pid "$liveness_pid" --directory "$dir1"
   assert_success
   wait_for_status dir1/d1 running
@@ -278,6 +286,8 @@ EOF
   spawn_liveness_helper
   local pid2="$LIVENESS_HELPER_PID"
 
+  run pitchfork trust "$shared_dir"
+  assert_success
   run pitchfork project enter --pid "$pid1" --directory "$shared_dir"
   assert_success
   wait_for_status shared/svc running
@@ -324,6 +334,8 @@ EOF
   PROJECT_OTHER_DIR="$other_dir"
   mkdir -p "$other_dir"
 
+  run pitchfork trust
+  assert_success
   run pitchfork cd --shell-pid $$
   assert_success
 
@@ -387,6 +399,8 @@ auto = ["start"]
 ready_delay = 1
 EOF
 
+  run pitchfork trust
+  assert_success
   run pitchfork project enter --pid $$
   assert_success
   wait_for_status project/svc running

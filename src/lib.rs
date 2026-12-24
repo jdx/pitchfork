@@ -33,6 +33,7 @@ pub mod state_file;
 pub mod supervisor;
 pub mod template;
 pub mod tls;
+pub mod trust;
 pub mod tui;
 pub mod ui;
 pub mod watch_files;

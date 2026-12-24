@@ -33,6 +33,7 @@ mod state_file;
 mod supervisor;
 mod template;
 mod tls;
+mod trust;
 mod tui;
 mod ui;
 mod watch_files;

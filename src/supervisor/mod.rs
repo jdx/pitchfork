@@ -728,6 +728,8 @@ impl Supervisor {
             ));
         }
 
+        crate::trust::seed();
+
         let pid = std::process::id();
         // Ensure PROCS has data for the supervisor PID before upsert_daemon reads title()
         PROCS.refresh_pids(&[pid]);

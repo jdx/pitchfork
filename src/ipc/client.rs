@@ -52,6 +52,9 @@ pub struct IpcClient {
 
 impl IpcClient {
     pub async fn connect(autostart: bool) -> Result<Self> {
+        // Before this command can start a daemon: a running supervisor from
+        // before `pitchfork trust` does not do it.
+        crate::trust::seed();
         if autostart && settings().supervisor.auto_start {
             supervisor::start_if_not_running().await?;
         }

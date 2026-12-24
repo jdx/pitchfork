@@ -1,6 +1,7 @@
 use crate::daemon_id::DaemonId;
 use crate::ipc::client::IpcClient;
 use crate::pitchfork_toml::{PitchforkToml, PitchforkTomlAuto};
+use crate::trust::Gate;
 use crate::ui::table::print_table;
 use crate::{Result, env};
 use miette::IntoDiagnostic;
@@ -108,10 +109,15 @@ impl Enter {
 
         // Validate configuration before creating a session so invalid configs
         // do not leave a half-entered session behind.
-        let pt = PitchforkToml::all_merged_from(&target_dir)?;
+        PitchforkToml::all_merged_from(&target_dir)?;
 
-        let ipc = IpcClient::connect(true).await?;
+        let mut gate = Gate::for_dir(&target_dir);
+        gate.apply();
+        let pt = gate.config()?;
+
+        let ipc = IpcClient::connect(gate.base.is_some()).await?;
         ipc.project_enter(self.pid, target_dir.clone()).await?;
+        gate.warn_if_withheld(&target_dir, &pt);
 
         let to_start: Vec<DaemonId> = pt
             .daemons

@@ -48,7 +48,8 @@ Inside a project, the short name is usually enough. See
 [namespaces](/concepts/namespaces) for resolution rules and worktree behavior.
 
 The [shell hook](/guides/shell-hook) tracks project sessions. With
-`auto = ["start", "stop"]`, a daemon starts on entry and becomes eligible for
+`auto = ["start", "stop"]`, a daemon of a [trusted](/guides/shell-hook#trust)
+project starts on entry and becomes eligible for
 stopping when the last session leaves. Without that configuration, moving
 between directories does not stop a manually started service.
 

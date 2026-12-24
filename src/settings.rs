@@ -1941,7 +1941,12 @@ pub fn resolve_shell() -> Result<Vec<String>, String> {
 /// Old Arc references remain valid until all holders drop them,
 /// so no use-after-free can occur.
 pub fn reload_settings() {
-    let (settings, resolved) = Settings::resolve_from_dir(&crate::env::CWD);
+    reload_settings_from(&crate::env::CWD);
+}
+
+/// Replace the settings with those that apply in `dir`.
+pub(crate) fn reload_settings_from(dir: &Path) {
+    let (settings, resolved) = Settings::resolve_from_dir(dir);
     let mut lock = SETTINGS.write().unwrap();
     *lock = Some((Arc::new(settings), Arc::new(resolved)));
 }

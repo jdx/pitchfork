@@ -86,6 +86,18 @@ PITCHFORK_WEB_PORT=8888 pitchfork supervisor start --force
 The dashboard can select a later port if that one is occupied. Read the
 supervisor log for its bound address.
 
+## Autostart not working
+
+Check that the [shell hook](/guides/shell-hook) is loaded, the daemon has
+`auto = ["start"]` or `auto = ["start", "stop"]`, and the project is
+[trusted](/guides/shell-hook#trust):
+
+```sh
+pitchfork trust --show
+```
+
+Run `pitchfork trust` in a project that it lists as untrusted.
+
 ## Autostop not working
 
 Check that the [shell hook](/guides/shell-hook) is loaded and the daemon has

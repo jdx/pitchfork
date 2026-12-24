@@ -48,6 +48,42 @@ run = "npm run worker"
 auto = ["stop"]  # Manually start, auto-stops when you leave
 ```
 
+## Trust the Project {#trust}
+
+Entering a directory starts nothing until you trust the project there. Otherwise a
+repository you had just cloned could run commands as soon as you `cd` into it. Run
+this once in the project:
+
+```bash
+pitchfork trust
+```
+
+Until then, entering the directory prints a warning with the command to run:
+
+```
+WARN  not starting daemons automatically: ~/projects/myapp is not trusted. To trust it, run: pitchfork trust ~/projects/myapp
+```
+
+- Trust covers the `pitchfork.toml` files of that one directory, and keeps covering
+  them when they change. A project in a subdirectory needs its own `pitchfork trust`.
+- A git worktree is trusted along with the same directory of its main checkout.
+- A daemon that depends on one in an untrusted project does not start on entry until
+  you trust that project too.
+- `~/.config/pitchfork/config.toml` and `/etc/pitchfork/config.toml` are yours, so
+  they need no trust. Neither do files you registered with `pitchfork config add`,
+  but if the project also has a `pitchfork.toml` that is neither registered nor
+  trusted, their daemons wait until you trust it, because they run with its settings.
+- `pitchfork start` and the other commands you type work in any project.
+
+`pitchfork trust --show` lists the projects that apply to the current directory, and
+`pitchfork trust --untrust` takes the trust back.
+
+::: info Upgrading
+Projects whose `auto = ["start"]` daemons have already run are trusted when you
+upgrade to the first version with `pitchfork trust`, so they keep starting. Other
+projects need `pitchfork trust` once.
+:::
+
 ## Auto Options
 
 | Value | Behavior |
@@ -58,7 +94,7 @@ auto = ["stop"]  # Manually start, auto-stops when you leave
 
 ## How It Works
 
-1. When you `cd` into a directory containing `pitchfork.toml`, daemons with `auto = ["start", ...]` are started
+1. When you `cd` into a directory containing a [trusted](#trust) `pitchfork.toml`, daemons with `auto = ["start", ...]` are started
 2. When you `cd` out of the directory, daemons with `auto = [..., "stop"]` are marked for stopping
 3. Pitchfork waits for `general.autostop_delay` (one minute by default), in case you return
 4. If no terminal sessions are still in the directory, the daemons stop
@@ -106,6 +142,9 @@ to see which sessions are keeping a project active.
 ## Example Workflow
 
 ```bash
+# Trust the project, once
+pitchfork trust ~/projects/myapp
+
 # Enter your project directory
 cd ~/projects/myapp
 # api daemon starts automatically
@@ -123,7 +162,7 @@ IDEs and other long-running project tools can opt into the same auto-start and a
 
 ### `pitchfork project enter`
 
-Mark a directory session as active for the given host process. Pitchfork resolves the project from the directory, then starts daemons with `auto = ["start", ...]` just as the shell hook does.
+Mark a directory session as active for the given host process. Pitchfork resolves the project from the directory, then starts daemons with `auto = ["start", ...]` just as the shell hook does. The project has to be [trusted](#trust) here too.
 
 ```bash
 pitchfork project enter --pid 12345

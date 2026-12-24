@@ -396,7 +396,7 @@ retry = true  # Retry forever
 
 ### `auto`
 
-Auto-start and auto-stop behavior with the [shell hook or project sessions](/guides/shell-hook). Options: `"start"`, `"stop"`. Autostop waits until the last tracked session leaves, plus `general.autostop_delay` (default `1m`).
+Auto-start and auto-stop behavior with the [shell hook or project sessions](/guides/shell-hook). Options: `"start"`, `"stop"`. Autostop waits until the last tracked session leaves, plus `general.autostop_delay` (default `1m`). A project's daemons start automatically only after you [trust the project](/guides/shell-hook#trust) with `pitchfork trust`.
 
 ```toml
 [daemons.api]
