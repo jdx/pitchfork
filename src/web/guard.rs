@@ -116,14 +116,19 @@ impl Guard {
         // A proxy that rewrites `Host` and says nothing about the original
         // leaves only the setting to go by. The whole entry has to match, port
         // included: another port on the same name is another origin.
+        let listed = self
+            .0
+            .allowed
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(authority));
         let rewritten = forwarded.is_none()
-            && !host.is_some_and(|host| self.is_configured_name(&hostname(host)));
-        !(rewritten
-            && self
-                .0
-                .allowed
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(authority)))
+            && host.is_none_or(|host| {
+                let name = hostname(host);
+                // nginx's `Host $host` keeps the name and drops the port.
+                !self.is_configured_name(&name)
+                    || (host.eq_ignore_ascii_case(&name) && hostname(authority) == name)
+            });
+        !(rewritten && listed)
     }
 }
 
@@ -308,6 +313,11 @@ mod tests {
         assert!(post("pitchfork.test", "http://pitchfork.test"));
         assert!(!post("pitchfork.test", "http://pitchfork.test:8080"));
         assert!(!post("pitchfork.test:9000", "http://pitchfork.test"));
+        // Behind one that keeps the name and drops the port
+        assert!(post("other.test", "http://other.test:8443"));
+        assert!(!post("other.test", "http://other.test:9000"));
+        assert!(!post("other.test:3120", "http://other.test:8443"));
+        assert!(!post("pitchfork.test", "http://other.test:8443"));
         // The port of an entry does not limit the Host check
         assert!(allowed(&guard, Method::GET, &[("host", "other.test:80")]));
         // A proxy that names the original host is taken at its word
