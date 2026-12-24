@@ -11,6 +11,7 @@ use crate::deps::resolve_dependencies;
 use crate::error::FileError;
 use crate::pitchfork_toml::{
     PitchforkToml, PitchforkTomlAuto, is_dot_config_pitchfork, is_global_config,
+    project_dir_for_config,
 };
 use crate::state_file::StateFile;
 use crate::{Result, env, extra_configs};
@@ -207,6 +208,17 @@ fn previously_auto_started(state: &StateFile) -> BTreeSet<PathBuf> {
             }
         }
     }
+    // A project above whose own auto-start daemons never ran is still one to
+    // ask about.
+    let ran = |dir: &PathBuf| {
+        project_configs(dir).iter().all(|path| {
+            PitchforkToml::read(path).is_ok_and(|config| {
+                config.daemons.iter().all(|(id, d)| {
+                    !d.auto.contains(&PitchforkTomlAuto::Start) || state.daemons.contains_key(id)
+                })
+            })
+        })
+    };
     for (id, dir) in started {
         // Starting them used the configuration of the projects above too, and
         // started what they depend on, which can be in another project.
@@ -214,7 +226,7 @@ fn previously_auto_started(state: &StateFile) -> BTreeSet<PathBuf> {
             .map(|config| dependency_projects(id, &config, |dep| state.daemons.contains_key(dep)))
             .unwrap_or_default();
         for project in std::iter::once(dir).chain(dependencies) {
-            dirs.extend(projects_above(&project));
+            dirs.extend(projects_above(&project).into_iter().filter(ran));
             dirs.insert(project);
         }
     }
@@ -239,8 +251,7 @@ fn dependency_projects(
         .filter(|dep| include(dep))
         .filter_map(|dep| config.daemons.get(dep)?.path.as_deref())
         .filter(|path| !is_global_config(path))
-        .filter_map(project_dir_of)
-        .map(extra_configs::normalize)
+        .filter_map(applies_to)
         .collect()
 }
 
@@ -276,23 +287,28 @@ fn unregistered_configs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The configuration that applies in `dir`, without the project files in
-/// `top` or below it. Files the user registered for `dir` are kept.
+/// The configuration that applies in `dir`, without that of `top` or below it.
+///
+/// A file the user registered for a directory there is left out too: its
+/// daemons run with that project's settings, which can name programs to run.
 fn config_without(dir: &Path, top: Option<&Path>) -> Result<PitchforkToml> {
     let Some(top) = top else {
         return PitchforkToml::all_merged_from(dir);
     };
-    let dir = extra_configs::normalize(dir);
-    let registered = extra_configs::paths_for(&dir);
-    let paths: Vec<PathBuf> = PitchforkToml::list_paths_from(&dir)
+    let paths: Vec<PathBuf> = PitchforkToml::list_paths_from(&extra_configs::normalize(dir))
         .into_iter()
         .filter(|path| {
             is_global_config(path)
-                || registered.contains(path)
-                || project_dir_of(path).is_some_and(|project| !project.starts_with(top))
+                || applies_to(path).is_some_and(|project| !project.starts_with(top))
         })
         .collect();
     PitchforkToml::all_merged_from_uncached(&paths)
+}
+
+/// The project directory whose settings the daemons in a configuration file
+/// use: the one it is registered for, or the one it is in.
+fn applies_to(config: &Path) -> Option<PathBuf> {
+    project_dir_for_config(config).map(|dir| extra_configs::normalize(&dir))
 }
 
 /// The directories from the filesystem root to `cwd` (normalized) that hold
@@ -424,14 +440,16 @@ impl Gate {
     }
 
     /// Continue in [`Self::base`], so that neither this process nor one it
-    /// starts, such as the supervisor, takes settings from an untrusted project.
+    /// starts, such as the supervisor, takes configuration from an untrusted
+    /// project: the one entered, or the one the command was run in when it
+    /// enters another directory.
     pub fn apply(&mut self) {
-        if self.is_open() {
-            return;
-        }
         // Read before the working directory changes: others take the directory
         // the command was run in from it.
-        let _ = &*env::CWD;
+        let cwd = &*env::CWD;
+        if self.is_open() && extra_configs::normalize(cwd) == extra_configs::normalize(&self.dir) {
+            return;
+        }
         if let Some(base) = &self.base {
             if let Err(e) = std::env::set_current_dir(base) {
                 warn!("failed to change to {}: {e}", display(base));
@@ -450,14 +468,12 @@ impl Gate {
         config_without(&self.dir, self.untrusted.first().map(PathBuf::as_path))
     }
 
-    /// The daemons of `ids` that may start, and the configuration to start
-    /// them with, which also holds the daemons of other registered projects
-    /// and worktrees that are trusted.
+    /// Which daemons of `ids` may start.
     ///
-    /// A daemon can depend on one in a project that is not trusted. It is left
-    /// out, with a warning. The read can start `git`, so call this from a
-    /// blocking thread.
-    pub fn startable(&self, mut ids: Vec<DaemonId>) -> Result<(Vec<DaemonId>, PitchforkToml)> {
+    /// A daemon can depend on one in a project that is not trusted, and is held
+    /// back then. The read can start `git`, so call this from a blocking
+    /// thread.
+    pub fn startable(&self, ids: Vec<DaemonId>) -> Result<Startable> {
         let store = TrustStore::load_or_empty();
         let gate_for = |dir: &Path| {
             let projects = projects_above(&extra_configs::normalize(dir));
@@ -465,28 +481,54 @@ impl Gate {
         };
         let config =
             PitchforkToml::all_merged_all_namespaces_with(&self.dir, |dir| gate_for(dir).config())?;
-        if resolve_dependencies(&ids, &config.daemons).is_ok() {
-            return Ok((ids, config));
-        }
-        let Ok(all) = PitchforkToml::all_merged_all_namespaces_from_blocking(&self.dir) else {
-            return Ok((ids, config));
+        let mut startable = Startable {
+            ids,
+            config,
+            held_back: vec![],
         };
-        let mut untrusted = BTreeSet::new();
-        ids.retain(|id| {
-            let needed: Vec<PathBuf> =
-                dependency_projects(id, &all, |dep| !config.daemons.contains_key(dep))
-                    .iter()
-                    .flat_map(|dir| gate_for(dir).untrusted)
-                    .collect();
-            let startable = needed.is_empty();
-            untrusted.extend(needed);
-            startable
-        });
-        if !untrusted.is_empty() {
-            let untrusted: Vec<PathBuf> = untrusted.into_iter().collect();
-            warn!("{}", untrusted_message(&untrusted));
+        if resolve_dependencies(&startable.ids, &startable.config.daemons).is_ok() {
+            return Ok(startable);
         }
-        Ok((ids, config))
+        // The daemons left out are only looked at to find their projects, so
+        // it does not matter whether they could start.
+        let all = PitchforkToml::all_merged_all_namespaces_from_blocking(&self.dir)
+            .map(|all| all.daemons)
+            .unwrap_or_default();
+        let registered = PitchforkToml::read_global_namespaces();
+        let projects_of = |id: &DaemonId| -> Vec<PathBuf> {
+            match all.get(id).and_then(|d| d.path.as_deref()) {
+                Some(path) => applies_to(path).into_iter().collect(),
+                // Its project's configuration could not be read.
+                None => registered
+                    .get(id.namespace())
+                    .map(|entry| entry.dir.clone())
+                    .into_iter()
+                    .collect(),
+            }
+        };
+        for id in std::mem::take(&mut startable.ids) {
+            let untrusted: BTreeSet<PathBuf> = missing_dependencies(&id, &startable.config)
+                .iter()
+                .flat_map(projects_of)
+                .flat_map(|dir| gate_for(&dir).untrusted)
+                .collect();
+            if untrusted.is_empty() {
+                startable.ids.push(id);
+            } else {
+                startable.held_back.push((id, untrusted));
+            }
+        }
+        Ok(startable)
+    }
+
+    /// Whether entering this directory asks for `id` to start.
+    pub fn asks_for(&self, id: &DaemonId) -> bool {
+        self.config().is_ok_and(|config| {
+            config
+                .daemons
+                .get(id)
+                .is_some_and(|d| d.auto.contains(&PitchforkTomlAuto::Start))
+        })
     }
 
     /// Say how to trust the projects that kept daemons in `cwd` from starting.
@@ -515,6 +557,53 @@ impl Gate {
                 .any(|id| starts(&all, id) && !starts(used, id))
         })
     }
+}
+
+/// The result of [`Gate::startable`].
+pub struct Startable {
+    pub ids: Vec<DaemonId>,
+    /// The configuration to start them with, which also holds the daemons of
+    /// other registered projects and worktrees that are trusted.
+    pub config: PitchforkToml,
+    /// The daemons that depend on one in a project that is not trusted, with
+    /// those projects.
+    pub held_back: Vec<(DaemonId, BTreeSet<PathBuf>)>,
+}
+
+impl Startable {
+    /// Say how to trust the projects that held back daemons for which
+    /// `include` holds.
+    pub fn warn_if_held_back(&self, include: impl Fn(&DaemonId) -> bool) {
+        let untrusted: BTreeSet<&PathBuf> = self
+            .held_back
+            .iter()
+            .filter(|(id, _)| include(id))
+            .flat_map(|(_, dirs)| dirs)
+            .collect();
+        if !untrusted.is_empty() {
+            let untrusted: Vec<PathBuf> = untrusted.into_iter().cloned().collect();
+            warn!("{}", untrusted_message(&untrusted));
+        }
+    }
+}
+
+/// What starting `id` would start that is not in `config`.
+fn missing_dependencies(id: &DaemonId, config: &PitchforkToml) -> BTreeSet<DaemonId> {
+    let mut missing = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut queue = vec![id];
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match config.daemons.get(id) {
+            Some(daemon) => queue.extend(&daemon.depends),
+            None => {
+                missing.insert(id.clone());
+            }
+        }
+    }
+    missing
 }
 
 fn untrusted_message(dirs: &[PathBuf]) -> String {
@@ -762,6 +851,16 @@ mod tests {
             };
             state.daemons.insert(id, daemon);
         }
+        assert_eq!(previously_auto_started(&state), [used.clone()].into());
+
+        // The project above is only included if its own daemons ran.
+        let above = root.join("pitchfork.toml");
+        std::fs::write(&above, "[daemons.up]\nrun = \"true\"\n").unwrap();
+        assert_eq!(
+            previously_auto_started(&state),
+            [root.clone(), used.clone()].into()
+        );
+        std::fs::write(&above, "[daemons.up]\nrun = \"true\"\nauto = [\"start\"]\n").unwrap();
         assert_eq!(previously_auto_started(&state), [used].into());
     }
 

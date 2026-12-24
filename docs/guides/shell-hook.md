@@ -69,8 +69,10 @@ WARN  not starting daemons automatically: ~/projects/myapp is not trusted. To tr
 - A git worktree is trusted along with the same directory of its main checkout.
 - A daemon that depends on one in an untrusted project does not start on entry until
   you trust that project too.
-- `~/.config/pitchfork/config.toml`, `/etc/pitchfork/config.toml` and files you
-  registered with `pitchfork config add` are yours, so they need no trust.
+- `~/.config/pitchfork/config.toml` and `/etc/pitchfork/config.toml` are yours, so
+  they need no trust. Neither do files you registered with `pitchfork config add`,
+  but if the project also has a `pitchfork.toml` of its own, their daemons wait
+  until you trust it, because they run with its settings.
 - `pitchfork start` and the other commands you type work in any project.
 
 `pitchfork trust --show` lists the projects that apply to the current directory, and

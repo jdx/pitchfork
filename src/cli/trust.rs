@@ -128,10 +128,7 @@ impl Trust {
     fn named_dir(&self, path: &Path) -> Result<PathBuf> {
         let normalized = extra_configs::normalize(path);
         // A project that is gone can still be taken off the list.
-        if self.untrust {
-            return Ok(normalized);
-        }
-        if normalized.is_file() {
+        if !self.untrust && normalized.is_file() {
             bail!(
                 "{} is a file; name the project directory{}",
                 trust::display(path),
@@ -145,6 +142,9 @@ impl Trust {
         let project = trust::project_dir_of(&config)
             .filter(|_| config.exists())
             .unwrap_or(&normalized);
+        if self.untrust {
+            return Ok(project.to_path_buf());
+        }
         if !trust::projects_above(&normalized)
             .iter()
             .any(|dir| dir == project)

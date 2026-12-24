@@ -156,14 +156,15 @@ impl Start {
         let mut gated_config = None;
         let ids: Vec<DaemonId> = if let Some(gate) = gate {
             let ids = PitchforkToml::resolve_ids(&self.id)?;
-            let (ids, config) = tokio::task::spawn_blocking(move || gate.startable(ids))
+            let startable = tokio::task::spawn_blocking(move || gate.startable(ids))
                 .await
                 .into_diagnostic()??;
-            if ids.is_empty() {
+            startable.warn_if_held_back(|_| true);
+            if startable.ids.is_empty() {
                 return Ok(());
             }
-            gated_config = Some(config);
-            ids
+            gated_config = Some(startable.config);
+            startable.ids
         } else if self.all {
             IpcClient::get_all_configured_daemons()?
         } else if self.global {

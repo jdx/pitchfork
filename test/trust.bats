@@ -79,6 +79,10 @@ EOF
   run pitchfork trust "$TEST_TEMP_DIR/repo/.config"
   assert_success
   assert_output --partial "trusted $TEST_TEMP_DIR/repo;"
+  run pitchfork trust --untrust "$TEST_TEMP_DIR/repo/.config"
+  assert_success
+  run pitchfork trust --show "$TEST_TEMP_DIR/repo"
+  assert_output --partial "repo: untrusted"
 }
 
 @test "project enter starts nothing in a project until it is trusted" {
@@ -95,6 +99,31 @@ EOF
   run pitchfork project enter --pid $$ --directory "$TEST_TEMP_DIR/repo"
   assert_success
   wait_for_status repo/svc running
+}
+
+@test "project enter does not start the supervisor in an untrusted project" {
+  project "$TEST_TEMP_DIR/repo" repo
+  mkdir "$TEST_TEMP_DIR/other"
+  cat > "$TEST_TEMP_DIR/other/pitchfork.toml" <<TOML
+namespace = "other"
+
+[daemons.job]
+run = "touch '$TEST_TEMP_DIR/other.ran'"
+cron = "* * * * * *"
+TOML
+  run pitchfork trust "$TEST_TEMP_DIR/repo"
+  assert_success
+  run pitchfork supervisor stop
+  assert_success
+
+  # A supervisor runs the cron jobs of the directory it is started in.
+  export PITCHFORK_CRON_CHECK_INTERVAL=1s
+  cd "$TEST_TEMP_DIR/other"
+  run pitchfork project enter --pid $$ --directory "$TEST_TEMP_DIR/repo"
+  assert_success
+  wait_for_status repo/svc running
+  sleep 3
+  [[ ! -e "$TEST_TEMP_DIR/other.ran" ]]
 }
 
 @test "trust --untrust and --show" {
@@ -227,6 +256,20 @@ TOML
   [[ ! -e "$TEST_TEMP_DIR/db.ran" ]]
   [[ ! -e "$TEST_TEMP_DIR/web.ran" ]]
 
+  # The warning is for entering the project, not for every cd in it.
+  mkdir "$TEST_TEMP_DIR/app/src"
+  enter "$TEST_TEMP_DIR/app/src"
+  refute_output --partial "not trusted"
+
+  # A configuration that cannot be read holds it back too.
+  mv "$TEST_TEMP_DIR/db/pitchfork.toml" "$TEST_TEMP_DIR/db.toml"
+  echo "not toml" > "$TEST_TEMP_DIR/db/pitchfork.toml"
+  enter "$TEST_TEMP_DIR"
+  enter "$TEST_TEMP_DIR/app"
+  assert_output --partial "db is not trusted"
+  [[ ! -e "$TEST_TEMP_DIR/web.ran" ]]
+  mv "$TEST_TEMP_DIR/db.toml" "$TEST_TEMP_DIR/db/pitchfork.toml"
+
   run pitchfork trust "$TEST_TEMP_DIR/db"
   assert_success
   enter "$TEST_TEMP_DIR/app"
@@ -235,7 +278,7 @@ TOML
   [[ -e "$TEST_TEMP_DIR/db.ran" ]]
 }
 
-@test "a registered file starts its daemons in an untrusted project" {
+@test "a registered file waits for an untrusted project it is registered for" {
   mkdir -p "$HOME/.config/pitchfork"
   project "$TEST_TEMP_DIR/repo" repo
   cat > "$TEST_TEMP_DIR/mine.toml" <<TOML
@@ -252,13 +295,20 @@ dir = "$TEST_TEMP_DIR/repo"
 config = ["$TEST_TEMP_DIR/mine.toml"]
 TOML
 
+  # Its daemons run with the project's settings, which can name programs.
   enter "$TEST_TEMP_DIR/repo"
   assert_output --partial "repo is not trusted"
-  wait_for_file "$TEST_TEMP_DIR/extra.ran"
+  [[ ! -e "$TEST_TEMP_DIR/extra.ran" ]]
   [[ ! -e "$TEST_TEMP_DIR/repo.ran" ]]
+
+  # Registering it is enough where there is no other configuration.
+  rm "$TEST_TEMP_DIR/repo/pitchfork.toml"
+  enter "$TEST_TEMP_DIR/repo"
+  refute_output --partial "not trusted"
+  wait_for_file "$TEST_TEMP_DIR/extra.ran"
 }
 
-@test "a relative PITCHFORK_CONFIG starts its daemons in an untrusted project" {
+@test "a relative PITCHFORK_CONFIG starts its daemons in a trusted project" {
   project "$TEST_TEMP_DIR/repo" repo
   cat > "$TEST_TEMP_DIR/mine.toml" <<TOML
 namespace = "mine"
@@ -272,13 +322,19 @@ TOML
   export PITCHFORK_CONFIG=../mine.toml
   enter "$TEST_TEMP_DIR/repo"
   assert_output --partial "repo is not trusted"
+  [[ ! -e "$TEST_TEMP_DIR/extra.ran" ]]
+
+  run pitchfork trust
+  assert_success
+  enter "$TEST_TEMP_DIR/repo"
   wait_for_file "$TEST_TEMP_DIR/extra.ran"
-  [[ ! -e "$TEST_TEMP_DIR/repo.ran" ]]
 }
 
 @test "an untrusted project cannot hide the warning about it" {
   project "$TEST_TEMP_DIR/repo" repo
   printf '\n[settings.general]\nlog_level = "error"\n' >> "$TEST_TEMP_DIR/repo/pitchfork.toml"
+  # The environment would win over the project's setting.
+  unset PITCHFORK_LOG
   enter "$TEST_TEMP_DIR/repo"
   assert_output --partial "repo is not trusted"
 }
