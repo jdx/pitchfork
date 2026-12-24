@@ -80,6 +80,7 @@ pub const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("supervisor", Read),
     ("supervisor status", Read),
     ("supervisor stop", Write),
+    ("trust", Write),
     ("usage", Read),
     ("wait", Read),
 ];

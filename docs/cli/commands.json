@@ -5298,6 +5298,82 @@
         "examples": [],
         "headings": []
       },
+      "trust": {
+        "full_cmd": [
+          "trust"
+        ],
+        "usage": "trust [--untrust] [--show] [DIR]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "DIR",
+            "usage": "[DIR]…",
+            "help": "Project directories (default: the nearest project at or above the current directory)",
+            "help_first_line": "Project directories (default: the nearest project at or above the current directory)",
+            "required": false,
+            "double_dash": "Optional",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "untrust",
+            "usage": "--untrust",
+            "help": "Stop trusting the projects",
+            "help_first_line": "Stop trusting the projects",
+            "short": [],
+            "long": [
+              "untrust"
+            ],
+            "hide": false,
+            "global": false,
+            "conflicts": [
+              "--show"
+            ]
+          },
+          {
+            "name": "show",
+            "usage": "--show",
+            "help": "Show whether the projects that apply to a directory are trusted",
+            "help_first_line": "Show whether the projects that apply to a directory are trusted",
+            "short": [],
+            "long": [
+              "show"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "write",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Let a project start its daemons automatically",
+        "help_long": "Let a project start its daemons automatically\n\nEntering a directory starts the daemons its pitchfork.toml marks with\n`auto = [\"start\"]`, but only in projects you have trusted, since a cloned\nrepository could otherwise run commands as soon as you `cd` into it. Trust\napplies to the pitchfork.toml files of one directory, whatever they contain\nlater, and to the same directory in the repository's git worktrees. It does\nnot extend to projects in subdirectories.\n\nCommands such as `pitchfork start` work in any project, trusted or not.\n\nExamples:\n\n    pitchfork trust                 Trust the project in this directory\n    pitchfork trust ~/src/api       Trust another project\n    pitchfork trust --show          Show which projects here are trusted\n    pitchfork trust --untrust       Stop trusting the project",
+        "name": "trust",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
       "tui": {
         "full_cmd": [
           "tui"

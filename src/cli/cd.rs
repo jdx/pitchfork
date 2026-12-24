@@ -1,6 +1,8 @@
 use crate::daemon_id::DaemonId;
 use crate::ipc::client::IpcClient;
-use crate::pitchfork_toml::{PitchforkToml, PitchforkTomlAuto};
+use crate::pitchfork_toml::PitchforkTomlAuto;
+use crate::state_file::StateFile;
+use crate::trust::Gate;
 use crate::{Result, env};
 use duct::cmd;
 use itertools::Itertools;
@@ -16,11 +18,27 @@ pub struct Cd {
 
 impl Cd {
     pub async fn run(&self) -> Result<()> {
-        if let Ok(ipc) = IpcClient::connect(true).await {
+        let mut gate = Gate::for_dir(&env::CWD);
+        // The warning is for entering an untrusted project, not for every `cd`
+        // inside it.
+        let already_warned = !gate.is_open()
+            && StateFile::read(&*env::PITCHFORK_STATE_FILE).is_ok_and(|state| {
+                state
+                    .shell_dirs
+                    .get(&self.shell_pid.to_string())
+                    .is_some_and(|previous| gate.covers(previous))
+            });
+        gate.apply();
+        // Without a directory to use, a supervisor started here would take its
+        // settings from the untrusted project.
+        if let Ok(ipc) = IpcClient::connect(gate.base.is_some()).await {
             ipc.update_shell_dir(self.shell_pid, env::CWD.clone())
                 .await?;
 
-            let pt = PitchforkToml::all_merged()?;
+            let pt = gate.config()?;
+            if !already_warned {
+                gate.warn_if_withheld(&env::CWD, &pt);
+            }
             let to_start = pt
                 .daemons
                 .iter()

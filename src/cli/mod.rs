@@ -36,6 +36,7 @@ mod start;
 mod status;
 mod stop;
 mod supervisor;
+mod trust;
 mod tui;
 mod usage;
 mod wait;
@@ -106,6 +107,7 @@ enum Commands {
     Stop(stop::Stop),
     #[usage(alias = "sup")]
     Supervisor(supervisor::Supervisor),
+    Trust(trust::Trust),
     Tui(tui::Tui),
     #[usage(hide)]
     Usage(usage::Usage),
@@ -223,6 +225,7 @@ async fn dispatch(command: Commands) -> Result<()> {
         Commands::Status(status) => status.run().await,
         Commands::Stop(stop) => stop.run().await,
         Commands::Supervisor(supervisor) => supervisor.run().await,
+        Commands::Trust(trust) => trust.run().await,
         Commands::Tui(tui) => tui.run().await,
         Commands::Usage(usage) => usage.run().await,
         Commands::Wait(wait) => wait.run().await,

@@ -94,6 +94,8 @@ that should follow your project sessions:
 auto = ["start", "stop"]
 ```
 
+Then [trust the project](/guides/shell-hook#trust) by running `pitchfork trust` in it.
+
 Services start when you enter the project. Once the last tracked session leaves,
 they become eligible to stop after the configured delay (one minute by default).
 

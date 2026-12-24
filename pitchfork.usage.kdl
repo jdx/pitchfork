@@ -1407,6 +1407,31 @@ Run as root on behalf of this user, as if started with sudo by them
         flag "-h --help" help="Print help" action=help builtin=#true
     }
 }
+cmd trust help="Let a project start its daemons automatically" effect=write {
+    long_help #"""
+Let a project start its daemons automatically
+
+Entering a directory starts the daemons its pitchfork.toml marks with
+`auto = ["start"]`, but only in projects you have trusted, since a cloned
+repository could otherwise run commands as soon as you `cd` into it. Trust
+applies to the pitchfork.toml files of one directory, whatever they contain
+later, and to the same directory in the repository's git worktrees. It does
+not extend to projects in subdirectories.
+
+Commands such as `pitchfork start` work in any project, trusted or not.
+
+Examples:
+
+    pitchfork trust                 Trust the project in this directory
+    pitchfork trust ~/src/api       Trust another project
+    pitchfork trust --show          Show which projects here are trusted
+    pitchfork trust --untrust       Stop trusting the project
+"""#
+    flag --untrust help="Stop trusting the projects" conflicts=--show
+    flag --show help="Show whether the projects that apply to a directory are trusted"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[DIR]..." help="Project directories (default: the nearest project at or above the current directory)"
+}
 cmd tui help="Launch the interactive TUI dashboard" {
     long_help #"""
 Launch the interactive TUI dashboard

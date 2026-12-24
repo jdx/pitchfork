@@ -527,6 +527,8 @@ auto = ["start"]
 TOML
 
   # First entry runs it.
+  run pitchfork trust
+  assert_success
   run pitchfork cd --shell-pid $$
   assert_success
   wait_for_logs migrate "migration ran" 10
@@ -564,6 +566,8 @@ oneshot = true
 auto = ["start"]
 TOML
 
+  run pitchfork trust
+  assert_success
   run pitchfork cd --shell-pid $$
   wait_for_logs migrate "Failed after 0!" 10
   run pitchfork status migrate
@@ -594,6 +598,8 @@ auto = ["start"]
 ready_delay = 1
 TOML
 
+  run pitchfork trust
+  assert_success
   run pitchfork cd --shell-pid $$
   assert_success
   wait_for_logs migrate "migration ran" 10
@@ -625,6 +631,8 @@ oneshot = true
 auto = ["start"]
 TOML
 
+  run pitchfork trust
+  assert_success
   run pitchfork cd --shell-pid $$
   assert_success
   wait_for_logs task "ran once" 10
