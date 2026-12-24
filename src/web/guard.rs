@@ -21,7 +21,8 @@ pub(super) struct Guard(Arc<Inner>);
 
 struct Inner {
     token: String,
-    /// Extra hostnames from `web.allowed_hosts`, lowercase.
+    /// The entries of `web.allowed_hosts`, lowercase, with their port if they
+    /// name one.
     allowed: Vec<String>,
     /// Whether `Host` is checked. A listener open to the network is reached by
     /// names pitchfork cannot know, so there it is only checked once
@@ -33,7 +34,7 @@ impl Guard {
     pub(super) fn new(token: &str, loopback: bool, allowed_hosts: &str) -> Self {
         let allowed: Vec<String> = allowed_hosts
             .split(',')
-            .map(|h| hostname(h.trim()))
+            .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect();
         Self(Arc::new(Inner {
@@ -82,7 +83,11 @@ impl Guard {
 
     fn is_allowed_host(&self, authority: &str) -> bool {
         let host = hostname(authority);
-        is_local_name(&host) || self.0.allowed.contains(&host)
+        is_local_name(&host) || self.is_configured_name(&host)
+    }
+
+    fn is_configured_name(&self, host: &str) -> bool {
+        self.0.allowed.iter().any(|a| hostname(a) == host)
     }
 
     fn is_cross_origin(&self, headers: &HeaderMap, host: Option<&str>) -> bool {
@@ -100,11 +105,25 @@ impl Guard {
         };
         // A page can only add X-Forwarded-Host to a request to another origin
         // after a CORS preflight, which this server never grants.
-        let same = [host, header_str(headers, "x-forwarded-host")]
+        let forwarded = header_str(headers, "x-forwarded-host");
+        let same = [host, forwarded]
             .into_iter()
             .flatten()
             .any(|h| h.eq_ignore_ascii_case(authority));
-        !same && !self.0.allowed.contains(&hostname(authority))
+        if same {
+            return false;
+        }
+        // A proxy that rewrites `Host` and says nothing about the original
+        // leaves only the setting to go by. The whole entry has to match, port
+        // included: another port on the same name is another origin.
+        let rewritten = forwarded.is_none()
+            && !host.is_some_and(|host| self.is_configured_name(&hostname(host)));
+        !(rewritten
+            && self
+                .0
+                .allowed
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(authority)))
     }
 }
 
@@ -273,5 +292,33 @@ mod tests {
         ] {
             assert!(allowed(&guard, Method::POST, &headers), "{headers:?}");
         }
+    }
+
+    #[test]
+    fn configured_origins_match_with_their_port() {
+        let guard = Guard::new("", true, "Pitchfork.test, other.test:8443");
+        let post =
+            |host, origin| allowed(&guard, Method::POST, &[("host", host), ("origin", origin)]);
+        // Behind a proxy that rewrites Host
+        assert!(post("localhost:3120", "http://pitchfork.test"));
+        assert!(post("localhost:3120", "http://other.test:8443"));
+        assert!(!post("localhost:3120", "http://pitchfork.test:8080"));
+        assert!(!post("localhost:3120", "http://other.test"));
+        // Behind one that keeps it, the origin has to match it
+        assert!(post("pitchfork.test", "http://pitchfork.test"));
+        assert!(!post("pitchfork.test", "http://pitchfork.test:8080"));
+        assert!(!post("pitchfork.test:9000", "http://pitchfork.test"));
+        // The port of an entry does not limit the Host check
+        assert!(allowed(&guard, Method::GET, &[("host", "other.test:80")]));
+        // A proxy that names the original host is taken at its word
+        assert!(!allowed(
+            &guard,
+            Method::POST,
+            &[
+                ("host", "localhost:3120"),
+                ("x-forwarded-host", "pitchfork.test:9000"),
+                ("origin", "http://pitchfork.test"),
+            ]
+        ));
     }
 }
