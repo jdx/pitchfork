@@ -356,7 +356,12 @@ pub async fn serve(port: u16, web_path: Option<String>) -> Result<()> {
             )
             .nest(&base_path, inner)
     };
-    let guard = Guard::new(&token, is_loopback(bind_address), &s.web.allowed_hosts);
+    let guard = Guard::new(
+        &token,
+        is_loopback(bind_address),
+        tls_config.is_some(),
+        &s.web.allowed_hosts,
+    );
     let app = guarded(app, guard);
 
     let (listener, actual_port) = try_bind(bind_address, port, port_attempts).await?;
@@ -408,7 +413,12 @@ pub async fn serve_api(port: u16, _web_path: Option<String>) -> Result<()> {
         eprintln!("pitchfork API security token (auto-generated): {}", token);
     }
 
-    let guard = Guard::new(&token, is_loopback(bind_address), &s.web.allowed_hosts);
+    let guard = Guard::new(
+        &token,
+        is_loopback(bind_address),
+        false,
+        &s.web.allowed_hosts,
+    );
     let app = guarded(api_router(token), guard);
 
     let (listener, _actual_port) = try_bind(bind_address, port, port_attempts).await?;
@@ -430,7 +440,7 @@ mod tests {
         let _ = crate::tls::ring_provider().install_default();
         let app = guarded(
             api_router(String::new()).fallback(static_handler),
-            Guard::new("", true, ""),
+            Guard::new("", true, false, ""),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

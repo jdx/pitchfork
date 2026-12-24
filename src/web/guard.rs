@@ -28,10 +28,12 @@ struct Inner {
     /// names pitchfork cannot know, so there it is only checked once
     /// `web.allowed_hosts` says what they are.
     check_host: bool,
+    /// Whether the listener itself serves HTTPS, so that its own pages do too.
+    https: bool,
 }
 
 impl Guard {
-    pub(super) fn new(token: &str, loopback: bool, allowed_hosts: &str) -> Self {
+    pub(super) fn new(token: &str, loopback: bool, https: bool, allowed_hosts: &str) -> Self {
         let allowed: Vec<String> = allowed_hosts
             .split(',')
             .map(|h| h.trim().to_ascii_lowercase())
@@ -41,6 +43,7 @@ impl Guard {
             token: token.to_string(),
             check_host: loopback || !allowed.is_empty(),
             allowed,
+            https,
         }))
     }
 
@@ -100,33 +103,34 @@ impl Guard {
             // Not a browser: they send an Origin with every such request.
             return false;
         };
-        let Some((_, authority)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
+        let Some((scheme, authority)) = origin.to_str().ok().and_then(|o| o.split_once("://"))
+        else {
             return true;
         };
         // A page can only add X-Forwarded-Host to a request to another origin
         // after a CORS preflight, which this server never grants.
         let forwarded = header_str(headers, "x-forwarded-host");
-        let same = [host, forwarded]
-            .into_iter()
-            .flatten()
-            .any(|h| h.eq_ignore_ascii_case(authority));
-        if same {
+        // Browsers leave the scheme's default port out of an Origin.
+        let default_port = if scheme == "https" { ":443" } else { ":80" };
+        let is_origin = |h: &str| {
+            h.strip_suffix(default_port)
+                .unwrap_or(h)
+                .eq_ignore_ascii_case(authority)
+        };
+        // Behind a proxy only the proxy knows the scheme the browser used.
+        let own_scheme = !self.0.https || scheme == "https";
+        if (own_scheme && host.is_some_and(is_origin)) || forwarded.is_some_and(is_origin) {
             return false;
         }
         // A proxy that rewrites `Host` and says nothing about the original
         // leaves only the setting to go by. The whole entry has to match, port
         // included: another port on the same name is another origin.
-        let listed = self
-            .0
-            .allowed
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(authority));
+        let listed = self.0.allowed.iter().any(|a| is_origin(a));
         let rewritten = forwarded.is_none()
             && host.is_none_or(|host| {
                 let name = hostname(host);
                 // nginx's `Host $host` keeps the name and drops the port.
-                !self.is_configured_name(&name)
-                    || (host.eq_ignore_ascii_case(&name) && hostname(authority) == name)
+                !self.is_configured_name(&name) || (!has_port(host) && hostname(authority) == name)
             });
         !(rewritten && listed)
     }
@@ -158,6 +162,15 @@ fn hostname(authority: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Whether an `authority` names a port.
+fn has_port(authority: &str) -> bool {
+    match authority.rsplit_once(']') {
+        Some((_, rest)) => rest.starts_with(':'),
+        // More than one colon is a bare IPv6 address, not a port.
+        None => authority.matches(':').count() == 1,
+    }
+}
+
 /// `localhost`, a name under it, or an IP address.
 fn is_local_name(host: &str) -> bool {
     host == "localhost"
@@ -184,7 +197,7 @@ mod tests {
 
     #[test]
     fn local_hosts_are_allowed() {
-        let guard = Guard::new("", true, "");
+        let guard = Guard::new("", true, false, "");
         for host in [
             "localhost",
             "localhost:3120",
@@ -199,7 +212,7 @@ mod tests {
 
     #[test]
     fn other_hosts_are_refused_on_loopback() {
-        let guard = Guard::new("", true, "");
+        let guard = Guard::new("", true, false, "");
         for host in [
             "example.com",
             "example.com:3120",
@@ -214,7 +227,7 @@ mod tests {
 
     #[test]
     fn http2_authority_is_checked() {
-        let guard = Guard::new("", true, "");
+        let guard = Guard::new("", true, false, "");
         let to = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
         assert!(guard.refusal(&to("https://localhost:3120/")).is_none());
         assert!(guard.refusal(&to("https://example.com:3120/")).is_some());
@@ -222,7 +235,7 @@ mod tests {
 
     #[test]
     fn configured_hosts_are_allowed() {
-        let guard = Guard::new("", true, "Ps.Example.com, other.test");
+        let guard = Guard::new("", true, false, "Ps.Example.com, other.test");
         assert!(allowed(&guard, Method::GET, &[("host", "ps.example.com")]));
         assert!(allowed(&guard, Method::GET, &[("host", "other.test:80")]));
         assert!(!allowed(&guard, Method::GET, &[("host", "example.com")]));
@@ -231,9 +244,13 @@ mod tests {
     #[test]
     fn network_listener_checks_host_only_when_configured() {
         let host = [("host", "devbox.lan:3120")];
-        assert!(allowed(&Guard::new("t", false, ""), Method::GET, &host));
+        assert!(allowed(
+            &Guard::new("t", false, false, ""),
+            Method::GET,
+            &host
+        ));
         assert!(!allowed(
-            &Guard::new("t", false, "a.lan"),
+            &Guard::new("t", false, false, "a.lan"),
             Method::GET,
             &host
         ));
@@ -241,7 +258,7 @@ mod tests {
 
     #[test]
     fn valid_token_skips_the_checks() {
-        let guard = Guard::new("secret", true, "");
+        let guard = Guard::new("secret", true, false, "");
         let with = |token| {
             [
                 ("host", "pitchfork.example.com"),
@@ -252,12 +269,16 @@ mod tests {
         assert!(allowed(&guard, Method::POST, &with("secret")));
         assert!(!allowed(&guard, Method::POST, &with("wrong")));
         // With no token configured, an empty one proves nothing.
-        assert!(!allowed(&Guard::new("", true, ""), Method::POST, &with("")));
+        assert!(!allowed(
+            &Guard::new("", true, false, ""),
+            Method::POST,
+            &with("")
+        ));
     }
 
     #[test]
     fn cross_origin_changes_are_refused() {
-        let guard = Guard::new("", true, "");
+        let guard = Guard::new("", true, false, "");
         for from in [
             ("sec-fetch-site", "cross-site"),
             ("sec-fetch-site", "same-site"),
@@ -276,7 +297,7 @@ mod tests {
 
     #[test]
     fn own_and_non_browser_changes_are_allowed() {
-        let guard = Guard::new("", true, "");
+        let guard = Guard::new("", true, false, "");
         let host = ("host", "localhost:3120");
         for headers in [
             // curl
@@ -301,7 +322,7 @@ mod tests {
 
     #[test]
     fn configured_origins_match_with_their_port() {
-        let guard = Guard::new("", true, "Pitchfork.test, other.test:8443");
+        let guard = Guard::new("", true, false, "Pitchfork.test, other.test:8443");
         let post =
             |host, origin| allowed(&guard, Method::POST, &[("host", host), ("origin", origin)]);
         // Behind a proxy that rewrites Host
@@ -330,5 +351,34 @@ mod tests {
                 ("origin", "http://pitchfork.test"),
             ]
         ));
+    }
+
+    #[test]
+    fn https_listener_refuses_its_plain_http_origin() {
+        let post = |https, headers: &[(&str, &str)]| {
+            allowed(
+                &Guard::new("", true, https, "a.test"),
+                Method::POST,
+                headers,
+            )
+        };
+        let host = ("host", "a.test:3120");
+        assert!(post(true, &[host, ("origin", "https://a.test:3120")]));
+        assert!(!post(true, &[host, ("origin", "http://a.test:3120")]));
+        // A proxy in front of a plain HTTP listener may serve HTTPS.
+        assert!(post(false, &[host, ("origin", "https://a.test:3120")]));
+    }
+
+    #[test]
+    fn default_ports_and_ipv6_origins_match() {
+        let guard = Guard::new("", true, false, "pitchfork.test, [2001:db8::1]:8443");
+        let post =
+            |host, origin| allowed(&guard, Method::POST, &[("host", host), ("origin", origin)]);
+        assert!(post("pitchfork.test:80", "http://pitchfork.test"));
+        assert!(post("pitchfork.test:443", "https://pitchfork.test"));
+        assert!(!post("pitchfork.test:443", "http://pitchfork.test"));
+        assert!(post("[2001:db8::1]", "http://[2001:db8::1]:8443"));
+        assert!(!post("[2001:db8::1]", "http://[2001:db8::1]:9000"));
+        assert!(!post("[2001:db8::1]:3120", "http://[2001:db8::1]:8443"));
     }
 }
