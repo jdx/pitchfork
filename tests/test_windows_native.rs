@@ -227,6 +227,41 @@ impl NativeTest {
             .unwrap_or_else(|error| panic!("invalid status JSON: {error}: {}", text(&output)))
     }
 
+    /// Wait until the daemon's log holds every string in `expected`.
+    ///
+    /// A daemon can finish before the separate log sink has committed its
+    /// output, so a single read of the log can come too early.
+    fn wait_for_logs(&self, id: &str, expected: &[&str]) {
+        let deadline = Instant::now() + DEADLINE;
+        let poll_interval = Duration::from_millis(100);
+        let mut last_logs = String::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "expected {expected:?} in the log of {id}, got:\n{last_logs}\n{}",
+                self.supervisor_log()
+            );
+            let output = output_with_deadline(self.command(&["logs", id, "-n", "50"]), remaining)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{error}\nLast captured logs:\n{last_logs}\n{}",
+                        self.supervisor_log()
+                    )
+                });
+            last_logs = text(&output);
+            assert!(output.status.success(), "{last_logs}");
+            if expected.iter().all(|line| last_logs.contains(line)) {
+                return;
+            }
+            // If there is less than a full interval left, make the final
+            // read now rather than waking up after the deadline.
+            if deadline.saturating_duration_since(Instant::now()) > poll_interval {
+                std::thread::sleep(poll_interval);
+            }
+        }
+    }
+
     fn config(&self, contents: &str) {
         std::fs::write(
             self.root.join("pitchfork.toml"),
@@ -354,14 +389,11 @@ env = {{ NATIVE_VALUE = 'from daemon' }}
                 run = toml::Value::String(run)
             ));
             test.success(&["start", "demo", "--quiet"]);
-            let logs = text(&test.success(&["logs", "demo", "-n", "20"]));
-            assert!(
-                logs.contains("argument=[a b]"),
-                "shell={shell} mise={mise}: {logs}"
-            );
-            assert!(logs.contains("daemon=[from daemon]"), "{logs}");
             let expected = if mise { "mise=[active]" } else { "mise=[]" };
-            assert!(logs.contains(expected), "shell={shell} mise={mise}: {logs}");
+            test.wait_for_logs(
+                "demo",
+                &["argument=[a b]", "daemon=[from daemon]", expected],
+            );
             let status = test.status("demo");
             assert_eq!(status["status"], "completed", "{status}");
             assert!(status["pid"].is_null(), "{status}");
@@ -410,10 +442,10 @@ mise = true
     assert!(!start.status.success(), "{}", text(&start));
     let wait = test.run(&["wait", "demo"]);
     assert_eq!(wait.status.code(), Some(37), "{}", text(&wait));
-    let logs = text(&test.success(&["logs", "demo", "-n", "20"]));
-    assert!(logs.contains("[expanded value]"), "{logs}");
-    assert!(logs.contains("[from mise template]"), "{logs}");
-    assert!(logs.contains("argument=[a b]"), "{logs}");
+    test.wait_for_logs(
+        "demo",
+        &["[expanded value]", "[from mise template]", "argument=[a b]"],
+    );
 }
 
 #[test]
@@ -447,37 +479,7 @@ mise = true
             shell = toml::Value::String(shell.to_string()),
         ));
         test.success(&["start", "demo", "--quiet"]);
-        // A successful oneshot may return before its separate log sink has
-        // committed the output. Wait for the two lines, not just the process.
-        let deadline = Instant::now() + DEADLINE;
-        let poll_interval = Duration::from_millis(100);
-        let mut last_logs = String::new();
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "{shell}: expected quoted first argument and empty second argument, got:\n{last_logs}\n{}",
-                test.supervisor_log()
-            );
-            let output =
-                output_with_deadline(test.command(&["logs", "demo", "-n", "20"]), remaining)
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "{shell}: {error}\nLast captured logs:\n{last_logs}\n{}",
-                            test.supervisor_log()
-                        )
-                    });
-            last_logs = text(&output);
-            assert!(output.status.success(), "{shell}: {last_logs}");
-            if last_logs.contains("first=[\"a b & c\"]") && last_logs.contains("second=[]") {
-                break;
-            }
-            // If there is less than a full interval left, make the final
-            // read now rather than waking up after the deadline.
-            if deadline.saturating_duration_since(Instant::now()) > poll_interval {
-                std::thread::sleep(poll_interval);
-            }
-        }
+        test.wait_for_logs("demo", &["first=[\"a b & c\"]", "second=[]"]);
         assert_eq!(test.status("demo")["status"], "completed");
     }
 }
@@ -978,6 +980,5 @@ on_stop = {on_stop}
     }
     test.success(&["stop", "demo"]);
     wait_for_file(&stopped);
-    let logs = text(&test.success(&["logs", "demo", "-n", "50"]));
-    assert!(logs.contains("READY"), "{logs}");
+    test.wait_for_logs("demo", &["READY"]);
 }
