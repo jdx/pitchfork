@@ -129,8 +129,8 @@ If a proxy on plain HTTP replaces `Host`, or drops the port from it, without set
 `pitchfork.example.com:8080`. Such a proxy in front of a web UI that serves
 [HTTPS](#https) has to set `X-Forwarded-Host` instead.
 
-If the proxy replaces `Host` with a name of its own, such as a container name, list
-that name as well. List only addresses that serve this web UI, since pages there may
+If the proxy replaces `Host` with a name that is not local, such as a container name,
+list that name as well and have the proxy set `X-Forwarded-Host`. List only addresses that serve this web UI, since pages there may
 make changes through it.
 
 Requests that carry a valid `X-Pitchfork-Token` are accepted under any name. On a

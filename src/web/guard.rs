@@ -389,6 +389,14 @@ mod tests {
                 ("origin", "http://ui.test:8080"),
             ]));
         }
+        // `Host` is a listed name of the proxy's own.
+        let named = Guard::new("", true, false, "ui.test:8080, backend");
+        let headers = [
+            ("host", "backend:3120"),
+            ("x-forwarded-host", "ui.test:8080"),
+            ("origin", "http://ui.test:8080"),
+        ];
+        assert!(allowed(&named, Method::POST, &headers));
         // nginx's `X-Forwarded-Host $host` drops the port, `Host` keeps it.
         let headers = |origin| {
             [
