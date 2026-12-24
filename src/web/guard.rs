@@ -117,9 +117,14 @@ impl Guard {
                 .unwrap_or(h)
                 .eq_ignore_ascii_case(authority)
         };
-        // Behind a proxy only the proxy knows the scheme the browser used.
-        let own_scheme = !self.0.https || scheme == "https";
-        if (own_scheme && host.is_some_and(is_origin)) || forwarded.is_some_and(is_origin) {
+        // A proxy that names the original host may serve another scheme.
+        if forwarded.is_some_and(is_origin) {
+            return false;
+        }
+        if self.0.https && scheme != "https" {
+            return true;
+        }
+        if host.is_some_and(is_origin) {
             return false;
         }
         // A proxy that rewrites `Host` and says nothing about the original
@@ -365,6 +370,24 @@ mod tests {
         let host = ("host", "a.test:3120");
         assert!(post(true, &[host, ("origin", "https://a.test:3120")]));
         assert!(!post(true, &[host, ("origin", "http://a.test:3120")]));
+        // Nor does the setting let it in
+        assert!(!post(
+            true,
+            &[("host", "a.test"), ("origin", "http://a.test")]
+        ));
+        assert!(!post(
+            true,
+            &[("host", "localhost:3120"), ("origin", "http://a.test")]
+        ));
+        // A proxy that says so may serve plain HTTP in front of it
+        assert!(post(
+            true,
+            &[
+                ("host", "localhost:3120"),
+                ("x-forwarded-host", "a.test"),
+                ("origin", "http://a.test"),
+            ]
+        ));
         // A proxy in front of a plain HTTP listener may serve HTTPS.
         assert!(post(false, &[host, ("origin", "https://a.test:3120")]));
     }

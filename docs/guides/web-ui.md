@@ -126,7 +126,8 @@ allowed_hosts = "pitchfork.example.com"   # separate several with commas
 
 If a proxy on plain HTTP replaces `Host`, or drops the port from it, without setting
 `X-Forwarded-Host`, write the entry as the browser shows it, with any port:
-`pitchfork.example.com:8080`.
+`pitchfork.example.com:8080`. Such a proxy in front of a web UI that serves
+[HTTPS](#https) has to set `X-Forwarded-Host` instead.
 
 Requests that carry a valid `X-Pitchfork-Token` are accepted under any name. On a
 non-loopback address, every name is accepted unless `allowed_hosts` is set.
