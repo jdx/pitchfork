@@ -117,7 +117,9 @@ impl Trust {
             let cwd = extra_configs::normalize(&env::CWD);
             return match trust::projects_above(&cwd).pop() {
                 Some(dir) => Ok(vec![dir]),
-                None => bail!("no pitchfork.toml in {} or above it", trust::display(&cwd)),
+                None => {
+                    bail!("no pitchfork.toml in {} or above it", trust::display(&cwd));
+                }
             };
         }
         self.dirs.iter().map(|dir| self.named_dir(dir)).collect()
@@ -138,9 +140,17 @@ impl Trust {
                     .unwrap_or_default()
             );
         }
-        if trust::projects_above(&normalized).last() != Some(&normalized) {
+        // A `.config` directory holds the configuration of the one above it.
+        let config = normalized.join("pitchfork.toml");
+        let project = trust::project_dir_of(&config)
+            .filter(|_| config.exists())
+            .unwrap_or(&normalized);
+        if !trust::projects_above(&normalized)
+            .iter()
+            .any(|dir| dir == project)
+        {
             bail!("no pitchfork.toml in {}", trust::display(path));
         }
-        Ok(normalized)
+        Ok(project.to_path_buf())
     }
 }

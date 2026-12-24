@@ -52,6 +52,35 @@ enter() {
   [[ -e "$TEST_TEMP_DIR/repo.ran" ]]
 }
 
+@test "the warning is given when only a project below has auto-start daemons" {
+  mkdir -p "$TEST_TEMP_DIR/repo"
+  cat >"$TEST_TEMP_DIR/repo/pitchfork.toml" <<EOF
+namespace = "repo"
+
+[daemons.svc]
+run = "sleep 60"
+EOF
+  project "$TEST_TEMP_DIR/repo/child" child
+
+  enter "$TEST_TEMP_DIR/repo"
+  refute_output --partial "not trusted"
+  enter "$TEST_TEMP_DIR/repo/child"
+  assert_output --partial "pitchfork trust $TEST_TEMP_DIR/repo $TEST_TEMP_DIR/repo/child"
+}
+
+@test "trust in a .config directory trusts the project above it" {
+  mkdir -p "$TEST_TEMP_DIR/repo/.config"
+  touch "$TEST_TEMP_DIR/repo/.config/pitchfork.toml"
+
+  cd "$TEST_TEMP_DIR/repo/.config"
+  run pitchfork trust
+  assert_success
+  assert_output --partial "trusted $TEST_TEMP_DIR/repo;"
+  run pitchfork trust "$TEST_TEMP_DIR/repo/.config"
+  assert_success
+  assert_output --partial "trusted $TEST_TEMP_DIR/repo;"
+}
+
 @test "project enter starts nothing in a project until it is trusted" {
   project "$TEST_TEMP_DIR/repo" repo
   cd "$TEST_TEMP_DIR"
@@ -166,4 +195,90 @@ TOML
 
   enter "$TEST_TEMP_DIR/new"
   assert_output --partial "new is not trusted"
+}
+
+@test "an untrusted project's daemon does not start as a dependency" {
+  mkdir -p "$HOME/.config/pitchfork" "$TEST_TEMP_DIR/app"
+  project "$TEST_TEMP_DIR/db" db
+  cat > "$HOME/.config/pitchfork/config.toml" <<TOML
+[namespaces.db]
+dir = "$TEST_TEMP_DIR/db"
+TOML
+  cat > "$TEST_TEMP_DIR/app/pitchfork.toml" <<TOML
+namespace = "app"
+
+[daemons.web]
+run = "touch '$TEST_TEMP_DIR/web.ran'; sleep 120"
+auto = ["start"]
+depends = ["db/svc"]
+ready_delay = 1
+
+[daemons.worker]
+run = "touch '$TEST_TEMP_DIR/worker.ran'; sleep 120"
+auto = ["start"]
+ready_delay = 1
+TOML
+  run pitchfork trust "$TEST_TEMP_DIR/app"
+  assert_success
+
+  enter "$TEST_TEMP_DIR/app"
+  assert_output --partial "db is not trusted"
+  wait_for_status app/worker running
+  [[ ! -e "$TEST_TEMP_DIR/db.ran" ]]
+  [[ ! -e "$TEST_TEMP_DIR/web.ran" ]]
+
+  run pitchfork trust "$TEST_TEMP_DIR/db"
+  assert_success
+  enter "$TEST_TEMP_DIR/app"
+  refute_output --partial "not trusted"
+  wait_for_status app/web running
+  [[ -e "$TEST_TEMP_DIR/db.ran" ]]
+}
+
+@test "a registered file starts its daemons in an untrusted project" {
+  mkdir -p "$HOME/.config/pitchfork"
+  project "$TEST_TEMP_DIR/repo" repo
+  cat > "$TEST_TEMP_DIR/mine.toml" <<TOML
+namespace = "mine"
+
+[daemons.extra]
+run = "touch '$TEST_TEMP_DIR/extra.ran'; sleep 120"
+auto = ["start"]
+ready_delay = 1
+TOML
+  cat > "$HOME/.config/pitchfork/config.toml" <<TOML
+[namespaces.mine]
+dir = "$TEST_TEMP_DIR/repo"
+config = ["$TEST_TEMP_DIR/mine.toml"]
+TOML
+
+  enter "$TEST_TEMP_DIR/repo"
+  assert_output --partial "repo is not trusted"
+  wait_for_file "$TEST_TEMP_DIR/extra.ran"
+  [[ ! -e "$TEST_TEMP_DIR/repo.ran" ]]
+}
+
+@test "a relative PITCHFORK_CONFIG starts its daemons in an untrusted project" {
+  project "$TEST_TEMP_DIR/repo" repo
+  cat > "$TEST_TEMP_DIR/mine.toml" <<TOML
+namespace = "mine"
+
+[daemons.extra]
+run = "touch '$TEST_TEMP_DIR/extra.ran'; sleep 120"
+auto = ["start"]
+ready_delay = 1
+TOML
+
+  export PITCHFORK_CONFIG=../mine.toml
+  enter "$TEST_TEMP_DIR/repo"
+  assert_output --partial "repo is not trusted"
+  wait_for_file "$TEST_TEMP_DIR/extra.ran"
+  [[ ! -e "$TEST_TEMP_DIR/repo.ran" ]]
+}
+
+@test "an untrusted project cannot hide the warning about it" {
+  project "$TEST_TEMP_DIR/repo" repo
+  printf '\n[settings.general]\nlog_level = "error"\n' >> "$TEST_TEMP_DIR/repo/pitchfork.toml"
+  enter "$TEST_TEMP_DIR/repo"
+  assert_output --partial "repo is not trusted"
 }

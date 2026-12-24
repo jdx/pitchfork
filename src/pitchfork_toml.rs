@@ -2133,7 +2133,16 @@ impl PitchforkToml {
     /// Core of [`Self::all_merged_all_namespaces`], parameterized by the
     /// starting directory so it is testable without touching the global `CWD`.
     pub(crate) fn all_merged_all_namespaces_from_blocking(start_dir: &Path) -> Result<Self> {
-        Self::merge_namespaces(start_dir, Self::read_global_namespaces())
+        Self::all_merged_all_namespaces_with(start_dir, Self::all_merged_from)
+    }
+
+    /// [`Self::all_merged_all_namespaces_from_blocking`], reading the
+    /// configuration that applies in each directory with `load`.
+    pub(crate) fn all_merged_all_namespaces_with(
+        start_dir: &Path,
+        load: impl Fn(&Path) -> Result<Self>,
+    ) -> Result<Self> {
+        Self::merge_namespaces(start_dir, Self::read_global_namespaces(), load)
     }
 
     /// [`Self::all_merged_all_namespaces`] for a caller that deletes what it
@@ -2141,7 +2150,11 @@ impl PitchforkToml {
     /// than an empty one.
     pub(crate) async fn all_merged_all_namespaces_strict() -> Result<Self> {
         match tokio::task::spawn_blocking(|| {
-            Self::merge_namespaces(&env::CWD, crate::namespace_registry::try_merged()?)
+            Self::merge_namespaces(
+                &env::CWD,
+                crate::namespace_registry::try_merged()?,
+                Self::all_merged_from,
+            )
         })
         .await
         {
@@ -2153,11 +2166,12 @@ impl PitchforkToml {
     fn merge_namespaces(
         start_dir: &Path,
         namespaces: IndexMap<String, NamespaceEntry>,
+        load: impl Fn(&Path) -> Result<Self>,
     ) -> Result<Self> {
-        let mut pt = Self::all_merged_from(start_dir)?;
+        let mut pt = load(start_dir)?;
 
         for (ns_name, entry) in namespaces {
-            match Self::all_merged_from(&entry.dir) {
+            match load(&entry.dir) {
                 Ok(ns_config) => {
                     for (daemon_id, daemon_config) in ns_config.daemons {
                         if !pt.daemons.contains_key(&daemon_id) {
@@ -2201,7 +2215,7 @@ impl PitchforkToml {
                 .unwrap_or_default();
             let worktrees = crate::proxy::worktree::discover_worktrees(&project_root);
             for wt in &worktrees {
-                let from_subdir = Self::all_merged_from(&wt.path.join(&subdir));
+                let from_subdir = load(&wt.path.join(&subdir));
                 let merged = match from_subdir {
                     // A broken `app/` config in one worktree must not hide the
                     // daemons its root config declares.
@@ -2211,7 +2225,7 @@ impl PitchforkToml {
                             wt.branch,
                             wt.path.join(&subdir).display()
                         );
-                        Self::all_merged_from(&wt.path)
+                        load(&wt.path)
                     }
                     result => result,
                 };
@@ -2232,7 +2246,7 @@ impl PitchforkToml {
                                         Some(declaring) => chain_envs
                                             .entry(declaring)
                                             .or_insert_with_key(|declaring| {
-                                                Self::all_merged_from(declaring)
+                                                load(declaring)
                                                     .map(|pt| pt.env)
                                                     .unwrap_or_else(|_| wt_config.env.clone())
                                             })
@@ -2331,7 +2345,7 @@ impl PitchforkToml {
     ///
     /// This is the original merge logic extracted from `all_merged_from` so that
     /// the cache layer can wrap it without duplicating the algorithm.
-    fn all_merged_from_uncached(paths: &[PathBuf]) -> Result<PitchforkToml> {
+    pub(crate) fn all_merged_from_uncached(paths: &[PathBuf]) -> Result<PitchforkToml> {
         Self::merge_paths(paths, None)
     }
 

@@ -1,11 +1,14 @@
 use crate::Result;
 use crate::cli::list::build_proxy_url;
 use crate::daemon_id::DaemonId;
+use crate::env;
 use crate::ipc::batch::{StartOptions, update_job_with_result};
 use crate::ipc::client::IpcClient;
 use crate::pitchfork_toml::PitchforkToml;
 use crate::settings::settings;
+use crate::trust::Gate;
 use crate::ui::style::{ncyan, ndim};
+use miette::IntoDiagnostic;
 use std::sync::Arc;
 
 /// Shared long help for the `start` command and its implicit fallback form.
@@ -139,10 +142,29 @@ impl Start {
             super::interactive::require_interactive_terminal()?;
         }
 
-        let ipc = Arc::new(IpcClient::connect(true).await?);
+        // Nobody asked for these daemons by name, so nothing comes from a
+        // project that is not trusted, dependencies included.
+        let gate = self.on_directory_enter.then(|| {
+            let mut gate = Gate::for_dir(&env::CWD);
+            gate.apply();
+            gate
+        });
+        let autostart = gate.as_ref().is_none_or(|gate| gate.base.is_some());
+        let ipc = Arc::new(IpcClient::connect(autostart).await?);
 
         // Compute daemon IDs to start
-        let ids: Vec<DaemonId> = if self.all {
+        let mut gated_config = None;
+        let ids: Vec<DaemonId> = if let Some(gate) = gate {
+            let ids = PitchforkToml::resolve_ids(&self.id)?;
+            let (ids, config) = tokio::task::spawn_blocking(move || gate.startable(ids))
+                .await
+                .into_diagnostic()??;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            gated_config = Some(config);
+            ids
+        } else if self.all {
             IpcClient::get_all_configured_daemons()?
         } else if self.global {
             IpcClient::get_global_configured_daemons()?
@@ -194,7 +216,10 @@ impl Start {
             ..Default::default()
         };
 
-        let result = ipc.start_daemons(&ids, opts).await?;
+        let result = match gated_config {
+            Some(config) => ipc.start_daemons_with_config(&ids, opts, config).await?,
+            None => ipc.start_daemons(&ids, opts).await?,
+        };
 
         // Apply all deferred job status updates.
         // Log streaming was already stopped inside each spawn task,

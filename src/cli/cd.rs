@@ -19,14 +19,12 @@ pub struct Cd {
 impl Cd {
     pub async fn run(&self) -> Result<()> {
         let mut gate = Gate::for_dir(&env::CWD);
-        // The warning is for entering an untrusted project, not for every `cd`
-        // inside it.
         let already_warned = !gate.is_open()
             && StateFile::read(&*env::PITCHFORK_STATE_FILE).is_ok_and(|state| {
                 state
                     .shell_dirs
                     .get(&self.shell_pid.to_string())
-                    .is_some_and(|previous| gate.covers(previous))
+                    .is_some_and(|previous| gate.warned_in(previous))
             });
         gate.apply();
         // Without a directory to use, a supervisor started here would take its
@@ -76,7 +74,12 @@ impl Cd {
                 args.push(id.qualified());
             }
             if args.len() > 4 {
-                cmd(&*env::PITCHFORK_BIN, args).run().into_diagnostic()?;
+                // `start` applies the gate itself. It has to run where the
+                // shell is, since PITCHFORK_CONFIG is relative to that.
+                cmd(&*env::PITCHFORK_BIN, args)
+                    .dir(&*env::CWD)
+                    .run()
+                    .into_diagnostic()?;
             }
             super::drain_notifications(&ipc).await;
         } else {

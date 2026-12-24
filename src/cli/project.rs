@@ -149,7 +149,7 @@ impl Enter {
             if args.len() > 2 {
                 let status = tokio::process::Command::new(&*env::PITCHFORK_BIN)
                     .args(&args)
-                    .current_dir(gate.base.as_deref().unwrap_or(&target_dir))
+                    .current_dir(&target_dir)
                     .status()
                     .await
                     .into_diagnostic()?;
