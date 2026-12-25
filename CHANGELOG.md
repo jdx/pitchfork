@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.42.0](https://github.com/jdx/pitchfork/compare/v2.41.0...v2.42.0) - 2026-12-25
+
+### Added
+
+- *(cd)* require pitchfork trust before a project's daemons start on entry ([#1302](https://github.com/jdx/pitchfork/pull/1302))
+
+### Fixed
+
+- *(web)* only answer to known hostnames and same-origin changes ([#1301](https://github.com/jdx/pitchfork/pull/1301))
+
+### Other
+
+- *(deps)* update rust crate demand to v2.4.4 ([#1304](https://github.com/jdx/pitchfork/pull/1304))
+
 ## [2.41.0](https://github.com/jdx/pitchfork/compare/v2.40.0...v2.41.0) - 2026-12-22
 
 ### Added
