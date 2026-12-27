@@ -1750,41 +1750,7 @@ impl Supervisor {
                 }
                 Err(e) => {
                     error!("daemon {id}: port check failed: {e}");
-                    // Convert PortError to structured IPC response
-                    if let Some(port_error) = e.downcast_ref::<PortError>() {
-                        match port_error {
-                            PortError::Claimed { .. } => {
-                                return Ok(IpcResponse::DaemonFailed {
-                                    error: e.to_string(),
-                                });
-                            }
-                            PortError::InUse {
-                                port,
-                                address,
-                                process,
-                                pid,
-                            } => {
-                                return Ok(IpcResponse::PortConflict {
-                                    port: *port,
-                                    process: process.clone(),
-                                    pid: *pid,
-                                    address: address.clone(),
-                                });
-                            }
-                            PortError::NoAvailablePort {
-                                start_port,
-                                attempts,
-                            } => {
-                                return Ok(IpcResponse::NoAvailablePort {
-                                    start_port: *start_port,
-                                    attempts: *attempts,
-                                });
-                            }
-                        }
-                    }
-                    return Ok(IpcResponse::DaemonFailed {
-                        error: e.to_string(),
-                    });
+                    return Ok(port_error_response(&e));
                 }
             }
         } else {
@@ -1793,35 +1759,20 @@ impl Supervisor {
             // the TCP readiness probe would immediately succeed and pitchfork
             // would falsely consider the daemon ready — routing proxy traffic to
             // the wrong process.
+            //
+            // Check only once: on macOS, a child that another start forks
+            // during one check can make a second check right after it find the
+            // port taken (see `bind_probe`).
             if let Some(port) = opts.ready_port.as_ref().and_then(|p| p.as_port())
                 && port > 0
             {
                 match claim_ports(id, &[port], false, 0, 1).await {
                     Ok((_, claim)) => port_claim = Some(claim),
-                    Err(e)
-                        if matches!(
-                            e.downcast_ref::<PortError>(),
-                            Some(PortError::Claimed { .. })
-                        ) =>
-                    {
-                        return Ok(IpcResponse::DaemonFailed {
-                            error: e.to_string(),
-                        });
+                    Err(e) => {
+                        error!("daemon {id}: port check failed: {e}");
+                        return Ok(port_error_response(&e));
                     }
-                    // Taken by a process: reported below with its details.
-                    Err(_) => {}
                 }
-            }
-            if let Some(port) = opts.ready_port.as_ref().and_then(|p| p.as_port())
-                && port > 0
-                && let Some((address, pid, process)) = detect_port_conflict(port).await
-            {
-                return Ok(IpcResponse::PortConflict {
-                    port,
-                    process,
-                    pid,
-                    address: Some(address),
-                });
             }
             (
                 Vec::new(),
@@ -4250,6 +4201,10 @@ async fn port_bind_conflict(port: u16) -> Option<std::net::IpAddr> {
 /// `SO_REUSEADDR` and don't listen share a port. A copy that doesn't listen
 /// can't accept connections either, so a `ready_port` check can't pass on it.
 /// A socket listening on the same address and port still makes the bind fail.
+///
+/// On macOS, a copy also makes a later bind to the *same* address and port
+/// fail, even though neither listens. So one start must not check a port twice
+/// in a row.
 #[cfg(unix)]
 fn bind_probe(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpSocket> {
     let socket = if addr.is_ipv4() {
@@ -4370,14 +4325,31 @@ async fn identify_port_owner(port: u16, conflict: std::net::IpAddr) -> (u32, Str
     .unwrap_or((0, "unknown".to_string()))
 }
 
-/// Detect whether a port is in use, and if so, where and by which process.
-///
-/// Combines `port_bind_conflict` (reliable bind probe) with `identify_port_owner`
-/// (best-effort process lookup).  Returns `None` when the port is free.
-async fn detect_port_conflict(port: u16) -> Option<(String, u32, String)> {
-    let address = port_bind_conflict(port).await?;
-    let (pid, process) = identify_port_owner(port, address).await;
-    Some((shown_address(address), pid, process))
+/// The response to a start whose port check ([`claim_ports`]) failed.
+fn port_error_response(error: &miette::Report) -> IpcResponse {
+    match error.downcast_ref::<PortError>() {
+        Some(PortError::InUse {
+            port,
+            address,
+            process,
+            pid,
+        }) => IpcResponse::PortConflict {
+            port: *port,
+            process: process.clone(),
+            pid: *pid,
+            address: address.clone(),
+        },
+        Some(PortError::NoAvailablePort {
+            start_port,
+            attempts,
+        }) => IpcResponse::NoAvailablePort {
+            start_port: *start_port,
+            attempts: *attempts,
+        },
+        Some(PortError::Claimed { .. }) | None => IpcResponse::DaemonFailed {
+            error: error.to_string(),
+        },
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
