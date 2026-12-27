@@ -1737,7 +1737,9 @@ mod format_tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        assert!(procs.is_live(pid));
+        // Asserted only once the child is reaped, so a failure leaves nothing
+        // running.
+        let live_before_kill = procs.is_live(pid);
         child.kill().unwrap();
         // Not reaped until `wait` below, so it stays a zombie.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1747,6 +1749,7 @@ mod format_tests {
         let live = procs.is_live(pid);
         let running = procs.is_running(pid);
         child.wait().unwrap();
+        assert!(live_before_kill, "running process reported as exited");
         assert!(running, "the zombie must still hold its PID");
         assert!(!live, "zombie reported as live");
     }
