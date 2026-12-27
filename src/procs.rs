@@ -556,10 +556,17 @@ impl Procs {
         if !self.is_running(pid) {
             return false;
         }
-        self.refresh_pids(&[pid]);
-        self.lock_system()
-            .process(sysinfo::Pid::from_u32(pid))
-            .is_none_or(|p| !is_exited_status(p.status()))
+        #[cfg(target_os = "macos")]
+        {
+            !has_exited(pid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.refresh_pids(&[pid]);
+            self.lock_system()
+                .process(sysinfo::Pid::from_u32(pid))
+                .is_none_or(|p| !is_exited_status(p.status()))
+        }
     }
 
     /// Whether the process group `pgid` still has a member that has not
@@ -577,10 +584,20 @@ impl Procs {
                 return false;
             }
             self.refresh_processes();
-            self.lock_system().processes().iter().any(|(pid, p)| {
-                !is_exited_status(p.status())
-                    && unsafe { libc::getpgid(pid.as_u32() as i32) } == pgid as i32
-            })
+            self.lock_system()
+                .processes()
+                .iter()
+                .any(|(pid, _process)| {
+                    let pid = pid.as_u32();
+                    if unsafe { libc::getpgid(pid as i32) } != pgid as i32 {
+                        return false;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let exited = has_exited(pid);
+                    #[cfg(not(target_os = "macos"))]
+                    let exited = is_exited_status(_process.status());
+                    !exited
+                })
         }
         #[cfg(not(unix))]
         {
@@ -1643,7 +1660,35 @@ fn signal_name(sig: i32) -> &'static str {
     }
 }
 
+/// Whether `pid` has exited, including one that only waits to be reaped.
+///
+/// Asks the kernel rather than sysinfo, whose status is wrong both ways here:
+/// it reports a process whose thread is in an uninterruptible wait, as one that
+/// is loading its program often is, as `Dead`, and does not list a zombie.
+#[cfg(target_os = "macos")]
+fn has_exited(pid: u32) -> bool {
+    // A nonzero argument makes the lookup include zombies.
+    const INCLUDE_ZOMBIES: u64 = 1;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            INCLUDE_ZOMBIES,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        // Only ESRCH proves it gone; another user's process may be unreadable.
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    unsafe { info.assume_init() }.pbi_status == libc::SZOMB
+}
+
 /// Whether a process in this state has exited and only waits to be reaped.
+#[cfg(not(target_os = "macos"))]
 fn is_exited_status(status: sysinfo::ProcessStatus) -> bool {
     matches!(
         status,
@@ -1654,6 +1699,60 @@ fn is_exited_status(status: sysinfo::ProcessStatus) -> bool {
 #[cfg(test)]
 mod format_tests {
     use super::*;
+
+    /// The kernel can catch a live process in an uninterruptible wait at any
+    /// moment, most often while it execs. Taking that for an exit leaves the
+    /// `start` waiting on that process without an answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_is_starting_up_is_live() {
+        let procs = Procs::new();
+        for _ in 0..100 {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "exec sleep 60"])
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_millis(20);
+            let mut live = true;
+            while live && Instant::now() < deadline {
+                live = procs.is_live(pid);
+            }
+            let status = procs
+                .lock_system()
+                .process(sysinfo::Pid::from_u32(pid))
+                .map(|p| p.status());
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(live, "running process reported as exited: {status:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_process_not_yet_reaped_is_not_live() {
+        let procs = Procs::new();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // Asserted only once the child is reaped, so a failure leaves nothing
+        // running.
+        let live_before_kill = procs.is_live(pid);
+        child.kill().unwrap();
+        // Not reaped until `wait` below, so it stays a zombie.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while procs.is_live(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let live = procs.is_live(pid);
+        let running = procs.is_running(pid);
+        child.wait().unwrap();
+        assert!(live_before_kill, "running process reported as exited");
+        assert!(running, "the zombie must still hold its PID");
+        assert!(!live, "zombie reported as live");
+    }
 
     #[test]
     fn process_start_time_check_rejects_mismatch() {
