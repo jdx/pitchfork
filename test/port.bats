@@ -106,7 +106,7 @@ EOF
   local port
   port="$(free_port)"
   local blocker_pid
-  blocker_pid=$(occupy_port "$port")
+  blocker_pid=$(_occupy_port_until_killed "$port")
   _wait_for_port_bound "$port" || true
 
   create_pitchfork_toml <<EOF
@@ -116,12 +116,11 @@ ready_port = $port
 EOF
 
   run pitchfork start ready_port_conflict 2>&1
-  assert_failure
-  assert_output --partial "port $port is already in use on "
-
+  # Before the assertions, so a failed one does not leave it running.
   kill "$blocker_pid" 2>/dev/null || true
   wait "$blocker_pid" 2>/dev/null || true
-  run pitchfork stop ready_port_conflict || true
+  assert_failure
+  assert_output --partial "port $port is already in use on "
 }
 
 # On macOS, a child forked for one daemon while another's ready_port was being
