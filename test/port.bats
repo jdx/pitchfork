@@ -102,6 +102,52 @@ EOF
   run pitchfork stop port_conflict || true
 }
 
+@test "a taken ready_port fails the start and names the port" {
+  local port
+  port="$(free_port)"
+  local blocker_pid
+  blocker_pid=$(_occupy_port_until_killed "$port")
+  _wait_for_port_bound "$port" || true
+
+  create_pitchfork_toml <<EOF
+[daemons.ready_port_conflict]
+run = "python3 -m http.server $port"
+ready_port = $port
+EOF
+
+  run pitchfork start ready_port_conflict 2>&1
+  # Before the assertions, so a failed one does not leave it running.
+  kill "$blocker_pid" 2>/dev/null || true
+  wait "$blocker_pid" 2>/dev/null || true
+  assert_failure
+  assert_output --partial "port $port is already in use on "
+}
+
+# On macOS, a child forked for one daemon while another's ready_port was being
+# checked could make that port look taken by pitchfork itself. The race is up
+# to the scheduler, so start the pair several times.
+@test "a free ready_port is not reported taken when another daemon starts" {
+  local port
+  port="$(free_port)"
+
+  create_pitchfork_toml <<EOF
+[daemons.watch]
+run = "sleep 600"
+
+[daemons.server]
+run = "python3 -m http.server $port"
+ready_port = $port
+EOF
+
+  for _ in 1 2 3 4 5; do
+    run pitchfork start --local
+    assert_success
+    refute_output --partial "already in use"
+    run pitchfork stop --local
+    assert_success
+  done
+}
+
 @test "port auto-bump succeeds when expected port is occupied" {
   # The daemon is bumped to the next port, so that one is claimed too.
   local port
