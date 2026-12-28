@@ -14,7 +14,7 @@ use crate::budget::protocol::{
 use miette::{Context, IntoDiagnostic, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -50,7 +50,13 @@ pub async fn serve(paths: Paths) -> Result<()> {
 
     // Held until the process ends, however it ends.
     let lock_path = paths.state_dir().join("lock");
-    let lock = std::fs::File::create(&lock_path)
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        // Root opens this in a directory that the service's account owns.
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("cannot create {}", lock_path.display()))?;
     if lock.try_lock().is_err() {

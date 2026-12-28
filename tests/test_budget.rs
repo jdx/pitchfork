@@ -184,6 +184,29 @@ fn a_share_ends_when_its_holder_is_killed() {
     process.wait().unwrap();
 }
 
+/// A place is kept for a client that lost its connection, not for one that
+/// ended: that would hold up the requests behind it.
+#[test]
+fn a_waiting_request_ends_with_its_holder() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let mut process = holder();
+    let (mut a, mut b, mut c) = (service.client(), service.client(), service.client());
+    a.reserve(2.0, ME());
+    let first = b.reserve(4.0, process.id());
+    assert_eq!(first["state"], "waiting");
+    // Would fit, but its turn is after that.
+    assert_eq!(c.reserve(2.0, ME())["ahead"], 1);
+    drop(b);
+    process.kill().unwrap();
+    let killed = Instant::now();
+    while c.event()["state"] != "granted" {}
+    let took = killed.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    process.wait().unwrap();
+    let claim = json!({"op": "claim", "lease": first["lease"]});
+    assert_eq!(a.ask(claim)["error"]["code"], "lease_lost");
+}
+
 #[test]
 fn a_killed_service_picks_up_where_it_was() {
     let mut service = Service::start("cpu = 8\naccount_share = 100");
