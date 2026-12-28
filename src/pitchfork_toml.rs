@@ -1093,10 +1093,15 @@ fn proxy_path_problem(proxy_path: &str) -> Option<&'static str> {
     {
         return Some("it has characters that a URL path does not allow; percent-encode them");
     }
-    let segments = proxy_path.trim_end_matches('/').split('/').skip(1);
-    segments
-        .into_iter()
-        .any(|s| matches!(s, "" | "." | ".."))
+    // Browsers resolve `.` and `..` before sending a request, `%2e` included.
+    proxy_path
+        .trim_end_matches('/')
+        .split('/')
+        .skip(1)
+        .any(|s| {
+            let s = s.to_ascii_lowercase().replace("%2e", ".");
+            matches!(s.as_str(), "" | "." | "..")
+        })
         .then_some("it must not have empty, `.` or `..` segments")
 }
 

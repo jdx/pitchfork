@@ -2975,11 +2975,13 @@ fn inject_forwarded_headers(
 }
 
 /// Remove the first `len` bytes, a matched `proxy_path`, from a request's path
-/// and query. Returns the removed prefix and what to forward, which always
-/// starts with `/`.
+/// and query. Returns the removed prefix and what to forward, which starts with
+/// `/` once something was removed. Without a prefix nothing changes, including
+/// the `*` of `OPTIONS *`.
 fn strip_path_prefix(path_and_query: &str, len: usize) -> (&str, std::borrow::Cow<'_, str>) {
-    let Some((prefix, rest)) = path_and_query.split_at_checked(len) else {
-        return ("", path_and_query.into());
+    let (prefix, rest) = match path_and_query.split_at_checked(len) {
+        Some((prefix, rest)) if !prefix.is_empty() => (prefix, rest),
+        _ => return ("", path_and_query.into()),
     };
     if rest.starts_with('/') {
         (prefix, rest.into())
@@ -5847,6 +5849,7 @@ mod tests {
         let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(strip("/api/users?q=1", 0), pair("", "/api/users?q=1"));
         assert_eq!(strip("/api/users?q=1", 4), pair("/api", "/users?q=1"));
+        assert_eq!(strip("*", 0), pair("", "*"));
         assert_eq!(strip("/api", 4), pair("/api", "/"));
         assert_eq!(strip("/api?q=1", 4), pair("/api", "/?q=1"));
     }

@@ -1061,8 +1061,11 @@ EOF
   assert_line "path=/login?q=1"
   assert_line "x-forwarded-prefix=/auth"
 
-  # A protocol upgrade is routed by path too.
+  # A protocol upgrade is routed by path too. Git Bash would rewrite `/ws` to a
+  # Windows path before python sees it.
+  export MSYS2_ARG_CONV_EXCL=/ws
   run python3 "$(script_path hold_upgrade.py)" "$proxy_port" web.paths.localhost /ws 0
+  unset MSYS2_ARG_CONV_EXCL
   assert_output --partial "101"
 
   run pitchfork proxy status

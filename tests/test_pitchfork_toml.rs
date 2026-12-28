@@ -3103,11 +3103,17 @@ fn test_read_proxy_path() -> Result<()> {
     let daemon = get_daemon_by_name(&pt, "api").unwrap();
     assert_eq!(daemon.effective_proxy_path(), None);
 
+    for ok in ["/a%20b", "/a.b", "/a%2eb", "/..."] {
+        with(&format!("proxy_path = \"{ok}\""))?;
+    }
     for bad in [
         "api",
         "",
         "/a//b",
         "/a/../b",
+        "/a/%2e%2E/b",
+        "/a/.%2e",
+        "/%2e/a",
         "/a?b",
         "/a b",
         "/{{ env.X }}",
