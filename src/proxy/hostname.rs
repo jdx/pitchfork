@@ -1033,7 +1033,13 @@ impl CheckoutHosts {
                 contested.push(label);
             }
             for (label, host) in found.daemons {
-                if root_labels.contains(&label) {
+                // A passthrough daemon takes its whole hostname, so it cannot
+                // have one that the root serves some paths of.
+                let takes_root_paths = host
+                    .proxy_tls
+                    .is_some_and(crate::config_types::ProxyTlsMode::is_passthrough)
+                    && root_labels.iter().any(|r| split_route(r).0 == label);
+                if root_labels.contains(&label) || takes_root_paths {
                     errors.push(format!(
                         "daemon hostname label '{label}' is used by the project at {}, \
                          so '{}/{}' in {} has no hostname. Set `proxy = \"<label>\"` on it to \
@@ -2536,6 +2542,32 @@ mod tests {
         let pt = PitchforkToml::all_merged_from(&root).unwrap();
         let id = DaemonId::new("shop", "api");
         assert_eq!(auto_host_for_daemon(&id, &pt.daemons[&id]), None);
+    }
+
+    #[test]
+    fn test_nested_daemon_shares_a_root_label_by_path_only() {
+        let (_tmp, root, _) = project_with(
+            "[daemons.api]\nrun = \"x\"\nport = 3001\nproxy = \"web\"\nproxy_path = \"/api\"\n",
+        );
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let with_nested = |extra: &str| {
+            let config =
+                format!("[daemons.front]\nrun = \"x\"\nport = 3000\nproxy = \"web\"\n{extra}\n");
+            std::fs::write(app.join("pitchfork.toml"), config).unwrap();
+            HostRegistry::from_dirs(&[root.clone(), app.clone()])
+        };
+
+        let registry = with_nested("");
+        assert!(registry.errors.is_empty(), "{:?}", registry.errors);
+        assert_eq!(routed(&registry, "web.shop", "/"), to("front", 0));
+        assert_eq!(routed(&registry, "web.shop", "/api"), to("api", 0));
+
+        // Passthrough would take the root's path along with the hostname.
+        let registry = with_nested("proxy_tls = \"passthrough\"");
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        assert_eq!(routed(&registry, "web.shop", "/"), None);
+        assert_eq!(routed(&registry, "web.shop", "/api"), to("api", 0));
     }
 
     /// Both keys read from a real project, through to the advertised URL.
