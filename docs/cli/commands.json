@@ -265,6 +265,237 @@
         "examples": [],
         "headings": []
       },
+      "budget": {
+        "full_cmd": [
+          "budget"
+        ],
+        "usage": "budget <SUBCOMMAND>",
+        "subcommands": {
+          "enable": {
+            "full_cmd": [
+              "budget",
+              "enable"
+            ],
+            "usage": "budget enable [FLAGS]",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "cpu",
+                "usage": "--cpu <CPU>",
+                "help": "CPU cores to share (e.g. 48)",
+                "help_first_line": "CPU cores to share (e.g. 48)",
+                "short": [],
+                "long": [
+                  "cpu"
+                ],
+                "hide": false,
+                "global": false,
+                "arg": {
+                  "name": "CPU",
+                  "usage": "<CPU>",
+                  "required": true,
+                  "double_dash": "Optional",
+                  "hide": false
+                }
+              },
+              {
+                "name": "memory",
+                "usage": "--memory <MEMORY>",
+                "help": "Memory to share (e.g. 200GB)",
+                "help_first_line": "Memory to share (e.g. 200GB)",
+                "short": [],
+                "long": [
+                  "memory"
+                ],
+                "hide": false,
+                "global": false,
+                "arg": {
+                  "name": "MEMORY",
+                  "usage": "<MEMORY>",
+                  "required": true,
+                  "double_dash": "Optional",
+                  "hide": false
+                }
+              },
+              {
+                "name": "account-share",
+                "usage": "--account-share <ACCOUNT_SHARE>",
+                "help": "Percent of each resource that one account may hold (default: 75)",
+                "help_first_line": "Percent of each resource that one account may hold (default: 75)",
+                "short": [],
+                "long": [
+                  "account-share"
+                ],
+                "hide": false,
+                "global": false,
+                "arg": {
+                  "name": "ACCOUNT_SHARE",
+                  "usage": "<ACCOUNT_SHARE>",
+                  "required": true,
+                  "double_dash": "Optional",
+                  "hide": false
+                }
+              },
+              {
+                "name": "group",
+                "usage": "--group <GROUP>",
+                "help": "Let only members of this group take part; \"\" lets every account",
+                "help_first_line": "Let only members of this group take part; \"\" lets every account",
+                "short": [],
+                "long": [
+                  "group"
+                ],
+                "hide": false,
+                "global": false,
+                "arg": {
+                  "name": "GROUP",
+                  "usage": "<GROUP>",
+                  "required": true,
+                  "double_dash": "Optional",
+                  "hide": false
+                }
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "effect": "write",
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Install the machine's budget service, or update it",
+            "help_long": "Install the machine's budget service, or update it\n\nCreates the account `_pitchfork` for the service, installs a copy of this\npitchfork that only root can replace, writes `/etc/pitchfork/budget.toml`, and\nstarts the service with systemd or launchd now and at every boot.\n\nRunning it again changes only the settings given and installs this version of\npitchfork. Reservations are kept.\n\nExamples:\n\n    sudo pitchfork budget enable --cpu 48 --memory 200GB\n    sudo pitchfork budget enable --group builders\n                                  Let only members of one group take part",
+            "name": "enable",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "disable": {
+            "full_cmd": [
+              "budget",
+              "disable"
+            ],
+            "usage": "budget disable",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "effect": "destructive",
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Remove the machine's budget service and its settings",
+            "name": "disable",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "serve": {
+            "full_cmd": [
+              "budget",
+              "serve"
+            ],
+            "usage": "budget serve",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "effect": "write",
+            "unknown_flags": null,
+            "hide": true,
+            "args_override_self": true,
+            "help": "Run the machine's budget service",
+            "name": "serve",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          }
+        },
+        "args": [],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "read",
+        "unknown_flags": null,
+        "hide": false,
+        "subcommand_required": true,
+        "args_override_self": true,
+        "help": "Share one CPU and memory budget between all accounts on this machine",
+        "help_long": "Share one CPU and memory budget between all accounts on this machine\n\n`settings.supervisor.resources` is the budget of one account. This one belongs\nto the machine: a small service keeps the reservations of every account, and\n`pitchfork exec` and daemons with `resources` wait until their share of it is\nfree, whichever account they run in.\n\nAn administrator installs the service once. Until then nothing changes, and\nif it stops, work goes on with each account's own budget. Linux with systemd\nand macOS are supported.\n\n`pitchfork resources` shows the budget and who holds it.\n\nExamples:\n\n    sudo pitchfork budget enable --cpu 48 --memory 200GB\n                                  Install the service, or change its budget\n    sudo pitchfork budget enable  Update the service after upgrading pitchfork\n    sudo pitchfork budget disable Remove the service and its settings",
+        "name": "budget",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
       "cd": {
         "full_cmd": [
           "cd"
@@ -3302,7 +3533,7 @@
         "hide": false,
         "args_override_self": true,
         "help": "Show the resource budget and who holds or waits for it",
-        "help_long": "Show the resource budget and who holds or waits for it\n\nLists the supervisor's budget (`settings.supervisor.resources`), what is\nreserved from it, the daemons and `pitchfork exec` commands holding\nreservations, and those waiting in the order they will be admitted.\nTimes are how long each reservation has been held or waiting.\n\nExample:\n\n    pitchfork resources\n\nOutput:\n\n    Budget: 14 cpu, 48.0 GB memory\n    In use: 10 cpu, 8.0 GB memory\n    Free: 4 cpu, 40.0 GB memory\n\n    Holding:\n      app/tests                       10 cpu, 8.0 GB memory  01:23:45\n    Waiting:\n      1. exec bun run test (pid 4242) 8 cpu                  01:12\n    Queue: #1 needs 8 cpu, 4 available.",
+        "help_long": "Show the resource budget and who holds or waits for it\n\nLists the supervisor's budget (`settings.supervisor.resources`), what is\nreserved from it, the daemons and `pitchfork exec` commands holding\nreservations, and those waiting in the order they will be admitted.\nTimes are how long each reservation has been held or waiting.\n\nIf this machine has a budget shared by all accounts (`pitchfork budget`), it\nis shown as well. Other accounts' reservations appear without their names.\n\nExample:\n\n    pitchfork resources\n\nOutput:\n\n    Budget: 14 cpu, 48.0 GB memory\n    In use: 10 cpu, 8.0 GB memory\n    Free: 4 cpu, 40.0 GB memory\n\n    Holding:\n      app/tests                       10 cpu, 8.0 GB memory  01:23:45\n    Waiting:\n      1. exec bun run test (pid 4242) 8 cpu                  01:12\n    Queue: #1 needs 8 cpu, 4 available.",
         "name": "resources",
         "aliases": [],
         "hidden_aliases": [],

@@ -11,6 +11,9 @@ reserved from it, the daemons and `pitchfork exec` commands holding
 reservations, and those waiting in the order they will be admitted.
 Times are how long each reservation has been held or waiting.
 
+If this machine has a budget shared by all accounts (`pitchfork budget`), it
+is shown as well. Other accounts' reservations appear without their names.
+
 Example:
 
     pitchfork resources

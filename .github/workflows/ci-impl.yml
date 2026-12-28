@@ -100,6 +100,47 @@ jobs:
           TRANCHE: ${{ matrix.tranche }}
           TRANCHE_COUNT: 2
 
+  # Installs the machine's budget service for real, with systemd here and
+  # launchd below, and has two accounts share it. On GitHub's own runners, which
+  # are thrown away afterwards.
+  budget-install:
+    needs: build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pitchfork-debug
+          path: target/debug
+      - run: test/budget-install.sh
+
+  budget-macos:
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          min_version: 2026.12.0
+          cache: false
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          cache-generation: v2
+      - run: mise run build:ui
+      - run: cargo nextest run budget
+      - run: cargo nextest run --test test_budget
+      - run: cargo build
+      - run: test/budget-install.sh
+
   # Windows coverage lives in this workflow (rather than a separate one) so the
   # `final` aggregator below can gate on it — a job's `needs:` cannot reference
   # jobs in another workflow file.
@@ -244,6 +285,8 @@ jobs:
     needs:
       - build
       - ci-bats
+      - budget-install
+      - budget-macos
       - rust-tests
       - bats-tests
     runs-on: ubuntu-latest

@@ -144,5 +144,95 @@ Press `b` from the dashboard to open the same view.
 - A reservation larger than the whole budget is cut down to the budget, so it
   runs alone rather than never.
 - A reservation that asks for nothing (no `cpu` or `memory`) never waits.
-- Reservations are local to one supervisor, so one user on one machine. They
-  don't isolate processes and aren't enforced.
+- Reservations are local to one supervisor, so one user on one machine, unless
+  the machine has [a budget shared by all accounts](#share-one-budget-between-accounts).
+  They don't isolate processes and aren't enforced.
+- Don't run `pitchfork exec` inside a command or daemon that holds a
+  reservation. The inner one can wait for capacity the outer one won't free
+  until it ends.
+
+## Share one budget between accounts
+
+On a build machine used by several people, CI and other programs, each account
+has a supervisor and a budget of its own. Two accounts can then both start work
+that together is too much. A shared budget covers the whole machine:
+
+```sh
+sudo pitchfork budget enable --cpu 48 --memory 200GB
+```
+
+This installs a small service that keeps the reservations of every account. From
+then on, `pitchfork exec` and daemons with `resources`, in any account with a
+pitchfork version that knows of it, reserve from their own account's budget first,
+if it has one, and then from the machine's:
+
+```text
+pitchfork: waiting for 8 cores of this machine's shared budget (1 reservation ahead)
+pitchfork: reserved 8 cores, starting
+```
+
+`pitchfork resources` shows both. Other accounts' reservations appear with the
+account and the amounts only, because a command line can contain secrets. Root
+sees everything.
+
+```text
+Machine budget, shared by all accounts: 48 cpu, 200.0 GB memory
+In use: 40 cpu, 96.0 GB memory
+Measured, reserved or not: 31.4 cpu, 88.2 GB memory
+One account may hold: 36 cpu, 150.0 GB memory
+Holding:
+  alice: cargo build (pid 4242)  32 cpu, 64.0 GB memory  04:10
+  ci                             8 cpu, 32.0 GB memory   01:02
+```
+
+Work that reserves nothing isn't counted, so choose a budget below what the
+machine has. Compare "In use" with "Measured" to see how much that is.
+
+### How accounts share it
+
+- Accounts take turns, and each account's requests keep their order. A request
+  whose turn it is and that doesn't fit holds back those behind it.
+- One account can hold at most 75% of each resource. A larger request is reduced
+  to that, and `exec` says so. An account that is at its limit doesn't hold
+  back others.
+- An account can have 64 requests waiting.
+- An account can't release or take over another's reservations, or reserve in
+  the name of another account's process.
+
+Change the limit with `--account-share`, or for single accounts in
+`/etc/pitchfork/budget.toml`:
+
+```toml
+cpu = 48.0
+memory = "200GB"
+account_share = 60    # percent of each resource
+
+[accounts.ci]
+share = 90
+```
+
+Run `sudo pitchfork budget enable` after editing the file. It takes the settings
+you leave out from there, and reservations are kept. To let only some accounts
+take part, use `--group <name>`. Commands of other accounts then run with their own
+budget only.
+
+### When things stop
+
+- A reservation belongs to the command or daemon it was made for and ends with
+  it, even if `exec` or the supervisor is killed first.
+- If the service stops, systemd or launchd starts it again and it still knows who
+  holds what. Waiting commands keep their place.
+- If it stays away, commands wait five seconds for it, say so, and run with their
+  own account's budget only.
+
+### Install, update and remove
+
+`budget enable` needs root, and either systemd on Linux or macOS. It creates the
+account `_pitchfork`, which the service runs as and which can do nothing else, and
+installs a copy of pitchfork that only root can replace. Run
+`sudo pitchfork budget enable` again after upgrading pitchfork to update that copy.
+Different versions work together in the meantime.
+
+`sudo pitchfork budget disable` removes the service and its settings.
+
+Windows isn't supported yet, nor are containers with process IDs of their own.

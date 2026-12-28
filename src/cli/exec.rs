@@ -1,8 +1,11 @@
 use crate::Result;
+use crate::budget::join::{self, Joined, MachineLease};
 use crate::config_types::MemoryLimit;
 use crate::ipc::client::IpcClient;
 use crate::resources::{ResourceRequest, format_bytes, format_cores};
 use miette::{IntoDiagnostic, bail};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Run a command in the foreground once resources are free
@@ -57,18 +60,45 @@ impl Exec {
         let request = self.request()?;
 
         // Reserving nothing needs no supervisor.
-        let reservation = if request.is_empty() {
-            None
+        let (reservation, share) = if request.is_empty() {
+            (None, None)
         } else {
             let ipc = IpcClient::connect(true).await?;
-            match self.reserve(&ipc, request).await? {
-                Some(lease) => Some((ipc, lease)),
+            // One listener for the whole wait, the pauses between requests
+            // included: a Ctrl+C arriving while none is listening would be
+            // lost, and the command would start after all.
+            let interrupted = tokio::signal::ctrl_c();
+            tokio::pin!(interrupted);
+            let Some(lease) = self.reserve(&ipc, request, interrupted.as_mut()).await? else {
                 // Interrupted while waiting.
-                None => std::process::exit(130),
-            }
+                std::process::exit(130);
+            };
+            // Always second: with one order everywhere, no two commands can
+            // each hold what the other waits for.
+            let Ok(share) = self.join_machine(request, interrupted).await else {
+                Self::withdraw(Some(lease)).await;
+                // Ends the request to the machine's budget as well.
+                std::process::exit(130);
+            };
+            (Some((ipc, lease)), share.map(Arc::new))
         };
 
-        let status = run_child(program, args).await;
+        let status = run_child(program, args, |pid| {
+            // From here on the share is the command's: it keeps it even if
+            // this process is killed, for as long as it runs.
+            if let Some(share) = share.clone() {
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = share.hand_over(pid) {
+                        debug!("failed to pass a share of the machine's budget to pid {pid}: {e}");
+                    }
+                });
+            }
+        })
+        .await;
+
+        if let Some(share) = share {
+            let _ = tokio::task::spawn_blocking(move || share.release()).await;
+        }
 
         if let Some((ipc, lease)) = &reservation
             && let Err(e) = ipc.release_resources(*lease).await
@@ -103,7 +133,12 @@ impl Exec {
     /// Ask the supervisor for `request` and wait until it is granted.
     /// Returns `None` if interrupted while waiting, with the reservation
     /// withdrawn.
-    async fn reserve(&self, ipc: &IpcClient, request: ResourceRequest) -> Result<Option<u64>> {
+    async fn reserve(
+        &self,
+        ipc: &IpcClient,
+        request: ResourceRequest,
+        mut interrupted: Pin<&mut impl Future<Output = std::io::Result<()>>>,
+    ) -> Result<Option<u64>> {
         let pid = std::process::id();
         let label = shell_words::join(&self.command);
         let name = self
@@ -117,11 +152,6 @@ impl Exec {
         }
         let mut lease = None;
         let mut reported_ahead = None;
-        // One listener for the whole wait, the pauses between requests
-        // included: a Ctrl+C arriving while none is listening would be lost,
-        // and the command would start after all.
-        let interrupted = tokio::signal::ctrl_c();
-        tokio::pin!(interrupted);
         loop {
             let ask = ipc.acquire_resources(lease, pid, label.clone(), name.clone(), request);
             // Biased, interrupt first: when it and the answer are both
@@ -144,12 +174,11 @@ impl Exec {
                 (queued, Some(ahead)) => {
                     lease = Some(queued);
                     if reported_ahead != Some(ahead) && !self.quiet {
-                        let place = match ahead {
-                            0 => "next in line".to_string(),
-                            1 => "1 reservation ahead".to_string(),
-                            n => format!("{n} reservations ahead"),
-                        };
-                        eprintln!("pitchfork: waiting for {} ({place})", describe(request));
+                        eprintln!(
+                            "pitchfork: waiting for {} ({})",
+                            describe(request),
+                            place(ahead)
+                        );
                     }
                     reported_ahead = Some(ahead);
                     // The supervisor already waited before answering; a short
@@ -167,6 +196,76 @@ impl Exec {
         }
     }
 
+    /// Wait for a share of the budget all accounts on this machine have in
+    /// common, if there is one. `Ok(None)` if the command runs without, and
+    /// an error if interrupted.
+    async fn join_machine(
+        &self,
+        request: ResourceRequest,
+        interrupted: Pin<&mut impl Future<Output = std::io::Result<()>>>,
+    ) -> std::result::Result<Option<MachineLease>, Interrupted> {
+        if !join::installed() {
+            return Ok(None);
+        }
+        let label = match &self.name {
+            Some(name) => name.trim().to_string(),
+            None => shell_words::join(&self.command),
+        };
+        let quiet = self.quiet;
+        let wait = tokio::task::spawn_blocking(move || {
+            let mut reported = None;
+            let joined = join::acquire(
+                &label,
+                request.into(),
+                std::process::id(),
+                || false,
+                |status| {
+                    if !quiet && reported != status.ahead {
+                        eprintln!(
+                            "pitchfork: waiting for {} of this machine's shared budget ({})",
+                            describe(status.amount.into()),
+                            place(status.ahead.unwrap_or(0))
+                        );
+                    }
+                    reported = status.ahead;
+                },
+            );
+            (joined, reported.is_some())
+        });
+        let (joined, waited) = tokio::select! {
+            biased;
+            _ = interrupted => return Err(Interrupted),
+            result = wait => match result {
+                Ok(result) => result,
+                Err(e) => {
+                    warn!("waiting for the machine's shared budget failed: {e}");
+                    return Ok(None);
+                }
+            },
+        };
+        match joined {
+            Joined::Granted(share) => {
+                let granted = ResourceRequest::from(share.amount());
+                if !quiet && granted != request {
+                    eprintln!(
+                        "pitchfork: reserved {} of this machine's shared budget, the most one account may hold, starting",
+                        describe(granted)
+                    );
+                } else if !quiet && waited {
+                    eprintln!("pitchfork: reserved {}, starting", describe(granted));
+                }
+                Ok(Some(share))
+            }
+            Joined::Without(e) => {
+                if !quiet {
+                    eprintln!("pitchfork: {e}; using only this account's budget");
+                }
+                Ok(None)
+            }
+            Joined::Cancelled => Err(Interrupted),
+        }
+    }
+
     /// Withdraw a reservation on interrupt. The interrupted request's answer
     /// may still be on its way over the original connection, so this uses
     /// one of its own. If that fails, or the first answer never came, the
@@ -177,6 +276,16 @@ impl Exec {
         {
             let _ = fresh.release_resources(lease).await;
         }
+    }
+}
+
+struct Interrupted;
+
+fn place(ahead: usize) -> String {
+    match ahead {
+        0 => "next in line".to_string(),
+        1 => "1 reservation ahead".to_string(),
+        n => format!("{n} reservations ahead"),
     }
 }
 
@@ -195,11 +304,18 @@ fn describe(request: ResourceRequest) -> String {
 
 /// Run the command with this process's stdio, passing on the signals that
 /// are meant for it, and return how it ended.
-async fn run_child(program: &str, args: &[String]) -> Result<std::process::ExitStatus> {
+async fn run_child(
+    program: &str,
+    args: &[String],
+    started: impl FnOnce(u32),
+) -> Result<std::process::ExitStatus> {
     let mut child = tokio::process::Command::new(program)
         .args(args)
         .spawn()
         .map_err(|e| miette::miette!("failed to run {program}: {e}"))?;
+    if let Some(pid) = child.id() {
+        started(pid);
+    }
 
     #[cfg(unix)]
     {

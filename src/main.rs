@@ -2,6 +2,7 @@
 extern crate log;
 
 mod boot_manager;
+mod budget;
 mod cli;
 mod config_types;
 #[cfg(windows)]
@@ -52,7 +53,10 @@ fn main() -> Result<()> {
     // CLI warnings into readiness checks and hooks.
     let shell_bridge =
         std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("shell-exec"));
-    if !shell_bridge {
+    // Not a user's pitchfork: it must not read root's settings or write to
+    // root's home, which it has no access to under systemd.
+    let budget_service = std::env::args_os().skip(1).take(2).eq(["budget", "serve"]);
+    if !shell_bridge && !budget_service {
         initialize()?;
     }
     let invocation = cli::Invocation::parse();

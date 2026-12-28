@@ -27,6 +27,11 @@ pub const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("boot disable", Write),
     ("boot enable", Write),
     ("boot status", Read),
+    ("budget", Read),
+    // Deletes limits the administrator wrote into the service's settings.
+    ("budget disable", Destructive),
+    ("budget enable", Write),
+    ("budget serve", Write),
     ("cd", Read),
     // Drops list entries for daemons that already stopped or failed; no
     // configuration or output is lost.

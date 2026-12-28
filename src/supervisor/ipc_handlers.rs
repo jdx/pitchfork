@@ -247,6 +247,10 @@ impl Supervisor {
                     match crate::resources::acquire_for_exec(lease, pid, label, name, request, wait)
                         .await
                     {
+                        ExecAnswer::Invalid => IpcResponse::Error(format!(
+                            "cpu must be a number of cores from 0, not {}",
+                            request.cpu
+                        )),
                         ExecAnswer::Granted { lease } => IpcResponse::ResourcesGranted { lease },
                         ExecAnswer::Queued { lease, ahead } => {
                             IpcResponse::ResourcesQueued { lease, ahead }

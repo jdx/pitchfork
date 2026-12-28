@@ -1,0 +1,326 @@
+//! The budget service, run as it is installed except for its directory and
+//! that it stays in the account of the tests.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Service {
+    dir: tempfile::TempDir,
+    process: Option<Child>,
+}
+
+impl Service {
+    fn start(config: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("pf")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::write(dir.path().join("budget.toml"), config).unwrap();
+        let mut service = Self { dir, process: None };
+        service.run();
+        service
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pitchfork"));
+        command
+            .args(["budget", "serve"])
+            .env("PITCHFORK_BUDGET_DIR", self.dir.path())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn run(&mut self) {
+        let mut process = self.command().spawn().unwrap();
+        let mut line = String::new();
+        let mut log = BufReader::new(process.stderr.take().unwrap());
+        while !line.contains("listening") {
+            line.clear();
+            assert_ne!(log.read_line(&mut line).unwrap(), 0, "it did not start");
+        }
+        std::thread::spawn(move || for _ in log.lines() {});
+        self.process = Some(process);
+    }
+
+    fn kill(&mut self) {
+        let mut process = self.process.take().unwrap();
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn client(&self) -> Client {
+        let mut client = self.stranger();
+        let hello = client.ask(json!({"op": "hello", "protocol": 1, "pid": std::process::id()}));
+        assert_eq!(hello["ok"]["protocol"], 1);
+        client
+    }
+
+    /// A client that has not said hello.
+    fn stranger(&self) -> Client {
+        let stream = UnixStream::connect(self.path().join("budget.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Client {
+            reader: BufReader::new(stream),
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if self.process.is_some() {
+            self.kill();
+        }
+    }
+}
+
+struct Client {
+    reader: BufReader<UnixStream>,
+}
+
+impl Client {
+    fn send(&mut self, line: &str) {
+        self.reader
+            .get_mut()
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+    }
+
+    /// The next message, or `None` once the service hangs up.
+    fn read(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => None,
+            Ok(_) => Some(serde_json::from_str(&line).unwrap()),
+            Err(e) => panic!("no message: {e}"),
+        }
+    }
+
+    fn ask(&mut self, mut request: Value) -> Value {
+        request["id"] = json!("q");
+        self.send(&request.to_string());
+        loop {
+            let message = self.read().expect("an answer");
+            if message.get("event").is_none() {
+                assert_eq!(message["id"], "q");
+                return message;
+            }
+        }
+    }
+
+    fn reserve(&mut self, cpu: f64, pid: u32) -> Value {
+        let answer = self
+            .ask(json!({"op": "reserve", "label": "test", "cpu": cpu, "memory": 0, "pid": pid}));
+        assert!(answer["ok"].is_object(), "{answer}");
+        answer["ok"].clone()
+    }
+
+    fn event(&mut self) -> Value {
+        let event = self.read().expect("an event");
+        assert_eq!(event["event"], "lease", "{event}");
+        event
+    }
+
+    fn held(&mut self) -> f64 {
+        self.ask(json!({"op": "snapshot"}))["ok"]["used"]["cpu"]
+            .as_f64()
+            .unwrap()
+    }
+}
+
+fn holder() -> Child {
+    Command::new("sleep").arg("120").spawn().unwrap()
+}
+
+const ME: fn() -> u32 = std::process::id;
+
+#[test]
+fn a_waiting_client_hears_of_its_grant() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let (mut a, mut b) = (service.client(), service.client());
+    let first = a.reserve(4.0, ME());
+    assert_eq!(first["state"], "granted");
+    let second = b.reserve(3.0, ME());
+    assert_eq!(second["state"], "waiting");
+    assert_eq!(second["ahead"], 0);
+    let release = json!({"op": "release", "lease": first["lease"]});
+    assert_eq!(a.ask(release.clone())["ok"]["released"], true);
+    let event = b.event();
+    assert_eq!(
+        (&event["state"], &event["cpu"]),
+        (&json!("granted"), &json!(3.0))
+    );
+    assert_eq!(event["lease"], second["lease"]);
+    // Again, and after someone else got it.
+    assert_eq!(a.ask(release)["ok"]["released"], false);
+    assert_eq!(a.held(), 3.0);
+}
+
+#[test]
+fn a_share_ends_when_its_holder_is_killed() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let mut process = holder();
+    let (mut a, mut b) = (service.client(), service.client());
+    a.reserve(4.0, process.id());
+    // Its connection does not matter.
+    drop(a);
+    assert_eq!(b.reserve(4.0, ME())["state"], "waiting");
+    process.kill().unwrap();
+    let killed = Instant::now();
+    assert_eq!(b.event()["state"], "granted");
+    let took = killed.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    process.wait().unwrap();
+}
+
+#[test]
+fn a_killed_service_picks_up_where_it_was() {
+    let mut service = Service::start("cpu = 8\naccount_share = 100");
+    let (mut stays, mut ends) = (holder(), holder());
+    let mut a = service.client();
+    let kept = a.reserve(5.0, stays.id());
+    a.reserve(3.0, ends.id());
+    let mut b = service.client();
+    let waiting = b.reserve(6.0, ME());
+    assert_eq!(waiting["state"], "waiting");
+
+    service.kill();
+    assert!(a.read().is_none());
+    ends.kill().unwrap();
+    ends.wait().unwrap();
+    // Less than what is held by now.
+    std::fs::write(
+        service.path().join("budget.toml"),
+        "cpu = 4\naccount_share = 100",
+    )
+    .unwrap();
+    service.run();
+
+    let mut a = service.client();
+    let claimed = a.ask(json!({"op": "claim", "lease": kept["lease"]}));
+    assert_eq!(claimed["ok"]["state"], "granted");
+    assert_eq!(claimed["ok"]["cpu"], 5.0);
+    assert_eq!(a.held(), 5.0);
+    let mut b = service.client();
+    let claimed = b.ask(json!({"op": "claim", "lease": waiting["lease"]}));
+    assert_eq!(claimed["ok"]["state"], "waiting");
+    stays.kill().unwrap();
+    stays.wait().unwrap();
+    let event = b.event();
+    assert_eq!(
+        (&event["state"], &event["cpu"]),
+        (&json!("granted"), &json!(4.0))
+    );
+}
+
+#[test]
+fn a_share_can_be_passed_to_another_process() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let (mut first, mut second) = (holder(), holder());
+    let mut a = service.client();
+    let lease = a.reserve(4.0, first.id())["lease"].clone();
+    let answer = a.ask(json!({"op": "claim", "lease": lease, "pid": second.id()}));
+    assert_eq!(answer["ok"]["state"], "granted");
+    first.kill().unwrap();
+    first.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(a.held(), 4.0);
+    second.kill().unwrap();
+    second.wait().unwrap();
+    assert_eq!(a.event()["state"], "gone");
+    assert_eq!(a.held(), 0.0);
+}
+
+#[test]
+fn only_a_running_process_of_the_account_can_hold_a_share() {
+    let service = Service::start("cpu = 4");
+    let mut client = service.client();
+    let mut ended = Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    let mut refused = |request: Value| {
+        let mut full = json!({"op": "reserve", "label": "x", "cpu": 1});
+        full.as_object_mut()
+            .unwrap()
+            .extend(request.as_object().unwrap().clone());
+        let answer = client.ask(full);
+        assert_eq!(answer["error"]["code"], "invalid_holder", "{answer}");
+    };
+    refused(json!({"pid": ended.id()}));
+    refused(json!({"pid": 0}));
+    // The right ID with another start time: it was reused.
+    refused(json!({"pid": ME(), "start": 1}));
+    // SAFETY: geteuid only reads this process's identity.
+    if unsafe { libc::geteuid() } != 0 {
+        refused(json!({"pid": 1}));
+    }
+    assert_eq!(client.held(), 0.0);
+}
+
+#[test]
+fn unusual_requests_do_no_harm() {
+    let service = Service::start("cpu = 4");
+    let mut client = service.stranger();
+    let code = |answer: Value| answer["error"]["code"].as_str().unwrap_or("").to_string();
+    assert_eq!(
+        code(client.ask(json!({"op": "snapshot"}))),
+        "invalid_request"
+    );
+    let newer = json!({"op": "hello", "protocol": 2, "pid": ME()});
+    assert_eq!(code(client.ask(newer)), "incompatible");
+    let elsewhere = json!({"op": "hello", "protocol": 1, "pid": 1});
+    assert_eq!(code(client.ask(elsewhere)), "unsupported");
+    // Fields added later are ignored.
+    let hello = json!({"op": "hello", "protocol": 1, "pid": ME(), "new": [1]});
+    assert!(client.ask(hello)["ok"]["features"].is_array());
+    assert_eq!(code(client.ask(json!({"op": "resize"}))), "unsupported");
+    assert_eq!(
+        code(client.ask(json!({"op": "reserve"}))),
+        "invalid_request"
+    );
+    for cpu in [json!(-3), json!(0), json!("2")] {
+        let request = json!({"op": "reserve", "label": "x", "cpu": cpu, "pid": ME()});
+        assert_eq!(code(client.ask(request)), "invalid_request");
+    }
+    let lost = json!({"op": "claim", "lease": "none"});
+    assert_eq!(code(client.ask(lost)), "lease_lost");
+    assert_eq!(client.held(), 0.0);
+
+    client.send("not json");
+    assert!(client.read().is_none());
+    let mut long = service.client();
+    let _ = long.reader.get_mut().write_all(&vec![b'x'; 200 * 1024]);
+    assert!(long.read().is_none());
+    assert_eq!(service.client().held(), 0.0);
+}
+
+#[test]
+fn an_account_can_have_only_so_many_requests_waiting() {
+    let service = Service::start("cpu = 1\naccount_share = 100");
+    let mut client = service.client();
+    for _ in 0..65 {
+        client.reserve(1.0, ME());
+    }
+    let more = json!({"op": "reserve", "label": "x", "cpu": 1, "pid": ME()});
+    assert_eq!(client.ask(more)["error"]["code"], "too_many");
+}
+
+#[test]
+fn a_second_service_does_not_take_over() {
+    let service = Service::start("cpu = 1");
+    let output = service.command().output().unwrap();
+    assert!(!output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("already running"), "{log}");
+    assert_eq!(service.client().held(), 0.0);
+}
