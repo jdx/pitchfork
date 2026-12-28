@@ -1,11 +1,10 @@
 use crate::Result;
-use crate::budget::join::{self, Joined, MachineLease};
+use crate::budget::join::{self, Joined, MachineLease, Waiting};
 use crate::config_types::MemoryLimit;
 use crate::ipc::client::IpcClient;
 use crate::resources::{ResourceRequest, format_bytes, format_cores};
 use miette::{IntoDiagnostic, bail};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Run a command in the foreground once resources are free
@@ -80,18 +79,14 @@ impl Exec {
                 // Ends the request to the machine's budget as well.
                 std::process::exit(130);
             };
-            (Some((ipc, lease)), share.map(Arc::new))
+            (Some((ipc, lease)), share)
         };
 
         let status = run_child(program, args, |pid| {
             // From here on the share is the command's: it keeps it even if
             // this process is killed, for as long as it runs.
-            if let Some(share) = share.clone() {
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = share.hand_over(pid) {
-                        debug!("failed to pass a share of the machine's budget to pid {pid}: {e}");
-                    }
-                });
+            if let Some(share) = &share {
+                share.hand_over(pid);
             }
         })
         .await;
@@ -214,12 +209,25 @@ impl Exec {
         let quiet = self.quiet;
         let wait = tokio::task::spawn_blocking(move || {
             let mut reported = None;
+            let mut waited = false;
             let joined = join::acquire(
                 &label,
                 request.into(),
                 std::process::id(),
                 || false,
-                |status| {
+                |on| {
+                    waited = true;
+                    let status = match on {
+                        Waiting::InLine(status) => status,
+                        Waiting::Full(why) => {
+                            if !quiet {
+                                eprintln!(
+                                    "pitchfork: waiting to join this machine's shared budget: {why}"
+                                );
+                            }
+                            return;
+                        }
+                    };
                     if !quiet && reported != status.ahead {
                         eprintln!(
                             "pitchfork: waiting for {} of this machine's shared budget ({})",
@@ -230,7 +238,7 @@ impl Exec {
                     reported = status.ahead;
                 },
             );
-            (joined, reported.is_some())
+            (joined, waited)
         });
         let (joined, waited) = tokio::select! {
             biased;

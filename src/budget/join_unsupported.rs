@@ -7,6 +7,11 @@ use crate::budget::protocol::{Amount, LeaseStatus, Snapshot};
 #[derive(Debug)]
 pub enum MachineLease {}
 
+pub enum Waiting<'a> {
+    InLine(&'a LeaseStatus),
+    Full(&'a Error),
+}
+
 #[derive(Debug)]
 pub enum Joined {
     Granted(MachineLease),
@@ -23,11 +28,15 @@ impl MachineLease {
         match *self {}
     }
 
-    pub fn hand_over(&self, _pid: u32) -> Result<(), Error> {
+    pub fn hand_over(&self, _pid: u32) {
         match *self {}
     }
 
     pub fn release(&self) {
+        match *self {}
+    }
+
+    pub fn release_in_background(&self) {
         match *self {}
     }
 }
@@ -41,7 +50,7 @@ pub fn acquire(
     _amount: Amount,
     _pid: u32,
     _cancelled: impl Fn() -> bool,
-    _waiting: impl FnMut(&LeaseStatus),
+    _waiting: impl FnMut(Waiting),
 ) -> Joined {
     Joined::Without(Error)
 }

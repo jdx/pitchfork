@@ -25,6 +25,9 @@ pub enum Error {
     Unsupported(String),
     #[error("the reservation no longer exists")]
     LeaseLost,
+    /// Room for more comes back by itself.
+    #[error("{0}")]
+    TooMany(String),
     #[error("the machine's shared budget refused: {0}")]
     Refused(String),
     #[error("lost the connection to the machine's shared budget: {0}")]
@@ -36,6 +39,11 @@ impl Error {
     pub fn is_temporary(&self) -> bool {
         matches!(self, Self::NotRunning | Self::Io(_))
     }
+
+    /// Whether the same request can succeed later.
+    pub fn may_pass(&self) -> bool {
+        self.is_temporary() || matches!(self, Self::TooMany(_))
+    }
 }
 
 impl From<Failure> for Error {
@@ -43,6 +51,7 @@ impl From<Failure> for Error {
         match f.code.as_str() {
             code::LEASE_LOST => Self::LeaseLost,
             code::UNSUPPORTED | code::INCOMPATIBLE => Self::Unsupported(f.message),
+            code::TOO_MANY => Self::TooMany(f.message),
             _ => Self::Refused(f.message),
         }
     }
@@ -78,9 +87,17 @@ impl Client {
         Ok(client)
     }
 
-    /// Ask for `amount`, held by process `pid`.
-    pub fn reserve(&mut self, label: &str, amount: Amount, pid: u32) -> Result<LeaseStatus> {
+    /// Ask for `amount`, held by process `pid`, as lease `lease`. Asking
+    /// again with the same ID finds the first request.
+    pub fn reserve(
+        &mut self,
+        lease: &str,
+        label: &str,
+        amount: Amount,
+        pid: u32,
+    ) -> Result<LeaseStatus> {
         self.request(&Op::Reserve {
+            lease: Some(lease.to_string()),
             label: label.to_string(),
             cpu: amount.cpu,
             memory: amount.memory,
@@ -89,13 +106,12 @@ impl Client {
         })
     }
 
-    /// Follow `lease` on this connection, passing it to process `pid` if
-    /// given.
-    pub fn claim(&mut self, lease: &str, pid: Option<u32>) -> Result<LeaseStatus> {
+    /// Pass `lease` to process `pid`, started at `start` if known.
+    pub fn hand_over(&mut self, lease: &str, pid: u32, start: Option<u64>) -> Result<LeaseStatus> {
         self.request(&Op::Claim {
             lease: lease.to_string(),
-            pid,
-            start: pid.and_then(start_of),
+            pid: Some(pid),
+            start,
         })
     }
 
@@ -138,7 +154,16 @@ impl Client {
         let id = self.next_id;
         let mut message = json!(op);
         message["id"] = json!(id);
-        self.stream.write_all(format!("{message}\n").as_bytes())?;
+        if let Err(e) = self.stream.write_all(format!("{message}\n").as_bytes()) {
+            // The service may have said why it hung up.
+            let last = self.read(Instant::now() + REQUEST_TIMEOUT);
+            return match last.ok().flatten().map(|mut m| m["error"].take()) {
+                Some(error) => {
+                    Err(serde_json::from_value::<Failure>(error).map_or(Error::Io(e), Error::from))
+                }
+                None => Err(e.into()),
+            };
+        }
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         loop {
             let Some(mut message) = self.read(deadline)? else {
@@ -193,6 +218,6 @@ impl Client {
 }
 
 /// When process `pid` started, if it can be told.
-fn start_of(pid: u32) -> Option<u64> {
+pub fn start_of(pid: u32) -> Option<u64> {
     process::lookup(pid).ok().flatten().map(|p| p.start)
 }

@@ -207,6 +207,73 @@ EOF2
   other_supervisor pitchfork supervisor stop
 }
 
+@test "a start called off while the service is away reserves nothing later" {
+  create_pitchfork_toml <<EOF2
+namespace = "app"
+
+[daemons.heavy]
+run = "sleep 60"
+resources = { cpu = 2 }
+EOF2
+  bg other_supervisor pitchfork exec --name first --cpu 4 -- sh -c "$(held)"
+  wait_for_machine "held by ['first']"
+  bg pitchfork start heavy
+  start=$BG_PID
+  wait_for_machine "waiting ['app/heavy']"
+
+  stop_service
+  run pitchfork stop heavy
+  wait "$start" || true
+  touch "$TEST_TEMP_DIR/release"
+  start_service
+  # Its holder, the supervisor, is still there.
+  wait_for_machine "0.0 held by [] waiting []"
+  sleep 1.5
+  run machine
+  assert_output --partial "0.0 held by [] waiting []"
+  other_supervisor pitchfork supervisor stop
+}
+
+@test "a command waits when its account has too many requests" {
+  cat >"$TEST_TEMP_DIR/fill.py" <<'EOF2'
+import json, os, socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+me = os.getpid()
+ops = [{"op": "hello", "protocol": 1, "pid": me}]
+ops += [{"op": "reserve", "label": "fill", "cpu": 4, "pid": me}] * 65
+for i, op in enumerate(ops):
+    f.write(json.dumps({"id": i, **op}) + "\n")
+    f.flush()
+    while "error" not in (answer := json.loads(f.readline())) and answer.get("id") != i:
+        pass
+    assert "ok" in answer, answer
+open(sys.argv[2], "w").close()
+time.sleep(60)
+EOF2
+  bg python3 "$TEST_TEMP_DIR/fill.py" "$PITCHFORK_BUDGET_DIR/budget.sock" "$TEST_TEMP_DIR/full"
+  fill=$BG_PID
+  for _ in $(seq 1 100); do
+    [[ -e "$TEST_TEMP_DIR/full" ]] && break
+    sleep 0.1
+  done
+  assert_exists "$TEST_TEMP_DIR/full"
+
+  bg pitchfork exec --name late --cpu 1 -- echo ran >"$TEST_TEMP_DIR/late.out" 2>&1
+  late=$BG_PID
+  # Longer than it would wait for a service that is away.
+  sleep 6
+  run cat "$TEST_TEMP_DIR/late.out"
+  assert_output --partial "waiting to join this machine's shared budget: 64 requests of this account are already waiting"
+  refute_line "ran"
+
+  kill -9 "$fill"
+  wait "$late"
+  run cat "$TEST_TEMP_DIR/late.out"
+  assert_line "ran"
+}
+
 @test "a daemon keeps its share when its supervisor is killed" {
   create_pitchfork_toml <<EOF2
 namespace = "app"

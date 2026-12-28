@@ -344,19 +344,27 @@ fn create_account() -> Result<()> {
     if account_exists()? {
         return Ok(());
     }
+    // Left by an earlier attempt that did not get further.
+    let group = Group::from_name(SERVICE_ACCOUNT).into_diagnostic()?;
+    let group = group.map(|g| g.gid.as_raw());
     // IDs below 500 are for services, and those from 400 seldom used.
     let id = (400..500)
         .find(|id| {
+            let free = matches!(Group::from_gid(Gid::from_raw(*id)), Ok(None));
             matches!(User::from_uid(Uid::from_raw(*id)), Ok(None))
-                && matches!(Group::from_gid(Gid::from_raw(*id)), Ok(None))
+                && group.map_or(free, |gid| gid == *id || free)
         })
         .ok_or_else(|| miette::miette!("there is no free ID for the account {SERVICE_ACCOUNT}"))?
         .to_string();
+    let gid = group.map_or_else(|| id.clone(), |gid| gid.to_string());
     let group = format!("/Groups/{SERVICE_ACCOUNT}");
     let user = format!("/Users/{SERVICE_ACCOUNT}");
-    run("dscl", &[".", "-create", &group, "PrimaryGroupID", &id])?;
+    // `-create` replaces what is there already.
+    run("dscl", &[".", "-create", &group, "PrimaryGroupID", &gid])?;
     for (key, value) in [
-        ("PrimaryGroupID", id.as_str()),
+        ("PrimaryGroupID", gid.as_str()),
+        // Matches no password.
+        ("Password", "*"),
         ("UserShell", "/usr/bin/false"),
         ("NFSHomeDirectory", "/var/empty"),
         ("RealName", "pitchfork budget"),

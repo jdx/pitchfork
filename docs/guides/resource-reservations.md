@@ -195,7 +195,8 @@ machine has. Compare "In use" with "Measured" to see how much that is.
 - One account can hold at most 75% of each resource. A larger request is reduced
   to that, and `exec` says so. An account that is at its limit doesn't hold
   back others.
-- An account can have 64 requests waiting.
+- An account can have 64 requests waiting. More commands wait until there is
+  room for theirs.
 - An account can't release or take over another's reservations, or reserve in
   the name of another account's process.
 

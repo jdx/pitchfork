@@ -31,6 +31,12 @@ pub enum Op {
     },
     /// Ask for a share of the budget. Answered with a [`LeaseStatus`].
     Reserve {
+        /// An ID for the lease, 32 random hexadecimal digits. With it a
+        /// request can be repeated or released when its answer was lost: the
+        /// account has at most one lease of an ID. The service chooses one if
+        /// it is missing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<String>,
         label: String,
         #[serde(default)]
         cpu: f64,

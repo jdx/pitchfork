@@ -21,6 +21,10 @@ pub const MAX_GRANTED: usize = 1024;
 /// How long a waiting request keeps its place with nobody connected for it.
 pub const KEEP_PLACE: Duration = Duration::from_secs(30);
 
+/// How long such a request holds back those behind it when it is its turn,
+/// so that all clients can come back after a restart before anyone is served.
+const HOLD_LINE: Duration = Duration::from_secs(1);
+
 /// The longest label kept, in bytes.
 const MAX_LABEL: usize = 256;
 
@@ -178,6 +182,11 @@ impl Ledger {
         if asked.cpu == 0.0 && asked.memory == 0 {
             return Err(Failure::new(code::INVALID, "nothing was asked for"));
         }
+        // IDs are random, so this is no accident.
+        let mut leases = self.granted.values().chain(self.waiting.values().flatten());
+        if leases.any(|l| l.id == id) {
+            return Err(Failure::new(code::INVALID, "this ID is in use"));
+        }
         if self.waiting.get(&uid).map_or(0, VecDeque::len) >= MAX_WAITING {
             return Err(Failure::new(
                 code::TOO_MANY,
@@ -286,12 +295,13 @@ impl Ledger {
         fits(&self.rules.account_limit(uid), used, more)
     }
 
-    /// Grant what fits. Returns whether anything was granted.
-    pub fn admit(&mut self, now: u64) -> bool {
+    /// Grant what fits, at `now` in seconds since the Unix epoch. Returns
+    /// whether anything was granted.
+    pub fn admit(&mut self, now: u64, clock: Instant) -> bool {
         let mut any = false;
-        while let Some(uid) = self.next_to_grant() {
+        while let Some((uid, at)) = self.next_to_grant(clock) {
             let queue = self.waiting.get_mut(&uid).expect("has a request");
-            let mut lease = queue.pop_front().expect("has a request");
+            let mut lease = queue.remove(at).expect("has this request");
             let more_waiting = !queue.is_empty();
             lease.granted = Some(self.rules.reduce(uid, lease.asked));
             lease.granted_at = Some(now);
@@ -307,16 +317,26 @@ impl Ledger {
         any
     }
 
-    /// The account whose first request can be granted now.
-    fn next_to_grant(&self) -> Option<u32> {
+    /// The request that can be granted now: its account and place there.
+    ///
+    /// Never one without a client. That client may have given up unheard, and
+    /// a holder that lives on would then keep a share nobody uses.
+    fn next_to_grant(&self, clock: Instant) -> Option<(u32, usize)> {
         for uid in &self.turns {
-            let first = self.waiting.get(uid)?.front()?;
+            let mut queue = self.waiting.get(uid)?.iter().enumerate();
+            let Some((at, first)) = queue.find(|(_, l)| {
+                l.alone_since
+                    .is_none_or(|since| clock.duration_since(since) < HOLD_LINE)
+            }) else {
+                continue;
+            };
             let amount = self.rules.reduce(*uid, first.asked);
             if !self.account_has_room(*uid, amount) {
                 continue;
             }
             // Its turn: if it does not fit, those behind it wait as well.
-            return fits(&self.rules.budget, self.used(|_| true), amount).then_some(*uid);
+            let fits = fits(&self.rules.budget, self.used(|_| true), amount);
+            return (fits && first.alone_since.is_none()).then_some((*uid, at));
         }
         None
     }
@@ -459,7 +479,7 @@ mod tests {
     fn ask(l: &mut Ledger, id: &str, uid: u32, cpu: f64) -> LeaseStatus {
         l.reserve(id.into(), uid, id, holder(1), cores(cpu), 0)
             .unwrap();
-        l.admit(0);
+        l.admit(0, Instant::now());
         l.status(id, uid)
     }
 
@@ -475,7 +495,7 @@ mod tests {
         assert_eq!(b.state, State::Waiting);
         assert_eq!((b.ahead, b.reason), (Some(0), Some(Reason::Capacity)));
         assert!(l.release("a", ALICE));
-        assert!(l.admit(0));
+        assert!(l.admit(0, Instant::now()));
         assert_eq!(l.status("b", BOB).state, State::Granted);
     }
 
@@ -522,7 +542,7 @@ mod tests {
         for id in expected {
             let uid = l.granted[&last].uid;
             l.release(&last, uid);
-            l.admit(0);
+            l.admit(0, Instant::now());
             assert_eq!(granted(&l), [id]);
             last = id.to_string();
         }
@@ -538,7 +558,7 @@ mod tests {
             assert_eq!((s.state, s.reason), (State::Waiting, Some(Reason::Turn)));
         }
         l.release("small", ALICE);
-        l.admit(0);
+        l.admit(0, Instant::now());
         assert_eq!(granted(&l), ["large"]);
     }
 
@@ -602,7 +622,7 @@ mod tests {
         assert!(l.claim("a", ALICE, Some(holder(2))));
         assert!(!l.reap(|h| h != holder(3), now));
         assert!(l.reap(|h| h != holder(2), now));
-        l.admit(0);
+        l.admit(0, Instant::now());
         assert_eq!(granted(&l), ["b"]);
     }
 
@@ -626,6 +646,27 @@ mod tests {
     }
 
     #[test]
+    fn a_request_without_a_client_is_not_granted() {
+        let mut l = ledger(4.0, 100);
+        ask(&mut l, "held", CAROL, 4.0);
+        ask(&mut l, "a1", ALICE, 4.0);
+        ask(&mut l, "a2", ALICE, 3.0);
+        let now = Instant::now();
+        l.unfollow("a1", ALICE, now);
+        l.release("held", CAROL);
+        // Its client has a moment to come back, and then others go ahead.
+        assert!(!l.admit(0, now));
+        assert!(l.admit(0, now + HOLD_LINE));
+        assert_eq!(granted(&l), ["a2"]);
+        l.release("a2", ALICE);
+        assert!(!l.admit(0, now + HOLD_LINE));
+        // It is still first in line for a client that does come back.
+        assert!(l.claim("a1", ALICE, None));
+        assert!(l.admit(0, now + HOLD_LINE));
+        assert_eq!(granted(&l), ["a1"]);
+    }
+
+    #[test]
     fn a_restart_keeps_grants_places_and_turns() {
         let mut l = ledger(8.0, 100);
         ask(&mut l, "a", ALICE, 8.0);
@@ -639,11 +680,12 @@ mod tests {
         let mut l = Ledger::restore(smaller, serde_json::from_str(&saved).unwrap(), now);
         // Over budget, and still held.
         assert_eq!(l.used(|_| true).cpu, 8.0);
-        assert!(!l.admit(0));
+        assert!(!l.admit(0, Instant::now()));
         assert_eq!(l.status("b2", BOB).ahead, Some(2));
         assert!(l.claim("b1", BOB, None));
+        assert!(l.claim("a2", ALICE, None));
         l.release("a", ALICE);
-        l.admit(0);
+        l.admit(0, Instant::now());
         assert_eq!(granted(&l), ["a2", "b1"]);
         // Only those whose client came back stay in line.
         assert!(l.reap(|_| true, now + KEEP_PLACE));

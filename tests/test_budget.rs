@@ -184,6 +184,74 @@ fn a_share_ends_when_its_holder_is_killed() {
     process.wait().unwrap();
 }
 
+#[test]
+fn a_repeated_request_is_the_same_one() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let id = "0123456789abcdef0123456789abcdef";
+    let request = json!({"op": "reserve", "lease": id, "label": "x", "cpu": 2, "pid": ME()});
+    // Its answer is lost.
+    let mut a = service.client();
+    let mut first = request.clone();
+    first["id"] = json!(1);
+    a.send(&first.to_string());
+    drop(a);
+    let mut b = service.client();
+    for _ in 0..2 {
+        let answer = b.ask(request.clone());
+        assert_eq!(answer["ok"]["state"], "granted");
+        assert_eq!(answer["ok"]["lease"], id);
+    }
+    assert_eq!(b.held(), 2.0);
+    let release = json!({"op": "release", "lease": id});
+    assert_eq!(b.ask(release)["ok"]["released"], true);
+    assert_eq!(b.held(), 0.0);
+    let odd = json!({"op": "reserve", "lease": "x", "label": "x", "cpu": 2, "pid": ME()});
+    assert_eq!(b.ask(odd)["error"]["code"], "invalid_request");
+}
+
+#[test]
+fn a_request_nobody_came_back_for_is_not_granted() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let (mut a, mut b, mut c) = (service.client(), service.client(), service.client());
+    let held = a.reserve(4.0, ME())["lease"].clone();
+    let left = b.reserve(4.0, ME())["lease"].clone();
+    c.reserve(3.0, ME());
+    drop(b);
+    // The holder of what was left lives on.
+    a.ask(json!({"op": "release", "lease": held}));
+    while c.event()["state"] != "granted" {}
+    assert_eq!(a.held(), 3.0);
+    let claim = json!({"op": "claim", "lease": left});
+    assert_eq!(a.ask(claim)["ok"]["state"], "waiting");
+}
+
+/// Each watched process takes a file descriptor.
+#[cfg(target_os = "linux")]
+#[test]
+fn processes_that_hold_nothing_are_not_watched() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let pid = service.process.as_ref().unwrap().id();
+    let open = || {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .count()
+    };
+    let mut client = service.client();
+    let before = open();
+    let mut processes: Vec<Child> = (0..20).map(|_| holder()).collect();
+    for process in &processes {
+        let lease = client.reserve(1.0, process.id())["lease"].clone();
+        client.ask(json!({"op": "release", "lease": lease}));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // The last one can be noticed a little later.
+    assert!(open() <= before + 1, "{} and {before}", open());
+    for process in &mut processes {
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+}
+
 /// A place is kept for a client that lost its connection, not for one that
 /// ended: that would hold up the requests behind it.
 #[test]
@@ -283,8 +351,12 @@ fn only_a_running_process_of_the_account_can_hold_a_share() {
     refused(json!({"pid": 0}));
     // The right ID with another start time: it was reused.
     refused(json!({"pid": ME(), "start": 1}));
+    // In a container it can belong to the account of the tests.
+    let first = Command::new("ps").args(["-o", "uid=", "-p", "1"]).output();
+    let owner = String::from_utf8(first.unwrap().stdout).unwrap();
     // SAFETY: geteuid only reads this process's identity.
-    if unsafe { libc::geteuid() } != 0 {
+    let me = unsafe { libc::geteuid() };
+    if me != 0 && owner.trim().parse::<u32>().is_ok_and(|uid| uid != me) {
         refused(json!({"pid": 1}));
     }
     assert_eq!(client.held(), 0.0);

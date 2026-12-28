@@ -14,7 +14,7 @@
 //! A reservation decides only when work may start. Nothing here measures or
 //! limits what the work then uses; `cpu_limit` and `memory_limit` do that.
 
-use crate::budget::join::{Joined, MachineLease};
+use crate::budget::join::{Joined, MachineLease, Waiting};
 use crate::budget::protocol::Amount;
 use crate::config_types::Resources;
 use crate::daemon_id::DaemonId;
@@ -712,12 +712,7 @@ impl Lease {
     /// the daemon for as long as it runs. Does not block.
     pub fn hand_over(&self, pid: u32) {
         if let Some(MachineShare(share)) = &self.machine {
-            let share = share.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(e) = share.hand_over(pid) {
-                    debug!("failed to pass a share of the machine's budget to pid {pid}: {e}");
-                }
-            });
+            share.hand_over(pid);
         }
     }
 }
@@ -731,13 +726,13 @@ impl Drop for Lease {
 
 /// A daemon's share of the machine's budget; released on drop.
 #[derive(Debug)]
-struct MachineShare(std::sync::Arc<MachineLease>);
+struct MachineShare(MachineLease);
 
 impl Drop for MachineShare {
     fn drop(&mut self) {
-        let share = self.0.clone();
-        // A thread, since this can happen anywhere and releasing blocks.
-        std::thread::spawn(move || share.release());
+        // Until it works: before the daemon has a process, this supervisor is
+        // the holder, and it lives on.
+        self.0.release_in_background();
     }
 }
 
@@ -764,8 +759,8 @@ async fn join_machine(
         return Ok(None);
     }
     /// Ends the wait below however this function ends.
-    struct Waiting<'a>(&'a DaemonId, std::sync::Arc<AtomicBool>);
-    impl Drop for Waiting<'_> {
+    struct EndWait<'a>(&'a DaemonId, std::sync::Arc<AtomicBool>);
+    impl Drop for EndWait<'_> {
         fn drop(&mut self) {
             self.1.store(true, Ordering::Release);
             waiting_for_machine().remove(self.0);
@@ -773,7 +768,7 @@ async fn join_machine(
     }
     let cancelled = std::sync::Arc::new(AtomicBool::new(false));
     waiting_for_machine().insert(id.clone());
-    let _waiting = Waiting(id, cancelled.clone());
+    let _end_wait = EndWait(id, cancelled.clone());
 
     let (label, flag) = (id.to_string(), cancelled.clone());
     let mut wait = tokio::task::spawn_blocking(move || {
@@ -784,7 +779,14 @@ async fn join_machine(
             // The daemon has no process yet.
             std::process::id(),
             || flag.load(Ordering::Acquire),
-            |status| {
+            |on| {
+                let status = match on {
+                    Waiting::InLine(status) => status,
+                    Waiting::Full(why) => {
+                        warn!("daemon {label}: waiting to join the machine's shared budget: {why}");
+                        return;
+                    }
+                };
                 if !std::mem::replace(&mut announced, true) {
                     info!(
                         "daemon {label}: waiting for {} of the machine's shared budget ({} ahead)",
@@ -803,7 +805,7 @@ async fn join_machine(
                         ResourceRequest::from(lease.amount())
                     );
                 }
-                Ok(Some(MachineShare(std::sync::Arc::new(lease))))
+                Ok(Some(MachineShare(lease)))
             }
             Joined::Cancelled => Err(CalledOff),
             Joined::Without(e) => {

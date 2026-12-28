@@ -118,6 +118,8 @@ raw() { as "$1" "python3 $WORK/raw.py $RUN_DIR/budget.sock '$2'"; }
 
 add_account $A
 add_account $B
+# As after an attempt that failed halfway through making the account.
+[[ -z "$MAC" ]] || $SUDO dscl . -create /Groups/_pitchfork PrimaryGroupID 477
 
 if "$PF" budget enable --cpu 4 >/dev/null 2>&1 && [[ -n "$SUDO" ]]; then
   fail "enable worked without root"

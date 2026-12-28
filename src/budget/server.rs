@@ -34,6 +34,11 @@ const MAX_CONNECTIONS: usize = 256;
 /// Requests an account may make per second before they are slowed down.
 const REQUESTS_PER_SECOND: u32 = 200;
 
+/// Processes watched at once, well below the limit on open files. The others
+/// are only checked.
+#[cfg(target_os = "linux")]
+const MAX_WATCHES: usize = 4096;
+
 /// How long a client may take to read a reply.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -89,7 +94,6 @@ pub async fn serve(paths: Paths) -> Result<()> {
     // Drops what ended while the service was away, and grants what fits now,
     // which may be more if the budget was raised.
     service.reap();
-    service.change(|_| (true, ()));
     service.watch_holders();
     tokio::spawn(check(service.clone()));
 
@@ -320,9 +324,9 @@ struct Service {
     state_file: PathBuf,
     boot: String,
     accounts: Mutex<HashMap<u32, Activity>>,
-    /// Processes with a task waiting for them to end.
+    /// Processes with a task waiting for them to end. Locked after `ledger`.
     #[cfg(target_os = "linux")]
-    watched: Mutex<HashSet<Holder>>,
+    watched: Mutex<HashMap<Holder, tokio::task::AbortHandle>>,
     names: Mutex<HashMap<u32, String>>,
     measured: Mutex<Option<Amount>>,
 }
@@ -337,8 +341,10 @@ impl Service {
     fn change<R>(&self, f: impl FnOnce(&mut Ledger) -> (bool, R)) -> R {
         let mut ledger = lock(&self.ledger);
         let (changed, result) = f(&mut ledger);
-        if changed {
-            ledger.admit(unix_now());
+        // Always, since some requests can be granted only after a while.
+        if ledger.admit(unix_now(), Instant::now()) || changed {
+            #[cfg(target_os = "linux")]
+            self.stop_watching_others(&ledger);
             if let Err(e) = self.write(&ledger) {
                 // Still valid until the service restarts.
                 say(&format!("cannot write {}: {e}", self.state_file.display()));
@@ -381,14 +387,30 @@ impl Service {
         }
     }
 
+    /// Stop watching processes that hold nothing any more. Each watch takes a
+    /// file descriptor, and those must not run out.
+    #[cfg(target_os = "linux")]
+    fn stop_watching_others(&self, ledger: &Ledger) {
+        let holders: HashSet<Holder> = ledger.holders().collect();
+        lock(&self.watched).retain(|holder, task| {
+            let keep = holders.contains(holder);
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+    }
+
     #[cfg(target_os = "linux")]
     fn watch(self: &Arc<Self>, holder: Holder) {
         use std::os::fd::{FromRawFd, OwnedFd};
-        if !lock(&self.watched).insert(holder) {
+        // Kept until the task is in there, so that it cannot end before.
+        let mut watched = lock(&self.watched);
+        if watched.contains_key(&holder) || watched.len() >= MAX_WATCHES {
             return;
         }
         let service = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             // SAFETY: pidfd_open takes a process ID and flags, and returns a
             // new descriptor that nothing else owns.
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, holder.pid, 0) };
@@ -408,6 +430,7 @@ impl Service {
             // Without a descriptor (an older kernel) the check finds it.
             lock(&service.watched).remove(&holder);
         });
+        watched.insert(holder, task.abort_handle());
     }
 
     fn name(&self, uid: u32) -> String {
@@ -435,6 +458,10 @@ impl Service {
         activity.requests = activity.requests.saturating_add(1);
         activity.requests > REQUESTS_PER_SECOND
     }
+}
+
+fn is_lease_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn unix_now() -> u64 {
@@ -622,6 +649,7 @@ impl Connection {
                 }))
             }
             Op::Reserve {
+                lease,
                 label,
                 cpu,
                 memory,
@@ -629,12 +657,30 @@ impl Connection {
                 start,
             } => {
                 let holder = self.holder(pid, start)?;
-                let id = uuid::Uuid::new_v4().simple().to_string();
+                let id = match lease {
+                    Some(id) if is_lease_id(&id) => id,
+                    Some(_) => {
+                        return Err(Failure::new(
+                            code::INVALID,
+                            "the ID for a lease must be 32 lowercase hexadecimal digits",
+                        ));
+                    }
+                    None => uuid::Uuid::new_v4().simple().to_string(),
+                };
                 let asked = Amount { cpu, memory };
+                let again = self.following.contains_key(&id);
                 let status = self.service.change(|l| {
+                    // Asked before, and the answer did not arrive.
+                    if l.claim(&id, uid, None) {
+                        if again {
+                            l.unfollow(&id, uid, Instant::now());
+                        }
+                        l.admit(unix_now(), Instant::now());
+                        return (true, Ok(l.status(&id, uid)));
+                    }
                     let result = l.reserve(id.clone(), uid, &label, holder, asked, unix_now());
                     // Granted here, so that the answer says so.
-                    l.admit(unix_now());
+                    l.admit(unix_now(), Instant::now());
                     (result.is_ok(), result.map(|()| l.status(&id, uid)))
                 })?;
                 Ok(self.follow(status, holder))
@@ -648,6 +694,7 @@ impl Connection {
                         // Counted already.
                         l.unfollow(&lease, uid, Instant::now());
                     }
+                    l.admit(unix_now(), Instant::now());
                     (found, found.then(|| l.status(&lease, uid)))
                 });
                 let status = status.ok_or_else(|| {
