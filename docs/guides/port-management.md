@@ -744,7 +744,8 @@ proxy_strip_prefix = true
 - WebSocket connections and `X-Forwarded-*` headers work as on any other
   hostname. So does [auto-start](#auto-start): a request starts only the daemon
   its path leads to.
-- Without a daemon that has no `proxy_path`, other paths get a 404 page.
+- Without a daemon that has no `proxy_path`, other paths get a 404 page. At the
+  checkout's own address (`proxy = "@"`), they open the project or worktree page.
 - `proxy = "@"` and linked worktrees work the same way:
   `web.fix-login.myproject.localhost/api` reaches that worktree's `api`.
 - Two daemons with the same label and path conflict, and that path routes to
