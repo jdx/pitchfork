@@ -266,6 +266,35 @@ pub enum ConfigParseError {
     )]
     PassthroughWithoutPort { daemon: String, path: PathBuf },
 
+    #[error(
+        "daemon '{daemon}' in {} has an invalid proxy_path '{proxy_path}': {reason}",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pitchfork::config::invalid_proxy_path),
+        url("https://pitchfork.jdx.dev/reference/configuration#proxy-path"),
+        help("use a literal path prefix such as \"/api\"")
+    )]
+    InvalidProxyPath {
+        daemon: String,
+        proxy_path: String,
+        reason: &'static str,
+        path: PathBuf,
+    },
+
+    #[error(
+        "daemon '{daemon}' in {} sets both proxy_path and proxy_tls = \"passthrough\"",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pitchfork::config::proxy_path_with_passthrough),
+        url("https://pitchfork.jdx.dev/reference/configuration#proxy-path"),
+        help(
+            "the proxy does not decrypt passthrough connections, so it cannot see the path; remove one of the two"
+        )
+    )]
+    ProxyPathWithPassthrough { daemon: String, path: PathBuf },
+
     #[error("daemon '{daemon}' in {} has an empty run array", path.display())]
     #[diagnostic(
         code(pitchfork::config::empty_run),

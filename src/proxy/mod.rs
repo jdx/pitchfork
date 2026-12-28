@@ -135,7 +135,8 @@ pub fn effective_tld(s: &crate::settings::Settings) -> &str {
 }
 
 /// Build the URL for a proxy hostname: a legacy slug, or an automatic
-/// `<daemon>.<worktree>.<project>` host.
+/// `<daemon>.<worktree>.<project>` host, with the daemon's `proxy_path` after it
+/// when it has one.
 ///
 /// This is the one place a pitchfork URL is spelled out, so everything that
 /// shows a URL, injects `PITCHFORK_URL`, or renders a template agrees with what
@@ -157,12 +158,13 @@ pub fn build_proxy_url(host: Option<&str>, s: &crate::settings::Settings) -> Opt
 
     let effective_port = u16::try_from(s.proxy.port).ok().filter(|&p| p > 0)?;
 
+    let (host, path) = hostname::split_route(host);
     let authority = format!("{host}.{tld}");
 
     Some(if effective_port == standard_port {
-        format!("{scheme}://{authority}")
+        format!("{scheme}://{authority}{path}")
     } else {
-        format!("{scheme}://{authority}:{effective_port}")
+        format!("{scheme}://{authority}:{effective_port}{path}")
     })
 }
 
@@ -253,6 +255,10 @@ mod tests {
         assert_eq!(
             build_proxy_url(Some("api.myproj"), &s).as_deref(),
             Some("https://api.myproj.localhost:8088")
+        );
+        assert_eq!(
+            build_proxy_url(Some("web.myproj/api"), &s).as_deref(),
+            Some("https://web.myproj.localhost:8088/api")
         );
         s.proxy.https = false;
         s.proxy.port = 80;

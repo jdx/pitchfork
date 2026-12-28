@@ -10,6 +10,9 @@
 //! <project>.<tld>                       project page (not a daemon)
 //! ```
 //!
+//! Daemons can share a daemon label when each names a `proxy_path`: the longest
+//! one that matches the request's path takes it.
+//!
 //! Labels are DNS-safe lowercase. The project label is the label its
 //! registration names (`pitchfork config add --label`), else the namespace's
 //! project name when the project declares one explicitly, otherwise the
@@ -41,7 +44,25 @@ pub const APEX_LABEL: &str = "@";
 /// whether such a hostname exists.
 pub fn hostname_fits(host: &str) -> bool {
     let s = crate::settings::settings();
+    let (host, _) = split_route(host);
     host.len() + 1 + crate::proxy::effective_tld(&s).len() <= MAX_HOSTNAME_LEN
+}
+
+/// Split a route into its host part and its path, which is empty when the route
+/// takes every path.
+///
+/// A route is a hostname or daemon label followed by an optional `proxy_path`:
+/// `web.shop/api`, `web/api`. Neither a hostname nor a label contains a `/`.
+pub fn split_route(route: &str) -> (&str, &str) {
+    route.split_at(route.find('/').unwrap_or(route.len()))
+}
+
+/// Whether a `proxy_path` covers a request path, matching whole segments:
+/// `/api` covers `/api` and `/api/users`, not `/api-v2`. An empty one covers
+/// everything.
+fn path_covers(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| prefix.is_empty() || rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Convert an arbitrary name into a DNS-safe lowercase label.
@@ -536,20 +557,33 @@ pub fn daemon_label(name: &str, proxy: Option<&ProxyConfig>) -> Option<String> {
     }
 }
 
-/// Join hostname labels left to right, omitting the worktree when absent.
+/// The route a daemon takes within its checkout: its label, followed by its
+/// `proxy_path` when it has one. The key of [`CheckoutHosts::daemons`].
+fn daemon_route(name: &str, config: &PitchforkTomlDaemon) -> Option<String> {
+    let label = daemon_label(name, config.proxy.as_ref())?;
+    Some(format!(
+        "{label}{}",
+        config.effective_proxy_path().unwrap_or_default()
+    ))
+}
+
+/// Join hostname labels left to right, omitting the worktree when absent. A
+/// path on the daemon's route stays at the end.
 fn join_labels(daemon: &str, checkout: Option<&str>, project: &str) -> String {
+    let (daemon, path) = split_route(daemon);
     let suffix = match checkout {
         Some(label) => format!("{label}.{project}"),
         None => project.to_string(),
     };
     if daemon == APEX_LABEL {
-        suffix
+        format!("{suffix}{path}")
     } else {
-        format!("{daemon}.{suffix}")
+        format!("{daemon}.{suffix}{path}")
     }
 }
 
-/// The automatic hostname (without TLD) for a daemon, e.g. `api.fix-1.myproj`.
+/// The automatic hostname (without TLD) for a daemon, e.g. `api.fix-1.myproj`,
+/// followed by its `proxy_path` when it has one (see [`split_route`]).
 ///
 /// Every label is checked against the same project the proxy routes with, so a
 /// label the proxy refuses as ambiguous is never advertised as a URL. Returns
@@ -558,7 +592,7 @@ fn join_labels(daemon: &str, checkout: Option<&str>, project: &str) -> String {
 /// daemon, worktree or project.
 pub fn auto_host_for_daemon(id: &DaemonId, config: &PitchforkTomlDaemon) -> Option<String> {
     config.port.as_ref()?;
-    let daemon = daemon_label(id.name(), config.proxy.as_ref())?;
+    let daemon = daemon_route(id.name(), config)?;
     let path = config.path.as_deref()?;
     // A daemon declared in a global config belongs to no project, and the
     // config's own directory is not one: it would put daemons under a label
@@ -660,6 +694,10 @@ fn routes_label_to(hosts: &CheckoutHosts, label: &str, id: &DaemonId, root: &Pat
 /// The hostname to advertise for a daemon: a legacy `[slugs]` entry when one
 /// exists, otherwise the automatic hostname.
 ///
+/// An automatic hostname carries the daemon's `proxy_path`, which
+/// [`crate::proxy::build_proxy_url`] puts in the URL and [`split_route`] takes
+/// off. A slug sends its whole hostname to one daemon, so it has none.
+///
 /// Legacy slugs win because the proxy resolves them first, so this never
 /// advertises an address that routes somewhere else.
 pub fn host_for_daemon(
@@ -700,7 +738,7 @@ pub struct Declaration {
 pub struct CheckoutHosts {
     /// Root directory of this checkout.
     pub dir: PathBuf,
-    /// Daemon label → the daemon it names.
+    /// Daemon route (its label, plus its `proxy_path`) → the daemon it names.
     pub daemons: HashMap<String, DaemonHost>,
     /// Daemons left without a hostname because a worktree of the same
     /// project took their label. They are still daemons of this checkout, so
@@ -714,7 +752,7 @@ pub struct CheckoutHosts {
     /// or without a hostname. A primary checkout also holds its worktrees',
     /// so that one left out for a disputed label still counts.
     pub declared: Vec<Declaration>,
-    /// Daemon labels claimed more than once, which route nowhere.
+    /// Daemon routes claimed more than once, which route nowhere.
     pub contested: Vec<String>,
     /// The further directories combined into this checkout, when several
     /// share one project label. `dir` is the first of them.
@@ -749,6 +787,8 @@ pub struct DaemonHost {
     pub proxy_host_header: Option<crate::config_types::ProxyHostHeader>,
     /// `proxy_tls_port`, or its shorter `proxy_port` spelling.
     pub proxy_tls_port: Option<u16>,
+    /// Whether the daemon's `proxy_path` is removed from forwarded requests.
+    pub proxy_strip_prefix: bool,
 }
 
 /// The routable daemons one project directory declares, before they are
@@ -787,14 +827,15 @@ fn load_project_dir(dir: &Path) -> Option<ProjectDirHosts> {
         if config.port.is_none() {
             continue;
         }
-        let Some(label) = daemon_label(id.name(), config.proxy.as_ref()) else {
+        let Some(label) = daemon_route(id.name(), config) else {
             continue;
         };
         match daemons.iter().find(|(l, _)| *l == label) {
             Some((_, other)) => {
                 errors.push(format!(
                     "daemon hostname label '{label}' in {} is claimed by both '{other}' and \
-                     '{name}'. Rename one of them, or set `proxy = \"<label>\"` on one.",
+                     '{name}'. Rename one of them, set `proxy = \"<label>\"` on one, or give \
+                     them different `proxy_path`s.",
                     dir.display(),
                     other = other.name,
                     name = id.name(),
@@ -812,6 +853,7 @@ fn load_project_dir(dir: &Path) -> Option<ProjectDirHosts> {
                     proxy_protocol: config.proxy_protocol,
                     proxy_host_header: config.proxy_host_header,
                     proxy_tls_port: config.effective_proxy_tls_port(),
+                    proxy_strip_prefix: config.proxy_strip_prefix.unwrap_or(false),
                 },
             )),
         }
@@ -991,7 +1033,13 @@ impl CheckoutHosts {
                 contested.push(label);
             }
             for (label, host) in found.daemons {
-                if root_labels.contains(&label) {
+                // A passthrough daemon takes its whole hostname, so it cannot
+                // have one that the root serves some paths of.
+                let takes_root_paths = host
+                    .proxy_tls
+                    .is_some_and(crate::config_types::ProxyTlsMode::is_passthrough)
+                    && root_labels.iter().any(|r| split_route(r).0 == label);
+                if root_labels.contains(&label) || takes_root_paths {
                     errors.push(format!(
                         "daemon hostname label '{label}' is used by the project at {}, \
                          so '{}/{}' in {} has no hostname. Set `proxy = \"<label>\"` on it to \
@@ -1048,26 +1096,91 @@ impl CheckoutHosts {
         for host in daemons.values_mut() {
             host.checkout_dir = root.to_path_buf();
         }
-        Some((
-            Self {
-                dir: main,
-                daemons,
-                shadowed: Vec::new(),
-                colliding: Vec::new(),
-                declared: declared
-                    .into_iter()
-                    .map(|(namespace, name, dir)| Declaration {
-                        namespace,
-                        name,
-                        checkout: root.to_path_buf(),
-                        dir,
+        let mut hosts = Self {
+            dir: main,
+            daemons,
+            shadowed: Vec::new(),
+            colliding: Vec::new(),
+            declared: declared
+                .into_iter()
+                .map(|(namespace, name, dir)| Declaration {
+                    namespace,
+                    name,
+                    checkout: root.to_path_buf(),
+                    dir,
+                })
+                .collect(),
+            contested,
+            other_dirs: Vec::new(),
+        };
+        errors.extend(hosts.drop_paths_under_passthrough());
+        Some((hosts, errors))
+    }
+
+    /// Drop the `proxy_path` routes of a label whose own daemon uses TLS
+    /// passthrough, returning what was dropped.
+    ///
+    /// The proxy splices such a hostname's connections without decrypting them,
+    /// so it never sees a path to route on.
+    fn drop_paths_under_passthrough(&mut self) -> Vec<String> {
+        let mut unreachable: Vec<String> = self
+            .daemons
+            .keys()
+            .filter(|route| {
+                let (label, path) = split_route(route);
+                !path.is_empty()
+                    && self.daemons.get(label).is_some_and(|d| {
+                        d.proxy_tls
+                            .is_some_and(crate::config_types::ProxyTlsMode::is_passthrough)
                     })
-                    .collect(),
-                contested,
-                other_dirs: Vec::new(),
-            },
-            errors,
-        ))
+            })
+            .cloned()
+            .collect();
+        unreachable.sort();
+        let mut errors = Vec::new();
+        for route in unreachable {
+            let Some(host) = self.daemons.remove(&route) else {
+                continue;
+            };
+            let (label, path) = split_route(&route);
+            errors.push(format!(
+                "'{}/{}' in {} has `proxy_path = \"{path}\"` on daemon hostname label '{label}', \
+                 whose daemon uses `proxy_tls = \"passthrough\"`. The proxy cannot see paths \
+                 there, so it gets no address. Give it another `proxy` label.",
+                host.namespace,
+                host.name,
+                host.config_dir.display(),
+            ));
+            self.contested.push(route);
+            self.colliding.push(host);
+        }
+        errors
+    }
+
+    /// The daemon that serves `path` under `label`: the one with the longest
+    /// matching `proxy_path`, or the one without any.
+    fn route(&self, label: &str, path: &str) -> RouteMatch<'_> {
+        let mut claimed = false;
+        let mut best: Option<(&str, Option<&DaemonHost>)> = None;
+        let routes = self.daemons.iter().map(|(route, d)| (route, Some(d)));
+        for (route, daemon) in routes.chain(self.contested.iter().map(|route| (route, None))) {
+            let (route_label, prefix) = split_route(route);
+            if route_label != label {
+                continue;
+            }
+            claimed = true;
+            if path_covers(prefix, path) && best.is_none_or(|(b, _)| prefix.len() > b.len()) {
+                best = Some((prefix, daemon));
+            }
+        }
+        match best {
+            Some((prefix, Some(daemon))) => RouteMatch::Daemon(daemon, prefix),
+            // Falling back to a shorter prefix would send the request to a
+            // daemon that did not ask for it.
+            Some((prefix, None)) => RouteMatch::Contested(prefix),
+            None if claimed => RouteMatch::NoPath,
+            None => RouteMatch::Unclaimed,
+        }
     }
 
     /// The checkout's directory, unless several directories make it up.
@@ -1086,6 +1199,18 @@ impl CheckoutHosts {
     fn unrouted(&self) -> impl Iterator<Item = &DaemonHost> {
         self.shadowed.iter().chain(&self.colliding)
     }
+}
+
+/// What a daemon label and a request path lead to in one checkout.
+enum RouteMatch<'a> {
+    /// This daemon, by this `proxy_path` (empty when it has none).
+    Daemon(&'a DaemonHost, &'a str),
+    /// More than one daemon claims the path, so it routes to none.
+    Contested(&'a str),
+    /// The label is in use, but by no daemon that takes the path.
+    NoPath,
+    /// No daemon uses the label.
+    Unclaimed,
 }
 
 /// A project and its checkouts, keyed by hostname label.
@@ -1115,7 +1240,8 @@ impl ProjectHosts {
     }
 
     /// The hostname (without TLD) of the daemon `label` in a worktree, or in
-    /// the primary checkout when `worktree` is `None`.
+    /// the primary checkout when `worktree` is `None`. A path on the label
+    /// stays on the hostname (see [`split_route`]).
     pub fn host(&self, worktree: Option<&str>, label: &str) -> String {
         join_labels(
             label,
@@ -1174,6 +1300,9 @@ pub enum HostTarget {
         proxy_host_header: Option<crate::config_types::ProxyHostHeader>,
         /// `proxy_tls_port`, from the same read.
         proxy_tls_port: Option<u16>,
+        /// How many leading bytes of the request's path to remove: the length
+        /// of the matched `proxy_path` with `proxy_strip_prefix`, else 0.
+        strip_prefix: usize,
     },
     /// `<project>.<tld>` — reserved for the project page.
     ProjectPage { project: String },
@@ -1805,6 +1934,7 @@ fn merge_checkouts(
             }
         }
     }
+    errors.extend(merged.drop_paths_under_passthrough());
     Some(merged)
 }
 
@@ -1825,18 +1955,21 @@ fn shadow_primary_daemons(project: &mut ProjectHosts) -> Vec<String> {
         .primary
         .daemons
         .keys()
-        .filter(|label| {
-            project.worktrees.contains_key(*label) || project.rejected_worktrees.contains(label)
+        .filter(|route| {
+            let (label, _) = split_route(route);
+            project.worktrees.contains_key(label)
+                || project.rejected_worktrees.iter().any(|r| r == label)
         })
         .cloned()
         .collect();
     clashing.sort();
     let mut errors = Vec::new();
-    for label in clashing {
-        let Some(daemon) = project.primary.daemons.remove(&label) else {
+    for route in clashing {
+        let Some(daemon) = project.primary.daemons.remove(&route) else {
             continue;
         };
-        let Some(worktree) = project.worktrees.get(&label) else {
+        let (label, _) = split_route(&route);
+        let Some(worktree) = project.worktrees.get(label) else {
             errors.push(format!(
                 "daemon hostname label '{label}' of '{}/{}' in {} is also a disputed worktree \
                  label, so it gets no hostname. Set `proxy = \"<label>\"` on it.",
@@ -2077,7 +2210,8 @@ impl HostRegistry {
         labels
     }
 
-    /// Resolve a hostname's labels (the host with the TLD already stripped).
+    /// Resolve a hostname's labels (the host with the TLD already stripped) and
+    /// a request path.
     ///
     /// Resolution runs right to left: the last label must name a project, an
     /// optional worktree label follows, and the label before the daemon's is
@@ -2085,7 +2219,10 @@ impl HostRegistry {
     /// daemon. A label that names both a worktree and a daemon is read as the
     /// worktree; the registry never lists such a daemon (see
     /// [`shadow_primary_daemons`]), so no surface advertises its URL.
-    pub fn resolve(&self, subdomain: &str, wildcard: bool) -> HostTarget {
+    ///
+    /// The path picks between daemons that share a label. A label in use never
+    /// falls back to the `proxy = "@"` daemon, whatever the path.
+    pub fn resolve(&self, subdomain: &str, path: &str, wildcard: bool) -> HostTarget {
         let labels: Vec<String> = subdomain
             .split('.')
             .map(|l| l.to_ascii_lowercase())
@@ -2125,13 +2262,17 @@ impl HostRegistry {
                 project.primary_label.is_none(),
             ),
         };
-        // The `proxy = "@"` daemon, when this is the checkout's own address.
-        let apex = checkout.daemons.get(APEX_LABEL).filter(|_| named);
+        // The `proxy = "@"` daemons, when this is the checkout's own address.
+        let apex = || match checkout.route(APEX_LABEL, path) {
+            _ if !named => RouteMatch::Unclaimed,
+            found => found,
+        };
 
         let found = match rest.split_last() {
-            None => match apex {
-                Some(daemon) => Some(daemon),
-                None => {
+            None => match apex() {
+                RouteMatch::Daemon(daemon, prefix) => Some((daemon, prefix)),
+                RouteMatch::Contested(prefix) if !prefix.is_empty() => None,
+                _ => {
                     return match worktree {
                         Some(worktree) => HostTarget::WorktreePage {
                             project: project.label.clone(),
@@ -2143,19 +2284,28 @@ impl HostRegistry {
                     };
                 }
             },
-            Some((daemon_label, extra)) => match checkout.daemons.get(daemon_label) {
-                // `@` is a key, not a label a request can ask for.
-                Some(daemon) if daemon_label != APEX_LABEL => {
-                    (extra.is_empty() || wildcard).then_some(daemon)
+            // `@` is a key, not a label a request can ask for.
+            Some((daemon_label, extra)) if daemon_label != APEX_LABEL => {
+                match checkout.route(daemon_label, path) {
+                    RouteMatch::Daemon(daemon, prefix) => {
+                        (extra.is_empty() || wildcard).then_some((daemon, prefix))
+                    }
+                    // An unclaimed name is a subdomain of the apex daemon.
+                    RouteMatch::Unclaimed if wildcard => match apex() {
+                        RouteMatch::Daemon(daemon, prefix) => Some((daemon, prefix)),
+                        _ => None,
+                    },
+                    _ => None,
                 }
-                // An unclaimed name is a subdomain of the apex daemon. A
-                // contested one is claimed, and routes nowhere.
-                _ => apex.filter(|_| wildcard && !checkout.contested.contains(daemon_label)),
+            }
+            Some(_) => match apex() {
+                RouteMatch::Daemon(daemon, prefix) if wildcard => Some((daemon, prefix)),
+                _ => None,
             },
         };
 
         match found {
-            Some(daemon) => HostTarget::Daemon {
+            Some((daemon, prefix)) => HostTarget::Daemon {
                 project: project.label.clone(),
                 worktree,
                 dir: daemon.checkout_dir.clone(),
@@ -2166,12 +2316,17 @@ impl HostRegistry {
                 proxy_protocol: daemon.proxy_protocol,
                 proxy_host_header: daemon.proxy_host_header,
                 proxy_tls_port: daemon.proxy_tls_port,
+                strip_prefix: if daemon.proxy_strip_prefix {
+                    prefix.len()
+                } else {
+                    0
+                },
             },
             None => HostTarget::UnknownDaemon {
                 known: checkout
                     .labels()
                     .into_iter()
-                    .filter(|l| l != APEX_LABEL)
+                    .filter(|l| split_route(l).0 != APEX_LABEL)
                     .collect(),
                 project: project.label.clone(),
                 worktree,
@@ -2212,7 +2367,7 @@ mod tests {
     }
 
     fn served(registry: &HostRegistry, host: &str, wildcard: bool) -> Option<(PathBuf, String)> {
-        match registry.resolve(host, wildcard) {
+        match registry.resolve(host, "/", wildcard) {
             HostTarget::Daemon { dir, daemon, .. } => Some((dir, daemon)),
             _ => None,
         }
@@ -2247,7 +2402,7 @@ mod tests {
         assert_eq!(served(&registry, "acme.shop", true), at("/shop", "app"));
         assert_eq!(served(&registry, "acme.w1.shop", false), None);
         assert!(matches!(
-            registry.resolve("acme.shop", false),
+            registry.resolve("acme.shop", "/", false),
             HostTarget::UnknownDaemon { known, .. } if known == ["api"]
         ));
         let project = &registry.projects["shop"];
@@ -2268,7 +2423,7 @@ mod tests {
         // The project's own address goes back to the project page, and names
         // under it are not the labeled checkout's subdomains.
         assert!(matches!(
-            registry.resolve("shop", true),
+            registry.resolve("shop", "/", true),
             HostTarget::ProjectPage { .. }
         ));
         assert_eq!(served(&registry, "acme.shop", true), None);
@@ -2279,6 +2434,140 @@ mod tests {
         let project = &registry.projects["shop"];
         assert_eq!(project.host(None, APEX_LABEL), "main.shop");
         assert_eq!(project.host(None, "api"), "api.main.shop");
+    }
+
+    /// A project whose `pitchfork.toml` is `config`.
+    fn project_with(config: &str) -> (tempfile::TempDir, PathBuf, HostRegistry) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("shop");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("pitchfork.toml"), config).unwrap();
+        let registry = HostRegistry::from_dirs(std::slice::from_ref(&root));
+        (tmp, root, registry)
+    }
+
+    /// The daemon a request reaches and how much of its path is stripped.
+    fn routed(registry: &HostRegistry, host: &str, path: &str) -> Option<(String, usize)> {
+        match registry.resolve(host, path, true) {
+            HostTarget::Daemon {
+                daemon,
+                strip_prefix,
+                ..
+            } => Some((daemon, strip_prefix)),
+            _ => None,
+        }
+    }
+
+    fn to(daemon: &str, strip: usize) -> Option<(String, usize)> {
+        Some((daemon.to_string(), strip))
+    }
+
+    #[test]
+    fn test_proxy_path_divides_a_label() {
+        let (_tmp, root, registry) = project_with(
+            "[daemons.front]\nrun = \"x\"\nport = 3000\nproxy = \"web\"\n\
+             [daemons.api]\nrun = \"x\"\nport = 3001\nproxy = \"web\"\nproxy_path = \"/api/\"\n\
+             [daemons.admin]\nrun = \"x\"\nport = 3002\nproxy = \"web\"\n\
+             proxy_path = \"/api/admin\"\nproxy_strip_prefix = true\n",
+        );
+        assert!(registry.errors.is_empty(), "{:?}", registry.errors);
+        for (path, expected) in [
+            ("/", to("front", 0)),
+            ("/api", to("api", 0)),
+            ("/api/", to("api", 0)),
+            ("/api/users", to("api", 0)),
+            ("/api-v2", to("front", 0)),
+            ("/API", to("front", 0)),
+            ("/api/admin", to("admin", 10)),
+            ("/api/admin/x", to("admin", 10)),
+            ("/api/administrator", to("api", 0)),
+        ] {
+            assert_eq!(routed(&registry, "web.shop", path), expected, "{path}");
+            // A wildcard subdomain is divided the same way.
+            assert_eq!(routed(&registry, "t.web.shop", path), expected, "{path}");
+        }
+
+        let pt = PitchforkToml::all_merged_from(&root).unwrap();
+        let id = DaemonId::new("shop", "api");
+        let host = auto_host_for_daemon(&id, &pt.daemons[&id]).unwrap();
+        assert_eq!(host, "web.shop/api");
+        assert_eq!(split_route(&host), ("web.shop", "/api"));
+    }
+
+    #[test]
+    fn test_proxy_path_at_the_checkout_address() {
+        let (_tmp, _root, registry) = project_with(
+            "[daemons.api]\nrun = \"x\"\nport = 3001\nproxy = \"@\"\nproxy_path = \"/api\"\n\
+             [daemons.docs]\nrun = \"x\"\nport = 3002\nproxy_path = \"/docs\"\n",
+        );
+        assert_eq!(routed(&registry, "shop", "/api/x"), to("api", 0));
+        assert_eq!(routed(&registry, "tenant.shop", "/api"), to("api", 0));
+        // No daemon takes the rest, so it stays the project page's.
+        assert!(matches!(
+            registry.resolve("shop", "/", true),
+            HostTarget::ProjectPage { .. }
+        ));
+        // `docs` is in use, so its other paths are not the apex daemon's.
+        assert_eq!(routed(&registry, "docs.shop", "/docs"), to("docs", 0));
+        assert_eq!(routed(&registry, "docs.shop", "/api"), None);
+    }
+
+    #[test]
+    fn test_contested_proxy_path_does_not_fall_back() {
+        let (_tmp, _root, registry) = project_with(
+            "[daemons.front]\nrun = \"x\"\nport = 3000\nproxy = \"web\"\n\
+             [daemons.a]\nrun = \"x\"\nport = 3001\nproxy = \"web\"\nproxy_path = \"/api\"\n\
+             [daemons.b]\nrun = \"x\"\nport = 3002\nproxy = \"web\"\nproxy_path = \"/api/\"\n",
+        );
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        assert!(registry.errors[0].contains("'web/api'"));
+        assert_eq!(routed(&registry, "web.shop", "/api/x"), None);
+        assert_eq!(routed(&registry, "web.shop", "/x"), to("front", 0));
+    }
+
+    #[test]
+    fn test_proxy_path_is_dropped_under_a_passthrough_daemon() {
+        let (_tmp, root, registry) = project_with(
+            "[daemons.front]\nrun = \"x\"\nport = 3000\nproxy = \"web\"\n\
+             proxy_tls = \"passthrough\"\n\
+             [daemons.api]\nrun = \"x\"\nport = 3001\nproxy = \"web\"\nproxy_path = \"/api\"\n",
+        );
+        assert!(
+            registry.errors.iter().any(|e| e.contains("cannot see")),
+            "{:?}",
+            registry.errors
+        );
+        assert_eq!(routed(&registry, "web.shop", "/"), to("front", 0));
+        assert_eq!(routed(&registry, "web.shop", "/api"), None);
+        let pt = PitchforkToml::all_merged_from(&root).unwrap();
+        let id = DaemonId::new("shop", "api");
+        assert_eq!(auto_host_for_daemon(&id, &pt.daemons[&id]), None);
+    }
+
+    #[test]
+    fn test_nested_daemon_shares_a_root_label_by_path_only() {
+        let (_tmp, root, _) = project_with(
+            "[daemons.api]\nrun = \"x\"\nport = 3001\nproxy = \"web\"\nproxy_path = \"/api\"\n",
+        );
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let with_nested = |extra: &str| {
+            let config =
+                format!("[daemons.front]\nrun = \"x\"\nport = 3000\nproxy = \"web\"\n{extra}\n");
+            std::fs::write(app.join("pitchfork.toml"), config).unwrap();
+            HostRegistry::from_dirs(&[root.clone(), app.clone()])
+        };
+
+        let registry = with_nested("");
+        assert!(registry.errors.is_empty(), "{:?}", registry.errors);
+        assert_eq!(routed(&registry, "web.shop", "/"), to("front", 0));
+        assert_eq!(routed(&registry, "web.shop", "/api"), to("api", 0));
+
+        // Passthrough would take the root's path along with the hostname.
+        let registry = with_nested("proxy_tls = \"passthrough\"");
+        assert_eq!(registry.errors.len(), 1, "{:?}", registry.errors);
+        assert_eq!(routed(&registry, "web.shop", "/"), None);
+        assert_eq!(routed(&registry, "web.shop", "/api"), to("api", 0));
     }
 
     /// Both keys read from a real project, through to the advertised URL.
@@ -2333,6 +2622,7 @@ mod tests {
                             proxy_protocol: None,
                             proxy_host_header: None,
                             proxy_tls_port: None,
+                            proxy_strip_prefix: false,
                         },
                     )
                 })
@@ -2643,7 +2933,7 @@ mod tests {
 
     #[test]
     fn test_resolve_primary_checkout_daemon() {
-        let target = registry().resolve("api.myproj", true);
+        let target = registry().resolve("api.myproj", "/", true);
         assert_eq!(
             target,
             HostTarget::Daemon {
@@ -2657,13 +2947,14 @@ mod tests {
                 proxy_protocol: None,
                 proxy_host_header: None,
                 proxy_tls_port: None,
+                strip_prefix: 0,
             }
         );
     }
 
     #[test]
     fn test_resolve_worktree_daemon() {
-        let target = registry().resolve("web.fix-1.myproj", true);
+        let target = registry().resolve("web.fix-1.myproj", "/", true);
         assert_eq!(
             target,
             HostTarget::Daemon {
@@ -2677,6 +2968,7 @@ mod tests {
                 proxy_protocol: None,
                 proxy_host_header: None,
                 proxy_tls_port: None,
+                strip_prefix: 0,
             }
         );
     }
@@ -2684,7 +2976,7 @@ mod tests {
     #[test]
     fn test_resolve_is_case_insensitive() {
         assert!(matches!(
-            registry().resolve("API.MyProj", true),
+            registry().resolve("API.MyProj", "/", true),
             HostTarget::Daemon { .. }
         ));
     }
@@ -2693,13 +2985,13 @@ mod tests {
     #[test]
     fn test_resolve_reserved_pages() {
         assert_eq!(
-            registry().resolve("myproj", true),
+            registry().resolve("myproj", "/", true),
             HostTarget::ProjectPage {
                 project: "myproj".into()
             }
         );
         assert_eq!(
-            registry().resolve("fix-1.myproj", true),
+            registry().resolve("fix-1.myproj", "/", true),
             HostTarget::WorktreePage {
                 project: "myproj".into(),
                 worktree: "fix-1".into(),
@@ -2719,7 +3011,7 @@ mod tests {
             checkout("/repos/api-wt", "api-wt", &[("api", "api")]),
         );
         assert_eq!(
-            reg.resolve("api.myproj", true),
+            reg.resolve("api.myproj", "/", true),
             HostTarget::WorktreePage {
                 project: "myproj".into(),
                 worktree: "api".into(),
@@ -2727,18 +3019,18 @@ mod tests {
         );
         // The daemon inside that worktree is still reachable.
         assert!(matches!(
-            reg.resolve("api.api.myproj", true),
+            reg.resolve("api.api.myproj", "/", true),
             HostTarget::Daemon { .. }
         ));
     }
 
     #[test]
     fn test_resolve_wildcard_subdomain() {
-        let target = registry().resolve("tenant.api.myproj", true);
+        let target = registry().resolve("tenant.api.myproj", "/", true);
         assert!(matches!(target, HostTarget::Daemon { daemon, .. } if daemon == "api"));
         // Wildcards off: the extra label is not a daemon of its own.
         assert!(matches!(
-            registry().resolve("tenant.api.myproj", false),
+            registry().resolve("tenant.api.myproj", "/", false),
             HostTarget::UnknownDaemon { .. }
         ));
     }
@@ -2746,13 +3038,13 @@ mod tests {
     #[test]
     fn test_resolve_unknown_names() {
         assert_eq!(
-            registry().resolve("api.other", true),
+            registry().resolve("api.other", "/", true),
             HostTarget::UnknownProject {
                 known: vec!["myproj".to_string()]
             }
         );
         assert_eq!(
-            registry().resolve("nope.myproj", true),
+            registry().resolve("nope.myproj", "/", true),
             HostTarget::UnknownDaemon {
                 project: "myproj".into(),
                 worktree: None,
@@ -2919,7 +3211,7 @@ mod tests {
             ("web.sub", &repo, &id),
             ("web.sub-feature-a.sub", &wt, &wt_id),
         ] {
-            match registry.resolve(host, true) {
+            match registry.resolve(host, "/", true) {
                 HostTarget::Daemon {
                     dir,
                     config_dir,
@@ -2936,7 +3228,7 @@ mod tests {
             }
         }
         assert_eq!(
-            registry.resolve("sub", true),
+            registry.resolve("sub", "/", true),
             HostTarget::ProjectPage {
                 project: "sub".into()
             }
@@ -2956,7 +3248,7 @@ mod tests {
         write_config(&repo.join("frontend"), &[("api", ""), ("web", "")]);
 
         let registry = HostRegistry::from_dirs(&[repo.clone(), repo.join("frontend")]);
-        let resolved = |host: &str| match registry.resolve(host, true) {
+        let resolved = |host: &str| match registry.resolve(host, "/", true) {
             HostTarget::Daemon {
                 namespace, daemon, ..
             } => format!("{namespace}/{daemon}"),
@@ -3113,11 +3405,11 @@ mod tests {
         assert!(registry.projects["shop"].primary.daemons.is_empty());
         assert!(
             matches!(
-                registry.resolve("web.fix-1.shop", true),
+                registry.resolve("web.fix-1.shop", "/", true),
                 HostTarget::Daemon { ref dir, .. } if *dir == canonical(&wt)
             ),
             "{:?}",
-            registry.resolve("web.fix-1.shop", true)
+            registry.resolve("web.fix-1.shop", "/", true)
         );
         let (id, config) = daemon_config(&wt.join("app"), "web");
         assert_eq!(
@@ -3350,11 +3642,11 @@ mod tests {
         assert!(registry.errors.is_empty(), "{:?}", registry.errors);
         assert!(
             matches!(
-                registry.resolve("web.fix-1.shop", true),
+                registry.resolve("web.fix-1.shop", "/", true),
                 HostTarget::Daemon { ref dir, .. } if *dir == canonical(&good)
             ),
             "{:?}",
-            registry.resolve("web.fix-1.shop", true)
+            registry.resolve("web.fix-1.shop", "/", true)
         );
         let _ = repo;
     }
@@ -3396,11 +3688,11 @@ mod tests {
         assert!(registry.errors.is_empty(), "{:?}", registry.errors);
         assert!(
             matches!(
-                registry.resolve("web.fix-1.shop", true),
+                registry.resolve("web.fix-1.shop", "/", true),
                 HostTarget::Daemon { ref dir, .. } if *dir == canonical(&good)
             ),
             "{:?}",
-            registry.resolve("web.fix-1.shop", true)
+            registry.resolve("web.fix-1.shop", "/", true)
         );
 
         // With no subdirectory known, the nested worktree is listed but routes
@@ -3432,11 +3724,11 @@ mod tests {
         );
         assert!(
             matches!(
-                registry.resolve("api.fix-1.shop", true),
+                registry.resolve("api.fix-1.shop", "/", true),
                 HostTarget::Daemon { ref dir, .. } if *dir == canonical(&good)
             ),
             "{:?}",
-            registry.resolve("api.fix-1.shop", true)
+            registry.resolve("api.fix-1.shop", "/", true)
         );
     }
 
@@ -3498,7 +3790,7 @@ mod tests {
 
         let mut registry = HostRegistry::default();
         registry.insert("billing".to_string(), project);
-        let routed = |host: &str| match registry.resolve(host, false) {
+        let routed = |host: &str| match registry.resolve(host, "/", false) {
             HostTarget::Daemon { dir, .. } => Some(dir),
             _ => None,
         };
@@ -3987,7 +4279,7 @@ mod tests {
 
         // The documented precedence holds: the worktree page wins.
         assert_eq!(
-            registry.resolve("api.shadow-repo", true),
+            registry.resolve("api.shadow-repo", "/", true),
             HostTarget::WorktreePage {
                 project: "shadow-repo".into(),
                 worktree: "api".into(),
@@ -4249,7 +4541,7 @@ mod tests {
             registry.errors[0]
         );
         assert_eq!(
-            registry.resolve("api.shop", true),
+            registry.resolve("api.shop", "/", true),
             HostTarget::UnknownProject { known: vec![] }
         );
     }

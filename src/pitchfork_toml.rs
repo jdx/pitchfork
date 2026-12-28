@@ -499,6 +499,12 @@ struct PitchforkTomlDaemonRaw {
     /// Proxy routing: `false` opts out, a string overrides the daemon's hostname label.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proxy: Option<ProxyConfig>,
+    /// Path prefix this daemon serves on its proxy hostname.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proxy_path: Option<String>,
+    /// Remove `proxy_path` from requests before forwarding them.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proxy_strip_prefix: Option<bool>,
     /// Deprecated: use `port` instead
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub expected_port: Vec<u16>,
@@ -906,6 +912,30 @@ fn daemon_from_raw(
         .into());
     }
 
+    if let Some(proxy_path) = &raw_daemon.proxy_path {
+        if let Some(reason) = proxy_path_problem(proxy_path) {
+            return Err(ConfigParseError::InvalidProxyPath {
+                daemon: short_name.clone(),
+                proxy_path: proxy_path.clone(),
+                reason,
+                path: path.to_path_buf(),
+            }
+            .into());
+        }
+        if raw_daemon
+            .proxy_tls
+            .is_some_and(ProxyTlsMode::is_passthrough)
+        {
+            return Err(ConfigParseError::ProxyPathWithPassthrough {
+                daemon: short_name.clone(),
+                path: path.to_path_buf(),
+            }
+            .into());
+        }
+    } else if raw_daemon.proxy_strip_prefix == Some(true) {
+        warn!("daemon {short_name}: proxy_strip_prefix has no effect without proxy_path");
+    }
+
     // HTTP/2 names the authority in the request URI, which the proxy also
     // connects to, so an h2c daemon cannot be sent a different one.
     if raw_daemon.proxy_host_header == Some(ProxyHostHeader::Routed)
@@ -999,6 +1029,8 @@ fn daemon_from_raw(
         health_port: raw_daemon.health_port,
         port,
         proxy: raw_daemon.proxy,
+        proxy_path: raw_daemon.proxy_path,
+        proxy_strip_prefix: raw_daemon.proxy_strip_prefix,
         proxy_tls: raw_daemon.proxy_tls,
         proxy_protocol: raw_daemon.proxy_protocol,
         proxy_host_header: raw_daemon.proxy_host_header,
@@ -1045,6 +1077,34 @@ fn daemon_from_raw(
     Ok((id, daemon))
 }
 
+/// Why a `proxy_path` cannot be matched against request paths, if it cannot.
+fn proxy_path_problem(proxy_path: &str) -> Option<&'static str> {
+    if !proxy_path.starts_with('/') {
+        return Some("it must start with `/`");
+    }
+    if proxy_path.contains("{{") || proxy_path.contains("{%") {
+        return Some("templates are not supported here");
+    }
+    // Compared with the path as the client sent it, so anything a client
+    // percent-encodes has to be written that way.
+    if !proxy_path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%/".contains(&b))
+    {
+        return Some("it has characters that a URL path does not allow; percent-encode them");
+    }
+    // Browsers resolve `.` and `..` before sending a request, `%2e` included.
+    proxy_path
+        .trim_end_matches('/')
+        .split('/')
+        .skip(1)
+        .any(|s| {
+            let s = s.to_ascii_lowercase().replace("%2e", ".");
+            matches!(s.as_str(), "" | "." | "..")
+        })
+        .then_some("it must not have empty, `.` or `..` segments")
+}
+
 /// The form of `daemon` written to a config file whose namespace is
 /// `config_namespace`: dependencies in it are written by short name.
 fn daemon_to_raw(daemon: &PitchforkTomlDaemon, config_namespace: &str) -> PitchforkTomlDaemonRaw {
@@ -1065,6 +1125,8 @@ fn daemon_to_raw(daemon: &PitchforkTomlDaemon, config_namespace: &str) -> Pitchf
         health_port: daemon.health_port.clone(),
         port: port.cloned(),
         proxy: daemon.proxy.clone(),
+        proxy_path: daemon.proxy_path.clone(),
+        proxy_strip_prefix: daemon.proxy_strip_prefix,
         proxy_tls: daemon.proxy_tls,
         proxy_protocol: daemon.proxy_protocol,
         proxy_host_header: daemon.proxy_host_header,
@@ -3327,6 +3389,16 @@ pub struct PitchforkTomlDaemon {
     /// overrides the daemon label used in it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proxy: Option<ProxyConfig>,
+    /// Path prefix this daemon serves on its proxy hostname, such as `/api`.
+    ///
+    /// Lets several daemons share one `proxy` label. A request goes to the
+    /// daemon with the longest prefix that matches whole path segments, or to
+    /// the one without a `proxy_path`. Must start with `/`. Cannot be combined
+    /// with `proxy_tls = "passthrough"`. Slugs ignore it.
+    pub proxy_path: Option<String>,
+    /// Remove `proxy_path` from a request's path before forwarding it, and send
+    /// it in `X-Forwarded-Prefix`. Defaults to `false`.
+    pub proxy_strip_prefix: Option<bool>,
     /// TLS handling for this daemon's proxy hostname.
     ///
     /// - `terminate` (default): the proxy terminates TLS with its own
@@ -3485,6 +3557,13 @@ impl PitchforkTomlDaemon {
     /// about that combination.
     pub fn effective_proxy_tls_port(&self) -> Option<u16> {
         self.proxy_tls_port.or(self.proxy_port)
+    }
+
+    /// `proxy_path` without trailing slashes. `None` when the daemon takes every
+    /// path, which `proxy_path = "/"` also means.
+    pub fn effective_proxy_path(&self) -> Option<&str> {
+        let path = self.proxy_path.as_deref()?.trim_end_matches('/');
+        (!path.is_empty()).then_some(path)
     }
 
     /// Whether this daemon is a oneshot task (`oneshot = true`).

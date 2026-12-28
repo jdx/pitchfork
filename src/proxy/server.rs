@@ -143,6 +143,9 @@ pub struct ProxyTlsRoute {
     /// The daemon port this hostname maps to. `None` means the first port,
     /// which is what a single-port daemon always wants.
     pub port: Option<u16>,
+    /// How many leading bytes of the request's path are removed before it is
+    /// forwarded: the daemon's `proxy_path` with `proxy_strip_prefix`.
+    pub strip_prefix: usize,
 }
 
 /// Cached slug entry: pre-resolved namespace + daemon name for a slug.
@@ -348,6 +351,8 @@ pub(crate) fn read_proxy_tls_route(
         protocol: cfg.proxy_protocol.unwrap_or_default(),
         host_header: cfg.proxy_host_header.unwrap_or_default(),
         port: cfg.effective_proxy_tls_port(),
+        // `proxy_path` splits an automatic hostname. A slug has one daemon.
+        strip_prefix: 0,
     }))
 }
 
@@ -700,6 +705,7 @@ fn worktree_route(cached: &CachedSlugEntry, sanitized_branch: &str) -> ProxyTlsR
             protocol: cached.tls.protocol,
             host_header: ProxyHostHeader::Local,
             port: None,
+            strip_prefix: 0,
         })
 }
 
@@ -2945,6 +2951,7 @@ fn inject_forwarded_headers(
         "x-forwarded-proto",
         "x-forwarded-host",
         "x-forwarded-port",
+        "x-forwarded-prefix",
         "forwarded",
     ] {
         if let Ok(header_name) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
@@ -2964,6 +2971,23 @@ fn inject_forwarded_headers(
             let header_name = axum::http::HeaderName::from_static(name);
             req.headers_mut().insert(header_name, v);
         }
+    }
+}
+
+/// Remove the first `len` bytes, a matched `proxy_path`, from a request's path
+/// and query. Returns the removed prefix and what to forward, which starts with
+/// `/` once something was removed. Without a prefix nothing changes, including
+/// the `*` of `OPTIONS *`.
+fn strip_path_prefix(path_and_query: &str, len: usize) -> (&str, std::borrow::Cow<'_, str>) {
+    let (prefix, rest) = match path_and_query.split_at_checked(len) {
+        Some((prefix, rest)) if !prefix.is_empty() => (prefix, rest),
+        _ => return ("", path_and_query.into()),
+    };
+    if rest.starts_with('/') {
+        (prefix, rest.into())
+    } else {
+        // `/api` and `/api?q=1`
+        (prefix, format!("/{rest}").into())
     }
 }
 
@@ -3118,7 +3142,8 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
                 &passthrough_unroutable_message(&host, state.is_tls),
             );
         }
-        let (resolved, public_url) = resolve_target_with_public_url(&host, &state.tld).await;
+        let (resolved, public_url) =
+            resolve_target_with_public_url(&host, &state.tld, req.uri().path()).await;
         match resolved {
             ResolveResult::Ready(port, activity, route) => (port, activity, route, public_url),
             ResolveResult::Starting { slug } => {
@@ -3199,16 +3224,18 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
         }
     };
     // Build the forwarding URI
-    let path_and_query = req
+    let original_path = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str())
-        .unwrap_or("/");
+        .unwrap_or("/")
+        .to_string();
+    let (stripped, path_and_query) = strip_path_prefix(&original_path, route.strip_prefix);
 
     let forward_uri = match Uri::builder()
         .scheme("http")
         .authority(format!("localhost:{target_port}"))
-        .path_and_query(path_and_query)
+        .path_and_query(path_and_query.as_ref())
         .build()
     {
         Ok(uri) => uri,
@@ -3266,6 +3293,14 @@ async fn proxy_handler(State(state): State<ProxyState>, mut req: Request) -> Res
 
     // Inject X-Forwarded-* headers
     inject_forwarded_headers(&mut req, state.is_tls, &raw_host, public_url.as_ref());
+
+    // Tell the daemon which prefix it is mounted under, for absolute links.
+    if !stripped.is_empty()
+        && let Ok(v) = HeaderValue::from_str(stripped)
+    {
+        req.headers_mut()
+            .insert(axum::http::HeaderName::from_static("x-forwarded-prefix"), v);
+    }
 
     // Increment hop counter
     if let Ok(v) = HeaderValue::from_str(&(hops + 1).to_string()) {
@@ -3471,8 +3506,11 @@ fn passthrough_unroutable_message(host: &str, is_tls: bool) -> String {
 /// # Locking
 /// The state file lock is held only for the duration of the snapshot copy,
 /// then released immediately to avoid serialising all proxy requests.
+///
+/// Resolves for the path `/`: the caller has only a hostname to go by, and TLS
+/// passthrough hostnames are not divided by path.
 async fn resolve_target(host: &str, tld: &str) -> ResolveResult {
-    resolve_target_with_public_url(host, tld).await.0
+    resolve_target_with_public_url(host, tld, "/").await.0
 }
 
 /// [`resolve_target`], also returning the public URL of the slug entry the
@@ -3484,8 +3522,9 @@ async fn resolve_target(host: &str, tld: &str) -> ResolveResult {
 async fn resolve_target_with_public_url(
     host: &str,
     tld: &str,
+    path: &str,
 ) -> (ResolveResult, Option<crate::proxy::public_url::PublicUrl>) {
-    let ctx = match resolve_route_context(host, tld).await {
+    let ctx = match resolve_route_context(host, tld, path).await {
         Ok(ctx) => ctx,
         Err(result) => return (result, None),
     };
@@ -3643,7 +3682,11 @@ struct RouteContext {
 ///
 /// Returns `Err(ResolveResult)` when the host does not route at all, carrying
 /// the response the caller should produce.
-async fn resolve_route_context(host: &str, tld: &str) -> Result<RouteContext, ResolveResult> {
+async fn resolve_route_context(
+    host: &str,
+    tld: &str,
+    path: &str,
+) -> Result<RouteContext, ResolveResult> {
     let Some(subdomain) = strip_tld(host, tld) else {
         return Err(ResolveResult::NotFound);
     };
@@ -3665,7 +3708,7 @@ async fn resolve_route_context(host: &str, tld: &str) -> Result<RouteContext, Re
     let Some(cached) = cached else {
         // No legacy slug matched; fall through to the automatic
         // `<daemon>.<worktree>.<project>` hostnames.
-        return Err(resolve_registry_target(&subdomain).await);
+        return Err(resolve_registry_target(&subdomain, path).await);
     };
 
     // ─── Worktree prefix extraction ──────────────────────────────────────
@@ -3757,7 +3800,9 @@ fn resolve_tls_mode_in(
 
     // Otherwise the automatic `<daemon>.<worktree>.<project>` hostnames, whose
     // mode lives in the config of the checkout the name points at.
-    match registry.resolve(&subdomain, wildcard) {
+    // A path cannot change the answer: only the hostname's catch-all daemon can
+    // use passthrough, and then no daemon has a path there.
+    match registry.resolve(&subdomain, "/", wildcard) {
         crate::proxy::hostname::HostTarget::Daemon { proxy_tls, .. } => {
             proxy_tls.unwrap_or_default()
         }
@@ -4303,7 +4348,7 @@ async fn proxy_idle_timeouts(
 ///
 /// Runs only after the legacy `[slugs]` registry found no match, so a slug
 /// keeps precedence over an automatic hostname that spells the same thing.
-async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
+async fn resolve_registry_target(subdomain: &str, path: &str) -> ResolveResult {
     let registry = get_cached_host_registry().await;
     if !crate::proxy::hostname::hostname_fits(subdomain) {
         // Nothing advertises a name this long, so nothing answers to one.
@@ -4312,7 +4357,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
             known: registry.project_labels(),
         };
     }
-    match registry.resolve(subdomain, settings().proxy.wildcard) {
+    match registry.resolve(subdomain, path, settings().proxy.wildcard) {
         crate::proxy::hostname::HostTarget::Daemon {
             ref dir,
             ref config_dir,
@@ -4322,6 +4367,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
             proxy_protocol,
             proxy_host_header,
             proxy_tls_port,
+            strip_prefix,
             ..
         } => {
             // The mode and port were captured with the hostname, from one read
@@ -4333,6 +4379,7 @@ async fn resolve_registry_target(subdomain: &str) -> ResolveResult {
                 protocol: proxy_protocol.unwrap_or_default(),
                 host_header: proxy_host_header.unwrap_or_default(),
                 port: proxy_tls_port,
+                strip_prefix,
             };
             // When several checkouts share this daemon's namespace — in this
             // project or in another one, since namespaces come from directory
@@ -4712,8 +4759,10 @@ fn page_placeholder_response(
         let items: String = daemons
             .iter()
             .map(|host| {
+                let (host, path) = crate::proxy::hostname::split_route(host);
                 let host = format!("{}.{}", escape_html(host), escape_html(tld));
-                format!("<li><a href=\"//{host}{port_suffix}\">{host}</a></li>")
+                let path = escape_html(path);
+                format!("<li><a href=\"//{host}{port_suffix}{path}\">{host}{path}</a></li>")
             })
             .collect();
         format!("<p>Daemons here:</p><ul>{items}</ul>")
@@ -5575,6 +5624,7 @@ mod tests {
                 protocol: Default::default(),
                 host_header: ProxyHostHeader::Local,
                 port: None,
+                strip_prefix: 0,
             };
 
             // A later real port is used in place of the placeholder.
@@ -5606,6 +5656,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: None,
+            strip_prefix: 0,
         };
         let d = make_daemon(&[8443, 9080], &[8443, 9080], Some(9080));
         assert_eq!(select_daemon_port(&route, &d), Some(8443));
@@ -5637,6 +5688,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(9443),
+            strip_prefix: 0,
         };
         let d = make_daemon(&[8443, 9443], &[8443, 9443], Some(8443));
         assert_eq!(select_daemon_port(&route, &d), Some(9443));
@@ -5652,6 +5704,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(9443),
+            strip_prefix: 0,
         };
         let d = make_daemon(&[8443, 9443], &[8444, 9444], Some(8444));
         assert_eq!(select_daemon_port(&route, &d), Some(9444));
@@ -5667,6 +5720,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(9443),
+            strip_prefix: 0,
         };
         // Declared [8443, 9443], but the second slot has not been resolved to
         // a real port yet.
@@ -5689,6 +5743,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(9443),
+            strip_prefix: 0,
         };
         let stale = make_daemon(&[8443], &[8443], Some(8443));
         assert_eq!(select_daemon_port(&route, &stale), None);
@@ -5708,6 +5763,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Terminate,
             port: Some(9080),
+            strip_prefix: 0,
         };
         let d = make_daemon(&[8080, 9080], &[8080, 9080], Some(8080));
         assert_eq!(select_daemon_port(&route, &d), Some(9080));
@@ -5782,6 +5838,20 @@ mod tests {
         let route = worktree_route(&cached, "fix-1");
         assert_eq!(route.protocol, ProxyProtocol::H2c);
         assert_eq!(route.host_header, ProxyHostHeader::Local);
+    }
+
+    #[test]
+    fn test_strip_path_prefix() {
+        let strip = |path, len| {
+            let (prefix, rest) = strip_path_prefix(path, len);
+            (prefix.to_string(), rest.to_string())
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(strip("/api/users?q=1", 0), pair("", "/api/users?q=1"));
+        assert_eq!(strip("/api/users?q=1", 4), pair("/api", "/users?q=1"));
+        assert_eq!(strip("*", 0), pair("", "*"));
+        assert_eq!(strip("/api", 4), pair("/api", "/"));
+        assert_eq!(strip("/api?q=1", 4), pair("/api", "/?q=1"));
     }
 
     #[test]
@@ -5873,6 +5943,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(8443),
+            strip_prefix: 0,
         };
         assert_eq!(
             route_or_last_known(read, Some(known), dir.path(), "api"),
@@ -5895,6 +5966,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(8443),
+            strip_prefix: 0,
         };
         let mut entry = make_entry("api");
         entry.namespace = Some("proj".to_string());
@@ -5932,6 +6004,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(8443),
+            strip_prefix: 0,
         };
         entry.worktrees = vec![
             make_worktree("feature/known", "feature-known"),
@@ -5945,6 +6018,7 @@ mod tests {
                 host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Terminate,
                 port: None,
+                strip_prefix: 0,
             },
         );
         let mut entries = std::collections::HashMap::new();
@@ -5974,6 +6048,7 @@ mod tests {
                 host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Passthrough,
                 port: None,
+                strip_prefix: 0,
             }
         );
         // An explicit worktree route is taken whole, port included.
@@ -5984,6 +6059,7 @@ mod tests {
                 host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Terminate,
                 port: None,
+                strip_prefix: 0,
             }
         );
     }
@@ -5998,6 +6074,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Terminate,
             port: None,
+            strip_prefix: 0,
         };
         entry.worktrees = vec![
             make_worktree("feature/b", "feature-b"),
@@ -6010,6 +6087,7 @@ mod tests {
                 host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Passthrough,
                 port: Some(9443),
+                strip_prefix: 0,
             },
         );
 
@@ -6273,6 +6351,7 @@ mod tests {
             host_header: ProxyHostHeader::Local,
             mode: ProxyTlsMode::Passthrough,
             port: Some(8443),
+            strip_prefix: 0,
         };
         spliced.worktrees = vec![
             make_worktree("feature/b", "feature-b"),
@@ -6285,6 +6364,7 @@ mod tests {
                 host_header: ProxyHostHeader::Local,
                 mode: ProxyTlsMode::Terminate,
                 port: None,
+                strip_prefix: 0,
             },
         );
         entries.insert("spliced".to_string(), spliced);

@@ -987,6 +987,99 @@ EOF
   assert_line "x-forwarded-host=api.routed-host.localhost:$proxy_port"
 }
 
+@test "proxy_path routes one hostname to several daemons" {
+  if ! command -v python3 >/dev/null 2>&1; then
+    skip "python3 not available"
+  fi
+
+  local proj="$TEST_TEMP_DIR/paths"
+  mkdir -p "$proj"
+  cd "$proj"
+
+  local echo_script stream_script front_port api_port auth_port ws_port proxy_port base
+  echo_script="$(to_shell_path "$(script_path header_echo_server.py)")"
+  front_port=$(free_port)
+  api_port=$(free_port)
+  auth_port=$(free_port)
+  ws_port=$(free_port)
+  stream_script="$(to_shell_path "$(script_path stream_server.py)")"
+  proxy_port=$(free_port)
+  base="http://127.0.0.1:$proxy_port"
+
+  create_pitchfork_toml <<EOF
+[daemons.front]
+run = 'python3 -u $echo_script $front_port'
+port = $front_port
+ready_http = "http://127.0.0.1:$front_port/"
+proxy = "web"
+
+[daemons.api]
+run = 'python3 -u $echo_script $api_port'
+port = $api_port
+ready_http = "http://127.0.0.1:$api_port/"
+proxy = "web"
+proxy_path = "/api"
+
+[daemons.auth]
+run = 'python3 -u $echo_script $auth_port'
+port = $auth_port
+ready_http = "http://127.0.0.1:$auth_port/"
+proxy = "web"
+proxy_path = "/auth"
+proxy_strip_prefix = true
+
+[daemons.socket]
+run = 'python3 -u $stream_script $ws_port'
+port = $ws_port
+ready_port = $ws_port
+proxy = "web"
+proxy_path = "/ws"
+EOF
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_HTTPS=false \
+    PITCHFORK_PROXY_TLD=localhost PITCHFORK_PROXY_PORT=$proxy_port
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  run pitchfork start front api auth socket
+  assert_success
+  assert_output --partial "http://web.paths.localhost:$proxy_port/api"
+  sleep 2
+
+  run curl -s -H "Host: web.paths.localhost:$proxy_port" "$base/api-v2"
+  assert_line "port=$front_port"
+  assert_line "path=/api-v2"
+
+  run curl -s -H "Host: web.paths.localhost:$proxy_port" \
+    -H "X-Forwarded-Prefix: /forged" "$base/api/users?q=1"
+  assert_line "port=$api_port"
+  assert_line "path=/api/users?q=1"
+  assert_line "x-forwarded-host=web.paths.localhost:$proxy_port"
+  assert_line "x-forwarded-prefix="
+
+  run curl -s -H "Host: web.paths.localhost:$proxy_port" "$base/auth/login?q=1"
+  assert_line "port=$auth_port"
+  assert_line "path=/login?q=1"
+  assert_line "x-forwarded-prefix=/auth"
+
+  # A protocol upgrade is routed by path too. Git Bash would rewrite `/ws` to a
+  # Windows path before python sees it.
+  export MSYS2_ARG_CONV_EXCL=/ws
+  run python3 "$(script_path hold_upgrade.py)" "$proxy_port" web.paths.localhost /ws 0
+  unset MSYS2_ARG_CONV_EXCL
+  assert_output --partial "101"
+
+  run pitchfork proxy status
+  assert_success
+  assert_output --partial "http://web.paths.localhost:$proxy_port/auth"
+  refute_output --partial "Conflicts:"
+
+  run pitchfork stop --all || true
+  kill_port "$front_port"
+  kill_port "$api_port"
+  kill_port "$auth_port"
+  kill_port "$ws_port"
+}
+
 @test "a slug with a public URL forwards that URL's host, scheme and port" {
   local proj="$TEST_TEMP_DIR/slug-public"
   mkdir -p "$proj"
