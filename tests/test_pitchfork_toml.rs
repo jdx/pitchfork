@@ -3081,6 +3081,44 @@ proxy_tls = "passthrough"
     assert!(pitchfork_toml::PitchforkToml::read(&toml_path).is_err());
 }
 
+/// `proxy_path` takes a literal path prefix and survives a round trip.
+#[test]
+fn test_read_proxy_path() -> Result<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let toml_path = temp_dir.path().join("pitchfork.toml");
+    let with = |extra: &str| {
+        let config = format!("[daemons.api]\nrun = \"serve\"\nport = 3000\n{extra}\n");
+        fs::write(&toml_path, config).unwrap();
+        pitchfork_toml::PitchforkToml::read(&toml_path)
+    };
+
+    with("proxy_path = \"/api/\"\nproxy_strip_prefix = true")?.write()?;
+    let pt = pitchfork_toml::PitchforkToml::read(&toml_path)?;
+    let daemon = get_daemon_by_name(&pt, "api").unwrap();
+    assert_eq!(daemon.proxy_path.as_deref(), Some("/api/"));
+    assert_eq!(daemon.effective_proxy_path(), Some("/api"));
+    assert_eq!(daemon.proxy_strip_prefix, Some(true));
+
+    let pt = with("proxy_path = \"/\"")?;
+    let daemon = get_daemon_by_name(&pt, "api").unwrap();
+    assert_eq!(daemon.effective_proxy_path(), None);
+
+    for bad in [
+        "api",
+        "",
+        "/a//b",
+        "/a/../b",
+        "/a?b",
+        "/a b",
+        "/{{ env.X }}",
+    ] {
+        let err = with(&format!("proxy_path = \"{bad}\"")).unwrap_err();
+        assert!(err.to_string().contains("proxy_path"), "{bad}: {err}");
+    }
+    assert!(with("proxy_path = \"/api\"\nproxy_tls = \"passthrough\"").is_err());
+    Ok(())
+}
+
 /// `proxy_port` is accepted as the shorter spelling of `proxy_tls_port`.
 #[test]
 fn test_read_proxy_port_alias() -> Result<()> {

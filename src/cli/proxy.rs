@@ -799,10 +799,11 @@ fn collect_projects(
     state_file: &Option<crate::state_file::StateFile>,
 ) -> (Vec<JsonProxyProject>, Vec<String>) {
     let url = |host: &str| {
+        let (host, path) = crate::proxy::hostname::split_route(host);
         if effective_port == standard_port {
-            format!("{scheme}://{host}.{tld}")
+            format!("{scheme}://{host}.{tld}{path}")
         } else {
-            format!("{scheme}://{host}.{tld}:{effective_port}")
+            format!("{scheme}://{host}.{tld}:{effective_port}{path}")
         }
     };
     let hosts = |registry: &crate::proxy::hostname::HostRegistry,
@@ -863,7 +864,7 @@ fn collect_projects(
                 JsonProxyHost {
                     daemon: name,
                     url: url(&host),
-                    host,
+                    host: crate::proxy::hostname::split_route(&host).0.to_string(),
                     status,
                     port,
                 }

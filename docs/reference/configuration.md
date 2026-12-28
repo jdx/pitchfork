@@ -767,6 +767,40 @@ Accepts `true` (the default), `false`, or a string label. Automatic hostnames
 require a `port`. Existing slug mappings are independent of this setting. See
 [hostnames](/guides/port-management#hostnames).
 
+### `proxy_path` {#proxy-path}
+
+A path prefix this daemon serves on its proxy hostname, so that several daemons
+can share one `proxy` label. Unset, the daemon takes every path that no other
+daemon on the label does.
+
+```toml
+[daemons.frontend]
+run = "npm run dev"
+port = 5173
+proxy = "web"            # https://web.<project>.<tld>
+
+[daemons.api]
+run = "npm run api"
+port = 4000
+proxy = "web"
+proxy_path = "/api"      # https://web.<project>.<tld>/api
+```
+
+The value must start with `/` and is taken literally; templates are not
+rendered. It cannot be combined with `proxy_tls = "passthrough"`, and a
+[slug](/guides/port-management#slugs-legacy) ignores it. See
+[sharing a hostname by path](/guides/port-management#proxy-path) for the matching
+rules.
+
+### `proxy_strip_prefix`
+
+With `true`, the proxy removes `proxy_path` from a request's path before
+forwarding it, and sends the removed prefix in `X-Forwarded-Prefix`: with
+`proxy_path = "/api"`, a request for `/api/users` reaches the daemon as `/users`.
+Defaults to `false`, which forwards the path unchanged. The proxy does not
+rewrite responses, so redirects and links from the daemon must include the prefix
+themselves.
+
 ### `proxy_host_header` {#proxy-host-header}
 
 The `Host` header the proxy sends to this daemon. Defaults to `"local"`.

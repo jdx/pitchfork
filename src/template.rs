@@ -28,7 +28,8 @@ pub struct DaemonTemplateState {
     pub name: String,
     pub namespace: String,
     pub slug: Option<String>,
-    /// Hostname the proxy routes to this daemon, without the TLD.
+    /// Hostname the proxy routes to this daemon, without the TLD, followed by
+    /// its `proxy_path` when it has one. Templates see [`Self::hostname`].
     pub host: Option<String>,
     pub dir: PathBuf,
     /// The `url` the daemon declares, still a template.
@@ -38,6 +39,12 @@ pub struct DaemonTemplateState {
 }
 
 impl DaemonTemplateState {
+    /// The hostname alone, without a `proxy_path`.
+    fn hostname(&self) -> Option<&str> {
+        let host = self.host.as_deref()?;
+        Some(crate::proxy::hostname::split_route(host).0)
+    }
+
     fn port(&self) -> Option<u16> {
         self.ports.first().copied()
     }
@@ -64,7 +71,7 @@ impl DaemonTemplateState {
         ctx.insert("namespace", &self.namespace);
         ctx.insert("id", &self.id);
         ctx.insert("slug", &self.slug);
-        ctx.insert("host", &self.host);
+        ctx.insert("host", &self.hostname());
         ctx.insert("dir", &self.dir.to_string_lossy());
         ctx.insert("instance", &self.instance.as_ref().map(|i| &i.name));
         ctx.insert("instance_index", &self.instance.as_ref().map(|i| i.index));
@@ -277,7 +284,7 @@ impl TemplateContext {
         insert("namespace", self.self_state.namespace.clone().into());
         insert("id", self.self_state.id.clone().into());
         insert("slug", serde_json::json!(self.self_state.slug));
-        insert("host", serde_json::json!(self.self_state.host));
+        insert("host", serde_json::json!(self.self_state.hostname()));
         insert("port", serde_json::json!(self.self_state.port()));
         insert("ports", serde_json::json!(self.self_state.ports));
         insert(
@@ -363,7 +370,7 @@ fn daemon_state_to_json(state: &DaemonTemplateState) -> serde_json::Value {
         "name": state.name,
         "namespace": state.namespace,
         "slug": state.slug,
-        "host": state.host,
+        "host": state.hostname(),
         "url": state.url(),
         "dir": state.dir.to_string_lossy(),
     })

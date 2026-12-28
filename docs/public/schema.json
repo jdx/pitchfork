@@ -713,6 +713,13 @@
             }
           ]
         },
+        "proxy_path": {
+          "description": "Path prefix this daemon serves on its proxy hostname, such as `/api`.\n\nLets several daemons share one `proxy` label. A request goes to the\ndaemon with the longest prefix that matches whole path segments, or to\nthe one without a `proxy_path`. Must start with `/`. Cannot be combined\nwith `proxy_tls = \"passthrough\"`. Slugs ignore it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "proxy_port": {
           "description": "Shorter spelling of `proxy_tls_port`. Set one or the other, not both.\n\nKept separate rather than folded so that a config keeps the spelling\nits author chose when pitchfork rewrites it. Read\n[`Self::effective_proxy_tls_port`] rather than either field.",
           "type": [
@@ -732,6 +739,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "proxy_strip_prefix": {
+          "description": "Remove `proxy_path` from a request's path before forwarding it, and send\nit in `X-Forwarded-Prefix`. Defaults to `false`.",
+          "type": [
+            "boolean",
+            "null"
           ]
         },
         "proxy_tls": {

@@ -707,6 +707,50 @@ still available from the web UI's own address. With `proxy.wildcard` enabled
 daemon, such as `tenant.myproject.localhost`. In the primary checkout, that
 includes the name of a worktree the proxy does not know.
 
+### Share a Hostname by Path {#proxy-path}
+
+An app whose browser code talks to a single origin can put several daemons on one
+hostname. Give them the same `proxy` label, and each backend a `proxy_path`:
+
+```toml
+[daemons.frontend]
+run = "npm run dev"
+port = { expect = [5173], bump = true }
+proxy = "web"
+
+[daemons.api]
+run = "npm run api"
+port = { expect = [4000], bump = true }
+proxy = "web"
+proxy_path = "/api"
+
+[daemons.auth]
+run = "npm run auth"
+port = { expect = [4100], bump = true }
+proxy = "web"
+proxy_path = "/auth"
+proxy_strip_prefix = true
+```
+
+| Request to `web.myproject.localhost` | Daemon | Path it receives |
+|--------------------------------------|--------|------------------|
+| `/`, `/about`, `/api-v2` | `frontend` | unchanged |
+| `/api`, `/api/users` | `api` | unchanged |
+| `/auth/login` | `auth` | `/login`, with `X-Forwarded-Prefix: /auth` |
+
+- The longest matching prefix wins, and prefixes match whole path segments.
+  Matching is case-sensitive and uses the path as the client sent it.
+- WebSocket connections and `X-Forwarded-*` headers work as on any other
+  hostname. So does [auto-start](#auto-start): a request starts only the daemon
+  its path leads to.
+- Without a daemon that has no `proxy_path`, other paths get a 404 page.
+- `proxy = "@"` and linked worktrees work the same way:
+  `web.fix-login.myproject.localhost/api` reaches that worktree's `api`.
+- Two daemons with the same label and path conflict, and that path routes to
+  neither.
+- A daemon with `proxy_tls = "passthrough"` takes its whole hostname, because the
+  proxy never sees the paths requested on it.
+
 ### Label the Primary Checkout
 
 The primary checkout has no label of its own. To give its URLs the same shape as
