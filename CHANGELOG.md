@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.42.0](https://github.com/jdx/pitchfork/compare/v2.41.0...v2.42.0) - 2026-12-29
+
+### Added
+
+- *(client)* add a library to reserve from the shared CPU and memory budget ([#1322](https://github.com/jdx/pitchfork/pull/1322))
+- *(budget)* share one CPU and memory budget between all accounts ([#1320](https://github.com/jdx/pitchfork/pull/1320))
+- *(proxy)* route one hostname to several daemons by path ([#1318](https://github.com/jdx/pitchfork/pull/1318))
+- *(cd)* require pitchfork trust before a project's daemons start on entry ([#1302](https://github.com/jdx/pitchfork/pull/1302))
+
+### Fixed
+
+- *(start)* return once daemons are ready instead of hanging on macOS ([#1309](https://github.com/jdx/pitchfork/pull/1309))
+- *(start)* stop reporting a free ready_port as in use on macOS ([#1308](https://github.com/jdx/pitchfork/pull/1308))
+- *(web)* only answer to known hostnames and same-origin changes ([#1301](https://github.com/jdx/pitchfork/pull/1301))
+
+### Other
+
+- *(deps)* lock file maintenance ([#1321](https://github.com/jdx/pitchfork/pull/1321))
+- *(deps)* lock file maintenance ([#1319](https://github.com/jdx/pitchfork/pull/1319))
+- *(deps)* lock file maintenance ([#1317](https://github.com/jdx/pitchfork/pull/1317))
+- *(deps)* lock file maintenance ([#1314](https://github.com/jdx/pitchfork/pull/1314))
+- *(deps)* update rust crate usage_rs to v7.8.0 ([#1310](https://github.com/jdx/pitchfork/pull/1310))
+- *(deps)* update rust crate demand to v2.4.4 ([#1304](https://github.com/jdx/pitchfork/pull/1304))
+
 ## [2.41.0](https://github.com/jdx/pitchfork/compare/v2.40.0...v2.41.0) - 2026-12-22
 
 ### Added
