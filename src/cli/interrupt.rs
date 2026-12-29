@@ -27,7 +27,7 @@ impl Interrupt {
             match interrupt_console_of(self.pid, self.supervisor_pid) {
                 Ok(Interrupted::Sent) => Ok(()),
                 Ok(Interrupted::SharedWithSupervisor) => std::process::exit(EXIT_SHARED_CONSOLE),
-                Err(e) => Err(miette::miette!(
+                Err(e) => Err(jdx_err::err!(
                     "failed to send Ctrl+C to the console of process {}: {e}",
                     self.pid
                 )),
@@ -36,9 +36,7 @@ impl Interrupt {
         #[cfg(not(windows))]
         {
             let _ = (self.pid, self.supervisor_pid);
-            Err(miette::miette!(
-                "pitchfork interrupt is only used on Windows"
-            ))
+            Err(jdx_err::err!("pitchfork interrupt is only used on Windows"))
         }
     }
 }

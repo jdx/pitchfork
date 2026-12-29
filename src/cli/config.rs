@@ -1,6 +1,5 @@
 use crate::pitchfork_toml::PitchforkToml;
 use crate::{Result, env, extra_configs};
-use miette::IntoDiagnostic;
 use std::path::PathBuf;
 
 /// Attach externally generated configuration to a project.
@@ -56,26 +55,21 @@ struct List {
 
 impl Config {
     pub async fn run(self) -> Result<()> {
-        tokio::task::spawn_blocking(move || self.run_blocking())
-            .await
-            .into_diagnostic()?
+        tokio::task::spawn_blocking(move || self.run_blocking()).await?
     }
 
     fn run_blocking(&self) -> Result<()> {
         match &self.command {
             Some(Commands::Add(args)) => {
-                let file = env::expand_tilde(&args.file)
-                    .canonicalize()
-                    .into_diagnostic()?;
-                let dir = env::expand_tilde(args.dir.as_deref().unwrap_or(&env::CWD))
-                    .canonicalize()
-                    .into_diagnostic()?;
+                let file = env::expand_tilde(&args.file).canonicalize()?;
+                let dir =
+                    env::expand_tilde(args.dir.as_deref().unwrap_or(&env::CWD)).canonicalize()?;
                 if !dir.is_dir() {
-                    miette::bail!("--dir must name a directory");
+                    jdx_err::bail!("--dir must name a directory");
                 }
                 if let Some(label) = &args.label {
                     crate::proxy::hostname::validate_registered_label(label)
-                        .map_err(|e| miette::miette!("invalid --label: {e}"))?;
+                        .map_err(|e| jdx_err::err!("invalid --label: {e}"))?;
                 }
                 let namespace = args
                     .namespace
@@ -84,27 +78,24 @@ impl Config {
                     .unwrap_or_else(|| PitchforkToml::namespace_for_project_dir(&dir))?;
                 crate::daemon_id::DaemonId::try_new(&namespace, "probe")?;
                 if crate::pitchfork_toml::is_global_config(&file) {
-                    miette::bail!("global configuration cannot also be attached to a project");
+                    jdx_err::bail!("global configuration cannot also be attached to a project");
                 }
                 if let Some(actual) = PitchforkToml::project_namespace_override(&dir)?
                     && actual != namespace
                 {
-                    miette::bail!("project namespace '{actual}' does not match '{namespace}'");
+                    jdx_err::bail!("project namespace '{actual}' does not match '{namespace}'");
                 }
                 // Validate with the registration's namespace before its mapping exists.
-                let content = std::fs::read_to_string(&file).into_diagnostic()?;
-                let mut value: toml::Table = toml::from_str(&content).into_diagnostic()?;
+                let content = std::fs::read_to_string(&file)?;
+                let mut value: toml::Table = toml::from_str(&content)?;
                 if let Some(explicit) = value.get("namespace") {
                     if explicit.as_str() != Some(&namespace) {
-                        miette::bail!("external configuration namespace must match '{namespace}'");
+                        jdx_err::bail!("external configuration namespace must match '{namespace}'");
                     }
                 } else {
                     value.insert("namespace".into(), toml::Value::String(namespace.clone()));
                 }
-                PitchforkToml::parse_str(
-                    &toml::to_string(&value).into_diagnostic()?,
-                    &dir.join("pitchfork.toml"),
-                )?;
+                PitchforkToml::parse_str(&toml::to_string(&value)?, &dir.join("pitchfork.toml"))?;
                 let label = args.label.as_deref().map(|label| (label, args.shared));
                 extra_configs::add(&namespace, &dir, &file, label)?;
                 Ok(())

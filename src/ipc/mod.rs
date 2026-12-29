@@ -9,7 +9,7 @@ use interprocess::local_socket::Name;
 use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(windows)]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -301,13 +301,12 @@ fn check_socket_path(path: &Path, capacity: usize) -> Result<()> {
          {capacity} bytes.",
         path = path.display()
     );
-    Err(IpcError::SocketPathTooLong {
+    Err(jdx_err::Report::diagnostic(IpcError::SocketPathTooLong {
         path: path.to_path_buf(),
         len,
         limit: capacity,
         help,
-    }
-    .into())
+    }))
 }
 
 fn fs_name(name: &str) -> Result<Name<'_>> {
@@ -316,7 +315,7 @@ fn fs_name(name: &str) -> Result<Name<'_>> {
     {
         let path = env::IPC_SOCK_DIR.join(name).with_extension("sock");
         check_socket_path(&path, SOCKET_PATH_CAPACITY)?;
-        let fs_name = path.to_fs_name::<GenericFilePath>().into_diagnostic()?;
+        let fs_name = path.to_fs_name::<GenericFilePath>()?;
         Ok(fs_name)
     }
     // Windows: named pipes use a flat namespace (\\.\pipe\<name>) that
@@ -342,7 +341,7 @@ fn fs_name(name: &str) -> Result<Name<'_>> {
         let pipe_name = format!("pitchfork-{hash:016x}-{name}");
         pipe_name
             .to_ns_name::<GenericNamespaced>()
-            .into_diagnostic()
+            .map_err(jdx_err::Report::from)
     }
 }
 
@@ -391,9 +390,7 @@ pub(crate) async fn supervisor_listening() -> bool {
 /// Messages are framed by a trailing NUL byte, which JSON text never contains.
 /// A binary encoding would, so it cannot use this framing.
 fn serialize<T: serde::Serialize>(msg: &T) -> Result<Vec<u8>> {
-    serde_json::to_vec(msg)
-        .into_diagnostic()
-        .wrap_err("failed to serialize IPC message as JSON")
+    serde_json::to_vec(msg).wrap_err("failed to serialize IPC message as JSON")
 }
 
 fn deserialize<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -401,9 +398,7 @@ fn deserialize<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     bytes.pop();
     let preview = std::str::from_utf8(&bytes).unwrap_or("<binary>");
     trace!("msg: {preview:?}");
-    serde_json::from_slice(&bytes)
-        .into_diagnostic()
-        .wrap_err("failed to deserialize IPC JSON response")
+    serde_json::from_slice(&bytes).wrap_err("failed to deserialize IPC JSON response")
 }
 
 #[cfg(test)]
@@ -445,7 +440,7 @@ mod tests {
             message.contains(&format!("allows {SOCKET_PATH_CAPACITY}")),
             "{message}"
         );
-        let help = err.help().expect("help text").to_string();
+        let help = err.help_messages().first().expect("help text").to_string();
         assert!(help.contains(&long.display().to_string()), "{help}");
         assert!(help.contains("PITCHFORK_STATE_DIR"), "{help}");
         assert!(help.contains("XDG_STATE_HOME"), "{help}");

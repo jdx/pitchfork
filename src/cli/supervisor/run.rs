@@ -85,11 +85,11 @@ impl Run {
     fn check_invoking_user(&self) -> Result<()> {
         let user = crate::env::INVOKING_USER
             .clone()
-            .map_err(|e| miette::miette!(e))?;
+            .map_err(|e| jdx_err::err!(e))?;
         // Paths are resolved from argv before the CLI is parsed; both must see
         // the same flag.
         if self.invoking_user.is_some() != user.is_some() {
-            miette::bail!(
+            jdx_err::bail!(
                 "could not read {flag} from the command line; pass it as \
                 `pitchfork supervisor run {flag} <USER>`",
                 flag = crate::env::INVOKING_USER_FLAG
@@ -109,7 +109,7 @@ impl Run {
     #[cfg(not(unix))]
     fn check_invoking_user(&self) -> Result<()> {
         if self.invoking_user.is_some() {
-            miette::bail!(
+            jdx_err::bail!(
                 "{} is only supported on Unix",
                 crate::env::INVOKING_USER_FLAG
             );

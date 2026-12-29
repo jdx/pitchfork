@@ -607,12 +607,12 @@ impl Mcp {
         let service = server
             .serve(rmcp::transport::stdio())
             .await
-            .map_err(|e| miette::miette!("Failed to start MCP service: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to start MCP service: {e}"))?;
 
         service
             .waiting()
             .await
-            .map_err(|e| miette::miette!("MCP service error: {e}"))?;
+            .map_err(|e| jdx_err::err!("MCP service error: {e}"))?;
 
         Ok(())
     }

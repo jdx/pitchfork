@@ -117,7 +117,7 @@ built against older versions of it.
 ## Code Patterns
 
 - **Async/Tokio**: All I/O is async; use `tokio::select!` for concurrent operations
-- **Error handling**: Use `miette::Result` for rich error messages
+- **Error handling**: Use `jdx_err::Result` for rich error messages
 - **Serialization**: Heavy use of serde with TOML for config/state, JSON for IPC
 - **File locking**: Always lock state file for concurrent access (`xx::fslock`)
 - **Daemon commands**: Run via the shell verbatim; do NOT prepend `exec` — it breaks compound commands (e.g. `exec a && b` silently drops `b`). Users can add `exec` themselves in the run string for single commands

@@ -45,7 +45,7 @@ pub(crate) fn normalize_base_path(path: Option<&str>) -> crate::Result<String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             {
-                Err(miette::miette!(
+                Err(jdx_err::err!(
                     "PITCHFORK_WEB_PATH must contain only alphanumeric characters, hyphens, or underscores, got: {trimmed:?}"
                 ))
             } else {

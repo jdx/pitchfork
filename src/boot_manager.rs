@@ -14,7 +14,6 @@ mod imp {
     use auto_launcher::MacOSLaunchMode;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use auto_launcher::{AutoLaunch, AutoLaunchBuilder};
-    use miette::IntoDiagnostic;
 
     /// Arguments of the registered `pitchfork` command.
     ///
@@ -51,7 +50,7 @@ mod imp {
         #[cfg(target_os = "linux")]
         builder.set_linux_launch_mode(linux_mode);
 
-        builder.build().into_diagnostic()
+        builder.build().map_err(jdx_err::Report::from)
     }
 
     pub struct BootManager {
@@ -108,7 +107,7 @@ mod imp {
         // The first registration may come before its directory.
         #[cfg(target_os = "macos")]
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).into_diagnostic()?;
+            std::fs::create_dir_all(dir)?;
         }
         #[cfg(target_os = "macos")]
         let _lock = lock_registration(&path)?;
@@ -121,7 +120,7 @@ mod imp {
                 None
             }
         };
-        launcher.enable().into_diagnostic()?;
+        launcher.enable()?;
         #[cfg(target_os = "macos")]
         add_launchd_keys(&path, previous.as_deref())?;
         Ok(())
@@ -148,7 +147,7 @@ mod imp {
     #[cfg(target_os = "macos")]
     fn user_plist_path() -> Result<std::path::PathBuf> {
         let home =
-            dirs::home_dir().ok_or_else(|| miette::miette!("failed to find home directory"))?;
+            dirs::home_dir().ok_or_else(|| jdx_err::err!("failed to find home directory"))?;
         Ok(home.join("Library/LaunchAgents/pitchfork.plist"))
     }
 
@@ -164,9 +163,9 @@ mod imp {
     fn lock_registration(path: &std::path::Path) -> Result<std::fs::File> {
         let dir = path
             .parent()
-            .ok_or_else(|| miette::miette!("{} has no parent directory", path.display()))?;
-        let handle = std::fs::File::open(dir).into_diagnostic()?;
-        handle.lock().into_diagnostic()?;
+            .ok_or_else(|| jdx_err::err!("{} has no parent directory", path.display()))?;
+        let handle = std::fs::File::open(dir)?;
+        handle.lock()?;
         Ok(handle)
     }
 
@@ -180,9 +179,9 @@ mod imp {
         use std::io::Write;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-        let target = path.canonicalize().into_diagnostic()?;
-        let original = std::fs::File::open(&target).into_diagnostic()?;
-        let metadata = original.metadata().into_diagnostic()?;
+        let target = path.canonicalize()?;
+        let original = std::fs::File::open(&target)?;
+        let metadata = original.metadata()?;
         // Not named `*.plist`, so launchd does not pick it up.
         let temp = target.with_extension("plist.pitchfork-tmp");
         // The registration may hold secrets, so the copy is private until it
@@ -190,7 +189,7 @@ mod imp {
         // one left by an interrupted run keeps whatever mode it had.
         match std::fs::remove_file(&temp) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).into_diagnostic();
+                return Err(jdx_err::Report::from(e));
             }
             _ => {}
         }
@@ -213,7 +212,7 @@ mod imp {
         if result.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
-        result.into_diagnostic()
+        result.map_err(jdx_err::Report::from)
     }
 
     #[cfg(target_os = "macos")]
@@ -238,7 +237,7 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     fn add_launchd_keys(path: &std::path::Path, previous: Option<&[u8]>) -> Result<()> {
-        let mut contents = std::fs::read(path).into_diagnostic()?;
+        let mut contents = std::fs::read(path)?;
         let mut changed = false;
         if let Some(restored) =
             previous.and_then(|p| super::launchd_with_local_keys_of(&contents, p))
@@ -262,7 +261,7 @@ mod imp {
             // the custom keys it dropped, which no retry can bring back. An
             // in-place write would risk a truncated plist, so say so instead.
             if let Err(e) = replace_registration(path, &contents) {
-                miette::bail!(
+                jdx_err::bail!(
                     "cannot add the launchd keys to {}, which holds only what `enable` wrote: \
                      any custom keys on it are gone: {e}",
                     path.display()
@@ -281,7 +280,7 @@ mod imp {
             Ok(contents) => contents,
             // Disabled since the caller looked.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e).into_diagnostic(),
+            Err(e) => return Err(jdx_err::Report::from(e)),
         };
         let Some(updated) = super::launchd_with_process_type(&contents) else {
             return Ok(false);
@@ -383,7 +382,7 @@ mod imp {
                 return Ok(());
             }
             let invalid = |reason: &str| {
-                miette::miette!(
+                jdx_err::err!(
                     "settings.boot.executable '{}': {reason}; set an absolute path to an \
                      existing executable, or unset the setting to use the running binary",
                     self.app_path
@@ -443,7 +442,7 @@ mod imp {
                 &self.other
             };
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            return system.is_enabled().into_diagnostic();
+            return system.is_enabled().map_err(jdx_err::Report::from);
             #[cfg(windows)]
             Ok(false)
         }
@@ -461,14 +460,14 @@ mod imp {
         /// boot executable and invoking user, so `enable` has nothing to change.
         pub fn is_current_level_up_to_date(&self) -> Result<bool> {
             self.validate_executable()?;
-            let registered = self.current.get_registered_app_path().into_diagnostic()?;
+            let registered = self.current.get_registered_app_path()?;
             if registered.as_deref() != Some(self.app_path.as_str()) {
                 return Ok(false);
             }
             // Registrations written by older versions lack these keys.
             #[cfg(target_os = "macos")]
             {
-                let plist = std::fs::read(current_plist_path()?).into_diagnostic()?;
+                let plist = std::fs::read(current_plist_path()?)?;
                 if super::launchd_with_keep_alive(&plist).is_some()
                     || super::launchd_with_process_type(&plist).is_some()
                 {
@@ -485,20 +484,19 @@ mod imp {
         /// Whether any registration (user- or system-level) exists.
         pub fn is_enabled(&self) -> Result<bool> {
             #[cfg(target_os = "macos")]
-            return Ok(self.current.is_enabled().into_diagnostic()?
-                || self.other.is_enabled().into_diagnostic()?
-                || self.legacy.is_enabled().into_diagnostic()?);
+            return Ok(self.current.is_enabled()?
+                || self.other.is_enabled()?
+                || self.legacy.is_enabled()?);
 
             #[cfg(target_os = "linux")]
-            return Ok(self.current.is_enabled().into_diagnostic()?
-                || self.other.is_enabled().into_diagnostic()?);
+            return Ok(self.current.is_enabled()? || self.other.is_enabled()?);
             #[cfg(windows)]
-            self.current.is_enabled().into_diagnostic()
+            self.current.is_enabled().map_err(jdx_err::Report::from)
         }
 
         /// Whether a registration at the *current* privilege level exists.
         pub fn is_current_level_enabled(&self) -> Result<bool> {
-            self.current.is_enabled().into_diagnostic()
+            self.current.is_enabled().map_err(jdx_err::Report::from)
         }
 
         /// Whether a registration at the *other* privilege level exists.
@@ -507,12 +505,11 @@ mod imp {
         /// different privilege level) but not for root callers (legacy is same level).
         pub fn is_other_level_enabled(&self) -> Result<bool> {
             #[cfg(target_os = "macos")]
-            return Ok(self.other.is_enabled().into_diagnostic()?
-                || (!nix::unistd::Uid::effective().is_root()
-                    && self.legacy.is_enabled().into_diagnostic()?));
+            return Ok(self.other.is_enabled()?
+                || (!nix::unistd::Uid::effective().is_root() && self.legacy.is_enabled()?));
 
             #[cfg(target_os = "linux")]
-            return self.other.is_enabled().into_diagnostic();
+            return self.other.is_enabled().map_err(jdx_err::Report::from);
             #[cfg(windows)]
             Ok(false)
         }
@@ -525,10 +522,8 @@ mod imp {
         /// (full migration); false when just removing a stale leftover.
         #[cfg(target_os = "macos")]
         pub fn cleanup_legacy(&self, migrated: bool) -> Result<()> {
-            if nix::unistd::Uid::effective().is_root()
-                && self.legacy.is_enabled().into_diagnostic()?
-            {
-                self.legacy.disable().into_diagnostic()?;
+            if nix::unistd::Uid::effective().is_root() && self.legacy.is_enabled()? {
+                self.legacy.disable()?;
                 if migrated {
                     info!(
                         "migrated legacy system-level launch entry from /Library/LaunchAgents/ to /Library/LaunchDaemons/"
@@ -555,19 +550,19 @@ mod imp {
             // For non-root, legacy cannot be migrated and is also a conflict.
             #[cfg(target_os = "macos")]
             let other_conflict = if nix::unistd::Uid::effective().is_root() {
-                self.other.is_enabled().into_diagnostic()?
+                self.other.is_enabled()?
             } else {
                 self.is_other_level_enabled()?
             };
 
             #[cfg(target_os = "linux")]
-            let other_conflict = self.other.is_enabled().into_diagnostic()?;
+            let other_conflict = self.other.is_enabled()?;
 
             #[cfg(windows)]
             let other_conflict = false;
 
             if other_conflict {
-                miette::bail!(
+                jdx_err::bail!(
                     "boot start is already registered at the other privilege level; \
                     run `pitchfork boot disable` (with appropriate privileges) to remove \
                     it first"
@@ -600,22 +595,20 @@ mod imp {
         /// due to insufficient privileges — callers should check is_enabled()
         /// afterwards to detect incomplete cleanup.
         pub fn disable(&self) -> Result<()> {
-            if self.current.is_enabled().into_diagnostic()? {
+            if self.current.is_enabled()? {
                 #[cfg(target_os = "macos")]
                 let _lock = lock_registration(&current_plist_path()?)?;
-                self.current.disable().into_diagnostic()?;
+                self.current.disable()?;
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if self.other.is_enabled().into_diagnostic()? {
+            if self.other.is_enabled()? {
                 #[cfg(target_os = "macos")]
                 let _lock = lock_registration(&other_plist_path()?)?;
-                self.other.disable().into_diagnostic()?;
+                self.other.disable()?;
             }
             #[cfg(target_os = "macos")]
-            if nix::unistd::Uid::effective().is_root()
-                && self.legacy.is_enabled().into_diagnostic()?
-            {
-                self.legacy.disable().into_diagnostic()?;
+            if nix::unistd::Uid::effective().is_root() && self.legacy.is_enabled()? {
+                self.legacy.disable()?;
             }
             Ok(())
         }
@@ -857,42 +850,42 @@ mod imp {
 
     impl BootManager {
         pub fn new() -> Result<Self> {
-            miette::bail!(
+            jdx_err::bail!(
                 "boot management is not supported on this platform; \
                 only macOS, Linux, and Windows are supported"
             );
         }
 
         pub fn is_enabled(&self) -> Result<bool> {
-            miette::bail!(
+            jdx_err::bail!(
                 "boot management is not supported on this platform; \
                 only macOS, Linux, and Windows are supported"
             );
         }
 
         pub fn is_current_level_enabled(&self) -> Result<bool> {
-            miette::bail!(
+            jdx_err::bail!(
                 "boot management is not supported on this platform; \
                 only macOS, Linux, and Windows are supported"
             );
         }
 
         pub fn is_other_level_enabled(&self) -> Result<bool> {
-            miette::bail!(
+            jdx_err::bail!(
                 "boot management is not supported on this platform; \
                 only macOS, Linux, and Windows are supported"
             );
         }
 
         pub fn enable(&self) -> Result<()> {
-            miette::bail!(
+            jdx_err::bail!(
                 "boot management is not supported on this platform; \
                 only macOS, Linux, and Windows are supported"
             );
         }
 
         pub fn refresh(&self) -> Result<()> {
-            miette::bail!(
+            jdx_err::bail!(
                 "boot management is not supported on this platform; \
                 only macOS, Linux, and Windows are supported"
             );
@@ -915,7 +908,7 @@ mod imp {
         }
 
         pub fn disable(&self) -> Result<()> {
-            miette::bail!(
+            jdx_err::bail!(
                 "boot management is not supported on this platform; \
                 only macOS, Linux, and Windows are supported"
             );

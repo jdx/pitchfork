@@ -161,7 +161,7 @@ EOF
   PITCHFORK_LOG=warn PITCHFORK_STATE_DIR="$long" run pitchfork list
   assert_failure
   assert_output --partial "socket path is too long"
-  # miette wraps the long path, so check the length instead of the path.
+  # Diagnostics may wrap the long path, so check the length instead of the path.
   assert_output --partial "$((${#long} + ${#suffix})) bytes"
   assert_output --partial "PITCHFORK_STATE_DIR"
   assert_output --partial "XDG_STATE_HOME"

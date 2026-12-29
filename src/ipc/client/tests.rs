@@ -3,15 +3,12 @@ use super::*;
 #[cfg(unix)] // The mock server uses a Unix socket; Windows uses named pipes.
 async fn client_pair() -> Result<(IpcClient, tokio::net::UnixStream, tempfile::TempDir)> {
     use interprocess::local_socket::{GenericFilePath, ToFsName};
-    use miette::IntoDiagnostic;
 
-    let dir = tempfile::tempdir().into_diagnostic()?;
+    let dir = tempfile::tempdir()?;
     let path = dir.path().join("client.sock");
-    let listener = tokio::net::UnixListener::bind(&path).into_diagnostic()?;
-    let stream = IpcStream::connect(path.to_fs_name::<GenericFilePath>().into_diagnostic()?)
-        .await
-        .into_diagnostic()?;
-    let (server, _) = listener.accept().await.into_diagnostic()?;
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    let stream = IpcStream::connect(path.to_fs_name::<GenericFilePath>()?).await?;
+    let (server, _) = listener.accept().await?;
     let (recv, send) = tokio::io::split(stream);
     Ok((
         IpcClient {
@@ -32,8 +29,6 @@ async fn client_pair() -> Result<(IpcClient, tokio::net::UnixStream, tempfile::T
 #[cfg(unix)] // The mock server uses a Unix socket; Windows uses named pipes.
 #[tokio::test(start_paused = true)]
 async fn a_joined_start_waits_for_the_original_readiness_deadline() -> Result<()> {
-    use miette::IntoDiagnostic;
-
     let (client, server, _dir) = client_pair().await?;
     let id = DaemonId::new("proj", "slow");
     let opts = RunOptions {
@@ -45,7 +40,7 @@ async fn a_joined_start_waits_for_the_original_readiness_deadline() -> Result<()
     let respond = async {
         let mut server = BufReader::new(server);
         let mut bytes = Vec::new();
-        server.read_until(0, &mut bytes).await.into_diagnostic()?;
+        server.read_until(0, &mut bytes).await?;
         assert!(matches!(
             deserialize::<IpcRequest>(&bytes)?,
             IpcRequest::Run(RunOptions {
@@ -66,7 +61,7 @@ async fn a_joined_start_waits_for_the_original_readiness_deadline() -> Result<()
             .get_mut()
             .write_all(&response)
             .await
-            .into_diagnostic()
+            .map_err(jdx_err::Report::from)
     };
     let (result, sent) = tokio::join!(client.run(opts), respond);
     sent?;

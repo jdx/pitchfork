@@ -48,10 +48,10 @@ pub fn resolve_dependencies(
                     .iter()
                     .map(|s| s.as_str()),
             );
-            DependencyError::DaemonNotFound {
+            jdx_err::Report::diagnostic(DependencyError::DaemonNotFound {
                 name: id.qualified(),
                 suggestion,
-            }
+            })
         })?;
 
         to_start.insert(id.clone());
@@ -59,11 +59,12 @@ pub fn resolve_dependencies(
         // Add dependencies to queue
         for dep in &daemon.depends {
             if !all_daemons.contains_key(dep) {
-                return Err(DependencyError::MissingDependency {
-                    daemon: id.qualified(),
-                    dependency: dep.qualified(),
-                }
-                .into());
+                return Err(jdx_err::Report::diagnostic(
+                    DependencyError::MissingDependency {
+                        daemon: id.qualified(),
+                        dependency: dep.qualified(),
+                    },
+                ));
             }
             if !to_start.contains(dep) {
                 queue.push_back(dep.clone());
@@ -82,17 +83,17 @@ pub fn resolve_dependencies(
 
     for id in &to_start {
         let daemon = all_daemons.get(id).ok_or_else(|| {
-            miette::miette!("Internal error: daemon '{}' missing from configuration", id)
+            jdx_err::err!("Internal error: daemon '{}' missing from configuration", id)
         })?;
         for dep in &daemon.depends {
             if to_start.contains(dep) {
                 *in_degree.get_mut(id).ok_or_else(|| {
-                    miette::miette!("Internal error: in_degree missing for daemon '{}'", id)
+                    jdx_err::err!("Internal error: in_degree missing for daemon '{}'", id)
                 })? += 1;
                 dependents
                     .get_mut(dep)
                     .ok_or_else(|| {
-                        miette::miette!("Internal error: dependents missing for daemon '{}'", dep)
+                        jdx_err::err!("Internal error: dependents missing for daemon '{}'", dep)
                     })?
                     .push(id.clone());
             }
@@ -118,11 +119,11 @@ pub fn resolve_dependencies(
             processed.insert(id.clone());
 
             let deps = dependents.get(id).ok_or_else(|| {
-                miette::miette!("Internal error: dependents missing for daemon '{}'", id)
+                jdx_err::err!("Internal error: dependents missing for daemon '{}'", id)
             })?;
             for dependent in deps {
                 let deg = in_degree.get_mut(dependent).ok_or_else(|| {
-                    miette::miette!(
+                    jdx_err::err!(
                         "Internal error: in_degree missing for daemon '{}'",
                         dependent
                     )
@@ -146,7 +147,9 @@ pub fn resolve_dependencies(
             .map(|id| id.qualified())
             .collect();
         involved.sort(); // Deterministic output
-        return Err(DependencyError::CircularDependency { involved }.into());
+        return Err(jdx_err::Report::diagnostic(
+            DependencyError::CircularDependency { involved },
+        ));
     }
 
     Ok(DependencyOrder { levels })

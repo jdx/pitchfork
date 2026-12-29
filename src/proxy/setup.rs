@@ -485,7 +485,7 @@ pub fn validate_proxy_port(port: i64) -> Result<()> {
     if u16::try_from(port).ok().filter(|&p| p > 0).is_some() {
         return Ok(());
     }
-    miette::bail!(
+    jdx_err::bail!(
         "proxy.port is {port}, which is not a usable port. \
          Set it between 1 and 65535 before running setup."
     );
@@ -500,7 +500,7 @@ pub fn validate_proxy_port(port: i64) -> Result<()> {
 /// drop-in. Only a real DNS suffix is allowed through.
 pub fn validate_tld(tld: &str) -> Result<()> {
     if !super::pac::is_valid_tld(tld) {
-        miette::bail!(
+        jdx_err::bail!(
             "proxy.tld {tld:?} is not a valid host name suffix.\n\
              It must be a DNS suffix such as `localhost` or `test`: \
              dot-separated labels of ASCII letters, digits and `-`, each at \
@@ -1061,16 +1061,16 @@ pub struct SetupLock(#[allow(dead_code)] Option<xx::fslock::LockFile>);
 /// on a hash of this path. So `clear_record` unlinking the record after a
 /// successful undo does not drop or orphan the lock, and a run waiting on it
 /// still holds the same one.
-pub fn lock_setup() -> miette::Result<SetupLock> {
+pub fn lock_setup() -> jdx_err::Result<SetupLock> {
     let path = record_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| miette::miette!("Could not create {}: {e}", parent.display()))?;
+            .map_err(|e| jdx_err::err!("Could not create {}: {e}", parent.display()))?;
     }
     // Blocks while another run holds it, so a concurrent `proxy setup` waits
     // its turn rather than failing.
     let lock = xx::fslock::get(&path, false).map_err(|e| {
-        miette::miette!(
+        jdx_err::err!(
             "Could not lock {}: {e}\n\
              `pitchfork proxy setup` changes system configuration and will not \
              run without the lock.",
@@ -1708,9 +1708,9 @@ fn run(argv: &[String], sudo: bool) -> Result<()> {
     let status = std::process::Command::new(program)
         .args(args)
         .status()
-        .map_err(|e| miette::miette!("Failed to run `{}`: {e}", argv.join(" ")))?;
+        .map_err(|e| jdx_err::err!("Failed to run `{}`: {e}", argv.join(" ")))?;
     if !status.success() {
-        miette::bail!(
+        jdx_err::bail!(
             "`{}` failed with exit code {}",
             argv.join(" "),
             status.code().unwrap_or(-1)
@@ -1735,7 +1735,7 @@ fn run(argv: &[String], sudo: bool) -> Result<()> {
 fn write_file(path: &Path, content: &str, sudo: bool) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| miette::miette!("{} has no parent directory", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("{} has no parent directory", path.display()))?;
     // A sibling, so the rename stays within one filesystem. The pid keeps two
     // processes from sharing one temporary file.
     let tmp = parent.join(format!(
@@ -1748,18 +1748,18 @@ fn write_file(path: &Path, content: &str, sudo: bool) -> Result<()> {
 
     if !sudo || is_root() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| miette::miette!("Failed to create {}: {e}", parent.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to create {}: {e}", parent.display()))?;
         std::fs::write(&tmp, content).map_err(|e| {
             // A partial write leaves the temporary behind, and these land in
             // system config directories where a stray file is not inert:
             // anything in `/etc/resolver` is read as a resolver file.
             let _ = std::fs::remove_file(&tmp);
-            miette::miette!("Failed to write {}: {e}", tmp.display())
+            jdx_err::err!("Failed to write {}: {e}", tmp.display())
         })?;
         return std::fs::rename(&tmp, path).map_err(|e| {
             // The destination still holds whatever it held before.
             let _ = std::fs::remove_file(&tmp);
-            miette::miette!("Failed to replace {}: {e}", path.display())
+            jdx_err::err!("Failed to replace {}: {e}", path.display())
         });
     }
 
@@ -1780,25 +1780,25 @@ fn write_file(path: &Path, content: &str, sudo: bool) -> Result<()> {
             .stdout(std::process::Stdio::null())
             .stdin(std::process::Stdio::piped())
             .spawn()
-            .map_err(|e| miette::miette!("Failed to write {} via sudo: {e}", path.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to write {} via sudo: {e}", path.display()))?;
         // The write's result is held until the child has been waited for: a
         // `tee` that died early (a declined password, say) breaks the pipe,
         // and returning then would leave it unreaped.
         let written = child
             .stdin
             .take()
-            .ok_or_else(|| miette::miette!("Failed to open stdin for sudo tee"))
+            .ok_or_else(|| jdx_err::err!("Failed to open stdin for sudo tee"))
             .and_then(|mut stdin| {
                 stdin
                     .write_all(content.as_bytes())
-                    .map_err(|e| miette::miette!("Failed to write {}: {e}", path.display()))
+                    .map_err(|e| jdx_err::err!("Failed to write {}: {e}", path.display()))
             });
         let status = child
             .wait()
-            .map_err(|e| miette::miette!("Failed to write {}: {e}", path.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to write {}: {e}", path.display()))?;
         written?;
         if !status.success() {
-            miette::bail!(
+            jdx_err::bail!(
                 "Failed to write {}: sudo tee exited nonzero",
                 path.display()
             );
@@ -1889,7 +1889,7 @@ fn remove_file(path: &Path, sudo: bool) -> Result<()> {
     }
     if !sudo || is_root() {
         return std::fs::remove_file(path)
-            .map_err(|e| miette::miette!("Failed to remove {}: {e}", path.display()));
+            .map_err(|e| jdx_err::err!("Failed to remove {}: {e}", path.display()));
     }
     run(
         &[
@@ -2009,13 +2009,13 @@ fn read_maybe_privileged(path: &Path, sudo: bool) -> Result<String> {
                 .arg("cat")
                 .arg(path)
                 .output()
-                .map_err(|e| miette::miette!("Failed to read {}: {e}", path.display()))?;
+                .map_err(|e| jdx_err::err!("Failed to read {}: {e}", path.display()))?;
             if !out.status.success() {
-                miette::bail!("Failed to read {}", path.display());
+                jdx_err::bail!("Failed to read {}", path.display());
             }
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         }
-        Err(e) => Err(miette::miette!("Failed to read {}: {e}", path.display())),
+        Err(e) => Err(jdx_err::err!("Failed to read {}: {e}", path.display())),
     }
 }
 
@@ -2132,7 +2132,7 @@ fn execute(step: &Step) -> Result<()> {
             // put there. Overwriting one of those with no copy kept is not
             // pitchfork's call to make.
             if content.contains(OWNED_HEADER) && path.exists() && !is_managed_file(path, *sudo) {
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "{} already exists and was not written by pitchfork, so it \
                      was left alone. Move it aside if it is no longer needed, \
                      or choose a different proxy.tld.",
@@ -2167,7 +2167,7 @@ fn execute(step: &Step) -> Result<()> {
                     None
                 };
                 if let Some(why) = blocked {
-                    return Err(miette::miette!(
+                    return Err(jdx_err::err!(
                         "{} {why}, so {} was left in place",
                         referrer.display(),
                         path.display()
@@ -2198,7 +2198,7 @@ fn execute(step: &Step) -> Result<()> {
                 } else {
                     "does not exist"
                 };
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "{} {why}, so the block naming it was not written to {}",
                     required.display(),
                     path.display()
@@ -2379,7 +2379,7 @@ fn check_grant(path: &Path, caps: Option<&[String]>) -> Result<()> {
     // An unreadable answer is not "nothing there". Writing only our capability
     // on that basis could clear one we never saw, so say so instead.
     let Some(caps) = caps else {
-        miette::bail!(
+        jdx_err::bail!(
             "Could not read the capabilities on {} — `getcap` was not found or failed, \
              so {BIND_CAPABILITY} was not granted.\n\
              Check with: sudo getcap {}\n\
@@ -2395,7 +2395,7 @@ fn check_grant(path: &Path, caps: Option<&[String]>) -> Result<()> {
         .filter(|c| *c != BIND_CAPABILITY)
         .collect();
     if !others.is_empty() {
-        miette::bail!(
+        jdx_err::bail!(
             "{} already carries {}, which pitchfork did not grant. \
              `setcap` replaces the whole set, so granting {BIND_CAPABILITY} here \
              would clear those; it has not been granted.\n\
@@ -2460,7 +2460,7 @@ fn generate_ca(cert: &Path, key: &Path) -> Result<()> {
     #[cfg(not(feature = "proxy-tls"))]
     {
         let _ = (cert, key);
-        miette::bail!("HTTPS proxy support requires the `proxy-tls` feature");
+        jdx_err::bail!("HTTPS proxy support requires the `proxy-tls` feature");
     }
 }
 
@@ -2486,11 +2486,11 @@ fn enable_pf(pf_conf: &Path, token: &Path) -> Result<()> {
         .args(args)
         .stderr(std::process::Stdio::piped())
         .output()
-        .map_err(|e| miette::miette!("Failed to run `{}`: {e}", argv.join(" ")))?;
+        .map_err(|e| jdx_err::err!("Failed to run `{}`: {e}", argv.join(" ")))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     eprint!("{stderr}");
     if !out.status.success() {
-        miette::bail!(
+        jdx_err::bail!(
             "`{}` failed with exit code {}",
             argv.join(" "),
             out.status.code().unwrap_or(-1)
@@ -2504,7 +2504,7 @@ fn enable_pf(pf_conf: &Path, token: &Path) -> Result<()> {
                 let _ = std::fs::create_dir_all(parent);
             }
             std::fs::write(token, format!("{new}\n{boot}\n"))
-                .map_err(|e| miette::miette!("Failed to write {}: {e}", token.display()))?;
+                .map_err(|e| jdx_err::err!("Failed to write {}: {e}", token.display()))?;
         }
         // Nothing to keep, so undo will leave pf as it is, as it always did.
         _ => {
@@ -2578,7 +2578,7 @@ fn revoke_bind_capability(path: &Path) -> Result<()> {
     // capabilities pitchfork did not grant, which is what the check below
     // exists to prevent.
     let Some(caps) = file_capabilities(path) else {
-        miette::bail!(
+        jdx_err::bail!(
             "Could not read the capabilities on {} — `getcap` was not found or failed, \
              so {BIND_CAPABILITY} was left in place.\n\
              Check with: sudo getcap {}\n\
@@ -2593,7 +2593,7 @@ fn revoke_bind_capability(path: &Path) -> Result<()> {
     }
     let others: Vec<&String> = caps.iter().filter(|c| *c != BIND_CAPABILITY).collect();
     if !others.is_empty() {
-        miette::bail!(
+        jdx_err::bail!(
             "{} also carries {}, which pitchfork did not grant. \
              Removing {BIND_CAPABILITY} here would clear those too, so it has been left alone.\n\
              Remove it by hand with: sudo setcap {}=ep {}",

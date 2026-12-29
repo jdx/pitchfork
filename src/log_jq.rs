@@ -16,7 +16,7 @@ pub struct JqFilter {
 
 impl JqFilter {
     /// Compile a jq expression.
-    pub fn new(expr: &str) -> miette::Result<Self> {
+    pub fn new(expr: &str) -> jdx_err::Result<Self> {
         let program = File {
             code: expr,
             path: (),
@@ -31,11 +31,11 @@ impl JqFilter {
         let arena = Arena::default();
         let modules = loader
             .load(&arena, program)
-            .map_err(|e| miette::miette!("jq parse error: {e:?}"))?;
+            .map_err(|e| jdx_err::err!("jq parse error: {e:?}"))?;
         let filter = jaq_core::Compiler::default()
             .with_funs(funs)
             .compile(modules)
-            .map_err(|e| miette::miette!("jq compile error: {e:?}"))?;
+            .map_err(|e| jdx_err::err!("jq compile error: {e:?}"))?;
         Ok(Self { filter })
     }
 

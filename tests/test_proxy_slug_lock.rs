@@ -25,7 +25,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 fn join_within<T>(handle: std::thread::JoinHandle<T>, what: &str) -> pitchfork_cli::Result<T> {
     let start = Instant::now();
     while !handle.is_finished() {
-        miette::ensure!(
+        jdx_err::ensure!(
             start.elapsed() < DEADLINE,
             "proxy slug {what} deadlocked: the global config fslock was \
              re-acquired while already held (fslock re-entrancy regression)"
@@ -34,19 +34,18 @@ fn join_within<T>(handle: std::thread::JoinHandle<T>, what: &str) -> pitchfork_c
     }
     handle
         .join()
-        .map_err(|_| miette::miette!("proxy slug {what} worker panicked"))
+        .map_err(|_| jdx_err::err!("proxy slug {what} worker panicked"))
 }
 
 #[test]
 fn test_proxy_slug_add_remove_does_not_self_deadlock() -> pitchfork_cli::Result<()> {
-    use miette::IntoDiagnostic;
     use pitchfork_cli::pitchfork_toml::PitchforkToml;
 
-    let temp_dir = tempfile::TempDir::new().into_diagnostic()?;
+    let temp_dir = tempfile::TempDir::new()?;
 
     // Keep the hosts sync away from the real system hosts file.
     let hosts_file = temp_dir.path().join("hosts");
-    std::fs::write(&hosts_file, "127.0.0.1 localhost\n").into_diagnostic()?;
+    std::fs::write(&hosts_file, "127.0.0.1 localhost\n")?;
 
     // SAFETY: this is the only test in this binary, so no other thread is
     // reading or writing the environment concurrently.
@@ -62,7 +61,7 @@ fn test_proxy_slug_add_remove_does_not_self_deadlock() -> pitchfork_cli::Result<
     // means the test's process isolation is broken and running on would write
     // to the user's real config.
     let config_path = pitchfork_cli::env::PITCHFORK_GLOBAL_CONFIG_USER.clone();
-    miette::ensure!(
+    jdx_err::ensure!(
         config_path.parent() == Some(temp_dir.path()),
         "PITCHFORK_GLOBAL_CONFIG_USER was initialized before this test set \
          PITCHFORK_CONFIG_DIR; this test must be the only one in its binary"
@@ -80,24 +79,24 @@ fn test_proxy_slug_add_remove_does_not_self_deadlock() -> pitchfork_cli::Result<
 
     // The hosts sync must actually have run — it is the code path that used to
     // re-acquire the lock. If it were skipped, this test would prove nothing.
-    let hosts = std::fs::read_to_string(&hosts_file).into_diagnostic()?;
-    miette::ensure!(
+    let hosts = std::fs::read_to_string(&hosts_file)?;
+    jdx_err::ensure!(
         hosts.contains("pf-lock-test"),
         "hosts sync did not run; the deadlock code path was not exercised"
     );
 
     let remove = std::thread::spawn(|| PitchforkToml::remove_slug("pf-lock-test"));
     let removed = join_within(remove, "remove")??;
-    miette::ensure!(removed, "slug should have been added and then removed");
+    jdx_err::ensure!(removed, "slug should have been added and then removed");
 
     // Both the config and the synced hosts file must be clean again.
-    let raw = std::fs::read_to_string(&config_path).into_diagnostic()?;
-    miette::ensure!(
+    let raw = std::fs::read_to_string(&config_path)?;
+    jdx_err::ensure!(
         !raw.contains("pf-lock-test"),
         "slug must be gone from the written config"
     );
-    let hosts = std::fs::read_to_string(&hosts_file).into_diagnostic()?;
-    miette::ensure!(
+    let hosts = std::fs::read_to_string(&hosts_file)?;
+    jdx_err::ensure!(
         !hosts.contains("pf-lock-test"),
         "slug must be gone from the synced hosts file"
     );

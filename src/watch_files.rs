@@ -2,7 +2,6 @@ use crate::Result;
 use crate::pitchfork_toml::WatchMode;
 use globset::{GlobBuilder, GlobMatcher};
 use itertools::Itertools;
-use miette::IntoDiagnostic;
 use notify::event::ModifyKind;
 use notify::{EventKind, EventKindMask, PollWatcher, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{Config, DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
@@ -79,24 +78,18 @@ impl WatchFiles {
         let notify_config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
         let config = Config::default().with_timeout(duration);
         let backend = match mode {
-            WatchMode::Native => WatchFilesBackend::Native(
-                new_debouncer_opt(
-                    config.with_notify_config(notify_config),
-                    make_callback(tx.clone(), h.clone()),
-                    NoCache::new(),
-                )
-                .into_diagnostic()?,
-            ),
-            WatchMode::Poll => WatchFilesBackend::Poll(
-                new_debouncer_opt(
-                    config.with_notify_config(notify_config.with_poll_interval(poll_interval)),
-                    make_callback(tx.clone(), h.clone()),
-                    NoCache::new(),
-                )
-                .into_diagnostic()?,
-            ),
+            WatchMode::Native => WatchFilesBackend::Native(new_debouncer_opt(
+                config.with_notify_config(notify_config),
+                make_callback(tx.clone(), h.clone()),
+                NoCache::new(),
+            )?),
+            WatchMode::Poll => WatchFilesBackend::Poll(new_debouncer_opt(
+                config.with_notify_config(notify_config.with_poll_interval(poll_interval)),
+                make_callback(tx.clone(), h.clone()),
+                NoCache::new(),
+            )?),
             WatchMode::Auto => {
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "WatchMode::Auto must not be passed directly to WatchFiles::new; \
                      the caller must resolve auto to native or poll"
                 ));
@@ -108,19 +101,23 @@ impl WatchFiles {
 
     pub fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
         match &mut self.backend {
-            WatchFilesBackend::Native(debouncer) => {
-                debouncer.watch(path, recursive_mode).into_diagnostic()
-            }
-            WatchFilesBackend::Poll(debouncer) => {
-                debouncer.watch(path, recursive_mode).into_diagnostic()
-            }
+            WatchFilesBackend::Native(debouncer) => debouncer
+                .watch(path, recursive_mode)
+                .map_err(jdx_err::Report::from),
+            WatchFilesBackend::Poll(debouncer) => debouncer
+                .watch(path, recursive_mode)
+                .map_err(jdx_err::Report::from),
         }
     }
 
     pub fn unwatch(&mut self, path: &Path) -> Result<()> {
         match &mut self.backend {
-            WatchFilesBackend::Native(debouncer) => debouncer.unwatch(path).into_diagnostic(),
-            WatchFilesBackend::Poll(debouncer) => debouncer.unwatch(path).into_diagnostic(),
+            WatchFilesBackend::Native(debouncer) => {
+                debouncer.unwatch(path).map_err(jdx_err::Report::from)
+            }
+            WatchFilesBackend::Poll(debouncer) => {
+                debouncer.unwatch(path).map_err(jdx_err::Report::from)
+            }
         }
     }
 }

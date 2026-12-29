@@ -183,7 +183,7 @@ fn is_ca_trusted_linux(cert_path: &std::path::Path) -> bool {
 /// appropriate update command (requires sudo / write access).
 pub fn install_cert(cert_path: &std::path::Path) -> Result<()> {
     if !cert_path.exists() {
-        miette::bail!(
+        jdx_err::bail!(
             "CA certificate not found at {}\n\
              \n\
              The proxy CA certificate is generated automatically when the proxy\n\
@@ -206,7 +206,7 @@ pub fn install_cert(cert_path: &std::path::Path) -> Result<()> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        miette::bail!(
+        jdx_err::bail!(
             "Automatic certificate installation is not supported on this platform.\n\
              Please manually install the certificate from:\n\
              {}",
@@ -235,10 +235,10 @@ fn install_cert_macos(cert_path: &std::path::Path) -> Result<()> {
             &cert_path.to_string_lossy(),
         ])
         .status()
-        .map_err(|e| miette::miette!("Failed to run `security` command: {e}"))?;
+        .map_err(|e| jdx_err::err!("Failed to run `security` command: {e}"))?;
 
     if !status.success() {
-        miette::bail!(
+        jdx_err::bail!(
             "Failed to install certificate (exit code: {}).\n\
              \n\
              Try running the command again.",
@@ -265,7 +265,7 @@ fn install_cert_linux(cert_path: &std::path::Path) -> Result<()> {
     };
 
     if !has_write_access {
-        miette::bail!(
+        jdx_err::bail!(
             "Installing certificates on Linux requires elevated privileges.\n\
              \n\
              Run with sudo:\n\
@@ -279,18 +279,18 @@ fn install_cert_linux(cert_path: &std::path::Path) -> Result<()> {
     }
 
     std::fs::copy(cert_path, &dest)
-        .map_err(|e| miette::miette!("Failed to copy certificate to {}: {e}", dest.display()))?;
+        .map_err(|e| jdx_err::err!("Failed to copy certificate to {}: {e}", dest.display()))?;
 
     let status = Command::new(config.update_command[0])
         .args(&config.update_command[1..])
         .status()
-        .map_err(|e| miette::miette!("Failed to run `{}`: {e}", config.update_command.join(" ")))?;
+        .map_err(|e| jdx_err::err!("Failed to run `{}`: {e}", config.update_command.join(" ")))?;
 
     if !status.success() {
         // Clean up the copied cert so is_ca_trusted_linux won't falsely
         // report it as trusted due to file-content equality.
         let _ = std::fs::remove_file(&dest);
-        miette::bail!(
+        jdx_err::bail!(
             "`{}` failed (exit code: {}).\n\
              \n\
              The system trust store was NOT updated.\n\
@@ -331,7 +331,7 @@ pub fn uninstall_cert(cert_path: &std::path::Path) -> Result<()> {
         if !cert_path.exists() || !is_ca_trusted(cert_path) {
             return Ok(());
         }
-        miette::bail!("Automatic certificate removal is not supported on this platform.");
+        jdx_err::bail!("Automatic certificate removal is not supported on this platform.");
     }
 
     #[allow(unreachable_code)] // fallback bail! diverges on non-macOS/Linux
@@ -399,7 +399,7 @@ fn uninstall_cert_macos(cert_path: &std::path::Path) -> Result<()> {
     // Only when the store positively says it is still there. An unreadable
     // answer is not evidence the removal failed.
     if cert_path.exists() && is_ca_trusted_macos(cert_path) == Some(true) {
-        miette::bail!("Could not remove CA from keychain. Try: sudo pitchfork proxy untrust");
+        jdx_err::bail!("Could not remove CA from keychain. Try: sudo pitchfork proxy untrust");
     }
     Ok(())
 }
@@ -500,7 +500,7 @@ fn uninstall_cert_linux(cert_path: &std::path::Path) -> Result<()> {
     };
 
     if !has_write_access {
-        miette::bail!(
+        jdx_err::bail!(
             "Removing certificates on Linux requires elevated privileges.\n\
              \n\
              Run with sudo:\n\
@@ -526,16 +526,16 @@ fn uninstall_cert_linux(cert_path: &std::path::Path) -> Result<()> {
 
     if should_remove {
         std::fs::remove_file(&installed_path)
-            .map_err(|e| miette::miette!("Failed to remove {}: {e}", installed_path.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to remove {}: {e}", installed_path.display()))?;
 
         let status = Command::new(config.update_command[0])
             .args(&config.update_command[1..])
             .status()
             .map_err(|e| {
-                miette::miette!("Failed to run `{}`: {e}", config.update_command.join(" "))
+                jdx_err::err!("Failed to run `{}`: {e}", config.update_command.join(" "))
             })?;
         if !status.success() {
-            miette::bail!(
+            jdx_err::bail!(
                 "`{}` failed (exit code: {}).\n\
                  The certificate was removed from {} but the system trust store was NOT updated.\n\
                  To complete the removal manually, run:\n\
@@ -550,7 +550,7 @@ fn uninstall_cert_linux(cert_path: &std::path::Path) -> Result<()> {
 
     // Verify removal (only possible if source cert exists for content comparison)
     if cert_path.exists() && is_ca_trusted_linux(cert_path) {
-        miette::bail!(
+        jdx_err::bail!(
             "CA still trusted. Remove {}/{} manually and run `{}`.",
             config.cert_dir,
             INSTALLED_CERT_NAME,

@@ -42,13 +42,21 @@ mod web;
 #[cfg(windows)]
 mod win_job;
 
-pub use miette::Result;
+pub use jdx_err::Result;
 #[cfg(unix)]
 use tokio::signal;
 #[cfg(unix)]
 use tokio::signal::unix::SignalKind;
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    jdx_err::PanicHook::new()
+        .app("pitchfork", env!("CARGO_PKG_VERSION"))
+        .issues_url("https://github.com/jdx/pitchfork/issues")
+        .install();
+    jdx_err::Renderer::new().handle_exit(run())
+}
+
+fn run() -> Result<()> {
     // The shell bridge inherits daemon output; loading settings would leak
     // CLI warnings into readiness checks and hooks.
     let shell_bridge =
@@ -82,7 +90,7 @@ fn initialize() -> Result<()> {
     // its configuration and state.
     #[cfg(unix)]
     if let Err(e) = &*env::INVOKING_USER {
-        return Err(miette::miette!("{e}"));
+        return Err(jdx_err::err!("{e}"));
     }
     logger::init();
     // Re-apply log levels now that settings (env + config files) are loaded.

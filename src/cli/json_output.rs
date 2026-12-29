@@ -249,7 +249,7 @@ pub struct JsonSettingEntry {
 
 pub fn print_json<T: Serialize>(value: &T) -> crate::Result<()> {
     let json = serde_json::to_string_pretty(value)
-        .map_err(|e| miette::miette!("failed to serialize JSON: {e}"))?;
+        .map_err(|e| jdx_err::err!("failed to serialize JSON: {e}"))?;
     println!("{json}");
     Ok(())
 }

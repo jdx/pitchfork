@@ -36,8 +36,6 @@ use crate::state_file::StateFile;
 use crate::{Result, env};
 #[cfg(unix)]
 use duct::cmd;
-#[cfg(unix)]
-use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -266,7 +264,7 @@ pub(crate) async fn wait_for_ipc_socket_release() -> Result<()> {
     let mut waiting = false;
     while crate::ipc::supervisor_listening().await {
         if time::Instant::now() >= deadline {
-            return Err(miette::miette!(
+            return Err(jdx_err::err!(
                 "another pitchfork supervisor is still listening on {} after {}s; \
                  stop it with `pitchfork supervisor stop` before starting a new one",
                 crate::ipc::socket_display(),
@@ -399,8 +397,7 @@ pub fn start_in_background() -> Result<()> {
         let stderr_file = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(log_file)
-            .into_diagnostic()?;
+            .open(log_file)?;
         cmd!(&*env::PITCHFORK_BIN, "supervisor", "run")
             .env_remove("PITCHFORK_CONFIG")
             .stdin_null()
@@ -435,8 +432,7 @@ pub fn start_in_background() -> Result<()> {
                 }
                 Ok(())
             })
-            .start()
-            .into_diagnostic()?;
+            .start()?;
     }
 
     // On Windows, use CreateProcessW directly with bInheritHandles=FALSE.
@@ -502,7 +498,7 @@ pub fn start_in_background() -> Result<()> {
         };
 
         if ok == 0 {
-            return Err(miette::miette!(
+            return Err(jdx_err::err!(
                 "CreateProcessW failed for supervisor: {}",
                 std::io::Error::last_os_error()
             ));
@@ -722,7 +718,7 @@ impl Supervisor {
         // then finds this one listening.
         let startup_lock = StartupLock::acquire().await?;
         if crate::ipc::supervisor_listening().await {
-            return Err(miette::miette!(
+            return Err(jdx_err::err!(
                 "another pitchfork supervisor is already listening on {}",
                 crate::ipc::socket_display()
             ));
@@ -1402,7 +1398,7 @@ impl Supervisor {
     #[cfg(unix)]
     fn reap_zombies(&self) -> Result<()> {
         let mut stream = signal::unix::signal(SignalKind::child())
-            .map_err(|e| miette::miette!("Failed to register SIGCHLD handler: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to register SIGCHLD handler: {e}"))?;
         tokio::spawn(async move {
             loop {
                 stream.recv().await;

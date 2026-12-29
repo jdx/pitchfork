@@ -30,8 +30,8 @@ pub enum KillOrStopOutcome {
 
 /// The error for acting on a supervisor that is running but that the state
 /// file does not identify (see [`KillOrStopOutcome::Unidentified`]).
-pub fn unidentified_supervisor_error() -> miette::Report {
-    miette::miette!(
+pub fn unidentified_supervisor_error() -> jdx_err::Report {
+    jdx_err::err!(
         "a pitchfork supervisor is listening on {}, but the state file does not record its pid, \
          so it cannot be stopped or replaced automatically. Stop its `pitchfork supervisor run` \
          process manually.",
@@ -99,7 +99,7 @@ pub async fn kill_or_stop(record: &Daemon, force: bool) -> Result<KillOrStopOutc
         // report, not proof of death: mapping it to `AlreadyDead` would have
         // `stop` drop the record of a supervisor that keeps running, and a
         // forced `start`/`run` launch a second one beside it.
-        return Err(miette::miette!(
+        return Err(jdx_err::err!(
             "cannot verify the identity of supervisor pid {existing_pid}: its start time is unreadable; not signalling it. Try rerun with sudo."
         ));
     };
@@ -141,7 +141,7 @@ pub async fn kill_or_stop(record: &Daemon, force: bool) -> Result<KillOrStopOutc
     match killed {
         Ok(true) => Ok(KillOrStopOutcome::Killed),
         Ok(false) => Ok(KillOrStopOutcome::AlreadyDead),
-        Err(e) => Err(miette::miette!("{e}. Try rerun with sudo.")),
+        Err(e) => Err(jdx_err::err!("{e}. Try rerun with sudo.")),
     }
 }
 
@@ -218,7 +218,7 @@ async fn wait_for_exit_or_kill(
         )
         .await
         .map(|_| KillOrStopOutcome::Killed)
-        .map_err(|e| miette::miette!("{e}. Try rerun with sudo."))
+        .map_err(|e| jdx_err::err!("{e}. Try rerun with sudo."))
 }
 
 /// The running supervisor's active daemons, asked for over IPC without

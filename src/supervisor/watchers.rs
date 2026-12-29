@@ -866,7 +866,7 @@ impl Supervisor {
             pruned
         })
         .await
-        .map_err(|e| miette::miette!("retention task panicked: {e}"))??;
+        .map_err(|e| jdx_err::err!("retention task panicked: {e}"))??;
 
         Ok(total_removed)
     }
@@ -1195,7 +1195,7 @@ impl Supervisor {
             Err(e) => return Some(Err(e)),
         };
         let Some(config) = pt.daemons.get(id).filter(|d| d.cron.is_some()) else {
-            return Some(Err(miette::miette!(
+            return Some(Err(jdx_err::err!(
                 "its cron schedule is no longer in config"
             )));
         };

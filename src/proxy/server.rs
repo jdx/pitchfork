@@ -341,7 +341,7 @@ pub(crate) fn read_proxy_tls_route(
     dir: &std::path::Path,
     namespace: Option<&str>,
     daemon_name: &str,
-) -> miette::Result<Option<ProxyTlsRoute>> {
+) -> jdx_err::Result<Option<ProxyTlsRoute>> {
     let Some(id) = namespace.and_then(|ns| DaemonId::try_new(ns, daemon_name).ok()) else {
         return Ok(None);
     };
@@ -362,7 +362,7 @@ pub(crate) fn read_proxy_tls_route(
 /// The warning is logged once per distinct error, since the table refreshes
 /// every couple of seconds and the error persists until the config is fixed.
 fn route_or_last_known(
-    read: miette::Result<Option<ProxyTlsRoute>>,
+    read: jdx_err::Result<Option<ProxyTlsRoute>>,
     known: Option<ProxyTlsRoute>,
     dir: &std::path::Path,
     daemon_name: &str,
@@ -838,7 +838,7 @@ pub async fn serve(
             s.proxy.port
         );
         let _ = bind_tx.send(Err(msg.clone()));
-        miette::bail!("{msg}");
+        jdx_err::bail!("{msg}");
     };
 
     let mut connector = HttpConnector::new();
@@ -975,7 +975,7 @@ async fn serve_http(
         Err(e) => {
             let msg = bind_error_message(effective_port, &e);
             let _ = bind_tx.send(Err(msg.clone()));
-            return Err(miette::miette!("{msg}"));
+            return Err(jdx_err::err!("{msg}"));
         }
     };
 
@@ -1101,7 +1101,7 @@ async fn serve_https_with_http_fallback(
     let provider = Arc::new(crate::tls::ring_provider());
     let mut tls_config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| miette::miette!("Failed to build TLS configuration: {e}"))?
+        .map_err(|e| jdx_err::err!("Failed to build TLS configuration: {e}"))?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     // Advertise HTTP/2 and HTTP/1.1 via ALPN so browsers negotiate HTTP/2
@@ -1121,7 +1121,7 @@ async fn serve_https_with_http_fallback(
         Err(e) => {
             let msg = bind_error_message(effective_port, &e);
             let _ = bind_tx.send(Err(msg.clone()));
-            return Err(miette::miette!("{msg}"));
+            return Err(jdx_err::err!("{msg}"));
         }
     };
 
@@ -1654,7 +1654,7 @@ async fn serve_https_with_http_fallback(
          Rebuild pitchfork with: cargo build --features proxy-tls"
         .to_string();
     let _ = bind_tx.send(Err(msg.clone()));
-    miette::bail!("{msg}");
+    jdx_err::bail!("{msg}");
 }
 
 /// Resolve the CA certificate and key paths from settings.
@@ -1671,7 +1671,7 @@ fn resolve_tls_paths(
     s: &crate::settings::Settings,
 ) -> crate::Result<(std::path::PathBuf, std::path::PathBuf)> {
     if let Some(problem) = tls_pair_problem(&s.proxy.tls_cert, &s.proxy.tls_key) {
-        miette::bail!("{problem}");
+        jdx_err::bail!("{problem}");
     }
     let proxy_dir = crate::env::PITCHFORK_STATE_DIR.join("proxy");
     let resolve = |configured: &str, default: &str| {
@@ -1721,7 +1721,7 @@ pub fn ensure_ca(
     usable: impl FnOnce() -> bool,
 ) -> crate::Result<bool> {
     let _lock = xx::fslock::get(cert_path, false)
-        .map_err(|e| miette::miette!("Failed to lock {}: {e}", cert_path.display()))?;
+        .map_err(|e| jdx_err::err!("Failed to lock {}: {e}", cert_path.display()))?;
     if usable() {
         return Ok(false);
     }
@@ -1805,7 +1805,7 @@ fn generate_ca(cert_path: &std::path::Path, key_path: &std::path::Path) -> crate
     // Create parent directory if needed
     if let Some(parent) = cert_path.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| miette::miette!("Failed to create proxy cert directory: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to create proxy cert directory: {e}"))?;
     }
 
     let mut params = CertificateParams::default();
@@ -1817,14 +1817,14 @@ fn generate_ca(cert_path: &std::path::Path, key_path: &std::path::Path) -> crate
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
 
     let key_pair = rcgen::KeyPair::generate()
-        .map_err(|e| miette::miette!("Failed to generate CA key pair: {e}"))?;
+        .map_err(|e| jdx_err::err!("Failed to generate CA key pair: {e}"))?;
     let ca_cert = params
         .self_signed(&key_pair)
-        .map_err(|e| miette::miette!("Failed to self-sign CA certificate: {e}"))?;
+        .map_err(|e| jdx_err::err!("Failed to self-sign CA certificate: {e}"))?;
 
     // Write the CA certificate (public — 0644 is fine)
     std::fs::write(cert_path, ca_cert.pem()).map_err(|e| {
-        miette::miette!(
+        jdx_err::err!(
             "Failed to write CA certificate to {}: {e}",
             cert_path.display()
         )
@@ -1846,13 +1846,13 @@ fn generate_ca(cert_path: &std::path::Path, key_path: &std::path::Path) -> crate
                 .open(key_path)
                 .and_then(|mut f| f.write_all(key_pair.serialize_pem().as_bytes()))
                 .map_err(|e| {
-                    miette::miette!("Failed to write CA key to {}: {e}", key_path.display())
+                    jdx_err::err!("Failed to write CA key to {}: {e}", key_path.display())
                 })?;
         }
         #[cfg(not(unix))]
         {
             std::fs::write(key_path, key_pair.serialize_pem()).map_err(|e| {
-                miette::miette!("Failed to write CA key to {}: {e}", key_path.display())
+                jdx_err::err!("Failed to write CA key to {}: {e}", key_path.display())
             })?;
             log::debug!(
                 "CA private key written to {} (file permissions are not restricted \
@@ -1896,31 +1896,31 @@ impl StaticCertResolver {
         use rustls_pemfile::{certs, private_key};
 
         let cert_pem = std::fs::read(cert_path).map_err(|e| {
-            miette::miette!("Failed to read proxy.tls_cert {}: {e}", cert_path.display())
+            jdx_err::err!("Failed to read proxy.tls_cert {}: {e}", cert_path.display())
         })?;
         let key_pem = std::fs::read(key_path).map_err(|e| {
-            miette::miette!("Failed to read proxy.tls_key {}: {e}", key_path.display())
+            jdx_err::err!("Failed to read proxy.tls_key {}: {e}", key_path.display())
         })?;
 
         let cert_ders: Vec<CertificateDer<'static>> = certs(&mut cert_pem.as_slice())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| miette::miette!("Failed to parse {}: {e}", cert_path.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to parse {}: {e}", cert_path.display()))?;
         if cert_ders.is_empty() {
-            miette::bail!("No certificates found in {}", cert_path.display());
+            jdx_err::bail!("No certificates found in {}", cert_path.display());
         }
 
         let key_der = private_key(&mut key_pem.as_slice())
-            .map_err(|e| miette::miette!("Failed to parse {}: {e}", key_path.display()))?
-            .ok_or_else(|| miette::miette!("No private key found in {}", key_path.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to parse {}: {e}", key_path.display()))?
+            .ok_or_else(|| jdx_err::err!("No private key found in {}", key_path.display()))?;
         let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
-            .map_err(|e| miette::miette!("Failed to use the configured private key: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to use the configured private key: {e}"))?;
 
         let certified = rustls::sign::CertifiedKey::new(cert_ders, signing_key);
         // `CertifiedKey::new` only packages the two; it does not check that the
         // key belongs to the certificate. Without this the listener would start
         // cleanly and then fail every single handshake.
         certified.keys_match().map_err(|e| {
-            miette::miette!(
+            jdx_err::err!(
                 "proxy.tls_key {} does not match proxy.tls_cert {}: {e}",
                 key_path.display(),
                 cert_path.display()
@@ -2075,22 +2075,21 @@ impl SniCertResolver {
         tld: String,
     ) -> crate::Result<Self> {
         let ca_key_pem = std::fs::read_to_string(ca_key_path)
-            .map_err(|e| miette::miette!("Failed to read CA key {}: {e}", ca_key_path.display()))?;
-        let ca_cert_pem = std::fs::read_to_string(ca_cert_path).map_err(|e| {
-            miette::miette!("Failed to read CA cert {}: {e}", ca_cert_path.display())
-        })?;
+            .map_err(|e| jdx_err::err!("Failed to read CA key {}: {e}", ca_key_path.display()))?;
+        let ca_cert_pem = std::fs::read_to_string(ca_cert_path)
+            .map_err(|e| jdx_err::err!("Failed to read CA cert {}: {e}", ca_cert_path.display()))?;
 
         // Verify the PEM is readable (sanity check)
         if !ca_cert_pem.contains("BEGIN CERTIFICATE") {
-            miette::bail!("CA cert file does not contain a valid PEM certificate");
+            jdx_err::bail!("CA cert file does not contain a valid PEM certificate");
         }
 
         let ca_key = rcgen::KeyPair::from_pem(&ca_key_pem)
-            .map_err(|e| miette::miette!("Failed to parse CA key: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to parse CA key: {e}"))?;
 
         // Parse the CA cert + key into an Issuer for signing leaf certs.
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert_pem, ca_key)
-            .map_err(|e| miette::miette!("Failed to parse CA cert: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to parse CA cert: {e}"))?;
 
         // Leaves live in a subdirectory for this CA, and those of any other CA
         // are cleared, so a leaf from a replaced CA can never be served.
@@ -2099,7 +2098,7 @@ impl SniCertResolver {
         clear_host_certs(&host_certs_root, Some(&cache_id));
         let host_certs_dir = host_certs_root.join(&cache_id);
         std::fs::create_dir_all(&host_certs_dir)
-            .map_err(|e| miette::miette!("Failed to create host-certs dir: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to create host-certs dir: {e}"))?;
         // The in-memory cache starts empty on every run, so without this the
         // directory would keep files from previous processes for ever and grow
         // across restarts however well eviction works within one.
@@ -2283,26 +2282,26 @@ impl SniCertResolver {
         use rustls_pemfile::{certs, private_key};
 
         let pem = std::fs::read_to_string(path)
-            .map_err(|e| miette::miette!("Failed to read disk cert {}: {e}", path.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to read disk cert {}: {e}", path.display()))?;
 
         let cert_ders: Vec<CertificateDer<'static>> = certs(&mut pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| miette::miette!("Failed to parse certs from {}: {e}", path.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to parse certs from {}: {e}", path.display()))?;
 
         if cert_ders.is_empty() {
-            miette::bail!("No certificates found in {}", path.display());
+            jdx_err::bail!("No certificates found in {}", path.display());
         }
 
         // Check that the first certificate has not expired using x509-parser.
         {
             let (_, cert) = x509_parser::parse_x509_certificate(&cert_ders[0]).map_err(|e| {
-                miette::miette!("Failed to parse certificate from {}: {e}", path.display())
+                jdx_err::err!("Failed to parse certificate from {}: {e}", path.display())
             })?;
             use chrono::Utc;
             let now_ts = Utc::now().timestamp();
             let not_after_ts = cert.validity().not_after.timestamp();
             if not_after_ts < now_ts {
-                miette::bail!(
+                jdx_err::bail!(
                     "Cached certificate at {} has expired — will regenerate",
                     path.display()
                 );
@@ -2310,11 +2309,11 @@ impl SniCertResolver {
         }
 
         let key_der = private_key(&mut pem.as_bytes())
-            .map_err(|e| miette::miette!("Failed to parse key from {}: {e}", path.display()))?
-            .ok_or_else(|| miette::miette!("No private key found in {}", path.display()))?;
+            .map_err(|e| jdx_err::err!("Failed to parse key from {}: {e}", path.display()))?
+            .ok_or_else(|| jdx_err::err!("No private key found in {}", path.display()))?;
 
         let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
-            .map_err(|e| miette::miette!("Failed to create signing key from disk: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to create signing key from disk: {e}"))?;
 
         Ok(rustls::sign::CertifiedKey::new(cert_ders, signing_key))
     }
@@ -2356,7 +2355,7 @@ impl SniCertResolver {
         // Build SANs: exact domain + sibling wildcard (e.g. *.pf.localhost)
         let mut sans =
             vec![SanType::DnsName(domain.to_string().try_into().map_err(
-                |e| miette::miette!("Invalid domain name '{domain}': {e}"),
+                |e| jdx_err::err!("Invalid domain name '{domain}': {e}"),
             )?)];
         // Sibling wildcard for the parent domain, one level up.
         //
@@ -2376,20 +2375,20 @@ impl SniCertResolver {
         params.subject_alt_names = sans;
 
         let leaf_key = rcgen::KeyPair::generate()
-            .map_err(|e| miette::miette!("Failed to generate leaf key: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to generate leaf key: {e}"))?;
         let leaf_cert = params
             .signed_by(&leaf_key, &self.issuer)
-            .map_err(|e| miette::miette!("Failed to sign leaf cert for '{domain}': {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to sign leaf cert for '{domain}': {e}"))?;
 
         // Convert to rustls types
         let cert_der = CertificateDer::from(leaf_cert.der().to_vec());
         let key_pem = leaf_key.serialize_pem();
         let key_der = private_key(&mut key_pem.as_bytes())
-            .map_err(|e| miette::miette!("Failed to parse leaf key PEM: {e}"))?
-            .ok_or_else(|| miette::miette!("No private key found in generated PEM"))?;
+            .map_err(|e| jdx_err::err!("Failed to parse leaf key PEM: {e}"))?
+            .ok_or_else(|| jdx_err::err!("No private key found in generated PEM"))?;
 
         let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
-            .map_err(|e| miette::miette!("Failed to create signing key: {e}"))?;
+            .map_err(|e| jdx_err::err!("Failed to create signing key: {e}"))?;
 
         // Persist cert + key to disk cache as combined PEM.
         // Use 0600 so the private key is not world-readable.

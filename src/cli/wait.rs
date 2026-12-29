@@ -292,7 +292,7 @@ fn register_signal_receiver() -> Result<mpsc::Receiver<i32>> {
         });
     }
     if registered == 0 {
-        return Err(miette::miette!(
+        return Err(jdx_err::err!(
             "failed to register any signal handler for --kill"
         ));
     }

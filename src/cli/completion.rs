@@ -1,5 +1,4 @@
 use crate::Result;
-use miette::IntoDiagnostic as _;
 use tokio::io::AsyncWriteExt as _;
 
 /// Run the shared `completion` command without blocking a Tokio worker.
@@ -11,12 +10,10 @@ pub async fn run(completion: usage_rs::completion::Completion) -> Result<()> {
         let mut buffer = Vec::new();
         completion.run("pitchfork", &mut buffer).map(|()| buffer)
     })
-    .await
-    .into_diagnostic()?
-    .into_diagnostic()?;
+    .await??;
     let mut stdout = tokio::io::stdout();
-    stdout.write_all(&output).await.into_diagnostic()?;
-    stdout.flush().await.into_diagnostic()?;
+    stdout.write_all(&output).await?;
+    stdout.flush().await?;
     Ok(())
 }
 

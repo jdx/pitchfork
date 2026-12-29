@@ -85,7 +85,6 @@ pub struct Serve {}
 impl Budget {
     pub async fn run(&self) -> Result<()> {
         use crate::budget::{config::Paths, install, server};
-        use miette::IntoDiagnostic;
         match &self.command {
             BudgetCommands::Enable(enable) => {
                 let changes = install::Changes {
@@ -94,16 +93,12 @@ impl Budget {
                     account_share: enable.account_share,
                     group: enable.group.clone(),
                 };
-                tokio::task::spawn_blocking(move || install::enable(&changes))
-                    .await
-                    .into_diagnostic()??;
+                tokio::task::spawn_blocking(move || install::enable(&changes)).await??;
                 println!("The machine's budget service is running.");
                 println!("It applies to pitchfork in every account that may use it.");
             }
             BudgetCommands::Disable(_) => {
-                let removed = tokio::task::spawn_blocking(install::disable)
-                    .await
-                    .into_diagnostic()??;
+                let removed = tokio::task::spawn_blocking(install::disable).await??;
                 if removed {
                     println!("Removed the machine's budget service and its settings.");
                 } else {
@@ -119,6 +114,6 @@ impl Budget {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Budget {
     pub async fn run(&self) -> Result<()> {
-        miette::bail!("a budget shared by all accounts is not supported on this platform");
+        jdx_err::bail!("a budget shared by all accounts is not supported on this platform");
     }
 }

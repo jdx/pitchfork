@@ -165,10 +165,11 @@ impl DaemonId {
                 name: name.to_string(),
             })
         } else {
-            Err(DaemonIdError::InvalidSafePath {
-                path: s.to_string(),
-            }
-            .into())
+            Err(jdx_err::Report::diagnostic(
+                DaemonIdError::InvalidSafePath {
+                    path: s.to_string(),
+                },
+            ))
         }
     }
 
@@ -288,45 +289,52 @@ pub fn validate_namespace(namespace: &str) -> Result<()> {
 /// Validates a single component (namespace or name) of a daemon ID.
 fn validate_component(s: &str, component_name: &str) -> Result<()> {
     if s.is_empty() {
-        return Err(DaemonIdError::EmptyComponent {
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::EmptyComponent {
             component: component_name.to_string(),
-        }
-        .into());
+        }));
     }
     if s.contains('/') {
-        return Err(DaemonIdError::PathSeparator {
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::PathSeparator {
             id: s.to_string(),
             sep: '/',
-        }
-        .into());
+        }));
     }
     if s.contains('\\') {
-        return Err(DaemonIdError::PathSeparator {
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::PathSeparator {
             id: s.to_string(),
             sep: '\\',
-        }
-        .into());
+        }));
     }
     if s.contains("..") {
-        return Err(DaemonIdError::ParentDirRef { id: s.to_string() }.into());
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::ParentDirRef {
+            id: s.to_string(),
+        }));
     }
     if s.contains("--") {
-        return Err(DaemonIdError::ReservedSequence { id: s.to_string() }.into());
+        return Err(jdx_err::Report::diagnostic(
+            DaemonIdError::ReservedSequence { id: s.to_string() },
+        ));
     }
     if s.starts_with('-') || s.ends_with('-') {
-        return Err(DaemonIdError::LeadingTrailingDash { id: s.to_string() }.into());
+        return Err(jdx_err::Report::diagnostic(
+            DaemonIdError::LeadingTrailingDash { id: s.to_string() },
+        ));
     }
     if s.contains(' ') {
-        return Err(DaemonIdError::ContainsSpace { id: s.to_string() }.into());
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::ContainsSpace {
+            id: s.to_string(),
+        }));
     }
     if s == "." {
-        return Err(DaemonIdError::CurrentDir.into());
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::CurrentDir));
     }
     if !s
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
-        return Err(DaemonIdError::InvalidChars { id: s.to_string() }.into());
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::InvalidChars {
+            id: s.to_string(),
+        }));
     }
     Ok(())
 }
@@ -334,43 +342,46 @@ fn validate_component(s: &str, component_name: &str) -> Result<()> {
 /// Validates a qualified daemon ID string.
 fn validate_qualified_id(s: &str) -> Result<()> {
     if s.is_empty() {
-        return Err(DaemonIdError::Empty.into());
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::Empty));
     }
     if s.contains('\\') {
-        return Err(DaemonIdError::PathSeparator {
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::PathSeparator {
             id: s.to_string(),
             sep: '\\',
-        }
-        .into());
+        }));
     }
     if s.contains(' ') {
-        return Err(DaemonIdError::ContainsSpace { id: s.to_string() }.into());
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::ContainsSpace {
+            id: s.to_string(),
+        }));
     }
     if !s.chars().all(|c| c.is_ascii() && !c.is_ascii_control()) {
-        return Err(DaemonIdError::InvalidChars { id: s.to_string() }.into());
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::InvalidChars {
+            id: s.to_string(),
+        }));
     }
 
     // Check slash count
     let slash_count = s.chars().filter(|&c| c == '/').count();
     if slash_count == 0 {
-        return Err(DaemonIdError::MissingNamespace { id: s.to_string() }.into());
+        return Err(jdx_err::Report::diagnostic(
+            DaemonIdError::MissingNamespace { id: s.to_string() },
+        ));
     }
     if slash_count > 1 {
-        return Err(DaemonIdError::PathSeparator {
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::PathSeparator {
             id: s.to_string(),
             sep: '/',
-        }
-        .into());
+        }));
     }
 
     // Check both parts are non-empty
     let (ns, name) = s.split_once('/').unwrap();
     if ns.is_empty() || name.is_empty() {
-        return Err(DaemonIdError::PathSeparator {
+        return Err(jdx_err::Report::diagnostic(DaemonIdError::PathSeparator {
             id: s.to_string(),
             sep: '/',
-        }
-        .into());
+        }));
     }
 
     // Validate each component individually

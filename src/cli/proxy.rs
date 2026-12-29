@@ -126,7 +126,7 @@ impl Setup {
         // the CA trusted would not be the one served, and the records undo
         // reads would be somewhere the user's `--undo` never looks.
         if let Some(user) = setup::invoked_through_sudo() {
-            miette::bail!(
+            jdx_err::bail!(
                 "Run `pitchfork proxy setup` as {user}, without sudo. It asks for sudo \
                  itself for the steps that need it, and running it as root would set up \
                  root's pitchfork instead of yours."
@@ -233,7 +233,7 @@ impl Setup {
         let plan_for_apply = plan.clone();
         let report = tokio::task::spawn_blocking(move || setup::apply(&plan_for_apply))
             .await
-            .map_err(|e| miette::miette!("`pitchfork proxy setup` panicked: {e}"))?;
+            .map_err(|e| jdx_err::err!("`pitchfork proxy setup` panicked: {e}"))?;
         println!();
         println!(
             "{} step(s) applied, {} already in place.",
@@ -250,7 +250,7 @@ impl Setup {
                 println!("  {summary}");
                 println!("    {err}");
             }
-            miette::bail!("`pitchfork proxy setup` did not complete");
+            jdx_err::bail!("`pitchfork proxy setup` did not complete");
         }
         if self.undo {
             // Only once everything came back cleanly; a partial undo still has
@@ -291,12 +291,12 @@ fn confirm(needs_sudo: bool) -> Result<bool> {
     print!("Continue? [y/N] ");
     std::io::stdout()
         .flush()
-        .map_err(|e| miette::miette!("Failed to write prompt: {e}"))?;
+        .map_err(|e| jdx_err::err!("Failed to write prompt: {e}"))?;
     let mut answer = String::new();
     std::io::stdin()
         .lock()
         .read_line(&mut answer)
-        .map_err(|e| miette::miette!("Failed to read confirmation: {e}"))?;
+        .map_err(|e| jdx_err::err!("Failed to read confirmation: {e}"))?;
     Ok(matches!(
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
@@ -344,7 +344,7 @@ impl Doctor {
             // proxy as a healthy one. Warnings do not count: they are the
             // checks that could not reach a verdict, and failing on those
             // would make the command unusable in a script.
-            miette::bail!("{failed} proxy check(s) failed");
+            jdx_err::bail!("{failed} proxy check(s) failed");
         }
         Ok(())
     }
@@ -981,19 +981,19 @@ impl Add {
         // Validate slug characters
         let slug = &self.slug;
         if slug.is_empty() {
-            miette::bail!("Slug must be non-empty.");
+            jdx_err::bail!("Slug must be non-empty.");
         }
         if !slug
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
-            miette::bail!(
+            jdx_err::bail!(
                 "Slug '{slug}' contains invalid characters. \
                  Slugs must be alphanumeric with '-', '_' and '.' allowed."
             );
         }
         if slug.split('.').any(str::is_empty) {
-            miette::bail!(
+            jdx_err::bail!(
                 "Slug '{slug}' has an empty label. \
                  Dots must separate non-empty labels, as in 'emails.myapp'."
             );
@@ -1007,7 +1007,7 @@ impl Add {
         let settings = crate::settings::settings();
         let tld = crate::proxy::effective_tld(&settings);
         if !crate::proxy::pac::hostname_fits(slug, tld) {
-            miette::bail!(
+            jdx_err::bail!(
                 "Slug '{slug}' is too long: each dot-separated label must be at most \
                  63 bytes, and '{slug}.{tld}' at most 253 bytes as a host name."
             );
@@ -1025,7 +1025,7 @@ impl Add {
         let public_url = match self.public_url.as_deref() {
             Some(value) => Some(
                 crate::proxy::public_url::PublicUrl::parse(value)
-                    .map_err(|e| miette::miette!("Invalid --public-url: {e}"))?
+                    .map_err(|e| jdx_err::err!("Invalid --public-url: {e}"))?
                     .as_url(),
             ),
             None => None,
@@ -1037,7 +1037,7 @@ impl Add {
             .or_else(|| crate::pitchfork_toml::PitchforkToml::namespace_for_dir(&dir).ok());
 
         let Some(resolved_ns) = resolved_ns else {
-            miette::bail!(
+            jdx_err::bail!(
                 "Cannot derive a namespace for '{}'. \
                  Make sure the directory contains a pitchfork.toml with a valid `namespace`, \
                  or provide an explicit `--namespace`.",

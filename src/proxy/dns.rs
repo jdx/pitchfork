@@ -374,7 +374,7 @@ pub async fn serve(
         Err(e) => {
             let msg = format!("DNS resolver failed to bind UDP {addr}: {e}");
             let _ = bind_tx.send(Err(msg.clone()));
-            miette::bail!("{msg}");
+            jdx_err::bail!("{msg}");
         }
     };
     let tcp = match TcpListener::bind(addr).await {
@@ -382,7 +382,7 @@ pub async fn serve(
         Err(e) => {
             let msg = format!("DNS resolver failed to bind TCP {addr}: {e}");
             let _ = bind_tx.send(Err(msg.clone()));
-            miette::bail!("{msg}");
+            jdx_err::bail!("{msg}");
         }
     };
     let _ = bind_tx.send(Ok(()));

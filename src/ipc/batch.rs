@@ -59,7 +59,7 @@ pub struct StopResult {
 pub struct PendingJobUpdate {
     pub job: Option<Arc<clx::progress::ProgressJob>>,
     pub id: DaemonId,
-    pub run_result: std::result::Result<RunResult, miette::Report>,
+    pub run_result: std::result::Result<RunResult, jdx_err::Report>,
 }
 
 /// Result of spawning a start task
@@ -69,7 +69,7 @@ pub struct SpawnTaskResult {
     /// Progress job for this daemon (None if --quiet)
     pub job: Option<Arc<clx::progress::ProgressJob>>,
     /// Raw IPC run result (used by caller to update job status after all tasks complete)
-    pub run_result: std::result::Result<RunResult, miette::Report>,
+    pub run_result: std::result::Result<RunResult, jdx_err::Report>,
 }
 
 /// Options for starting daemons
@@ -388,7 +388,7 @@ pub(crate) fn render_daemon_config_with(
     let mut ctx =
         crate::template::TemplateContext::new(id, daemon_config, resolved_daemons, &pt.daemons);
     crate::template::render_daemon_templates(daemon_config, &mut ctx, pt.env_for(id))
-        .map_err(|e| miette::miette!("Template render error for daemon {id}: {e}"))
+        .map_err(|e| jdx_err::err!("Template render error for daemon {id}: {e}"))
 }
 
 fn merge_ready_http_override(
@@ -513,7 +513,7 @@ fn ready_check_type(opts: &RunOptions) -> ReadyCheckType {
 pub fn update_job_with_result(
     job: Option<&clx::progress::ProgressJob>,
     id: &DaemonId,
-    result: &std::result::Result<RunResult, miette::Report>,
+    result: &std::result::Result<RunResult, jdx_err::Report>,
 ) {
     use clx::progress::ProgressStatus;
 
@@ -1208,7 +1208,7 @@ impl IpcClient {
                     return SpawnTaskResult {
                         id,
                         job: None,
-                        run_result: Err(miette::miette!("Failed to parse command: {e}")),
+                        run_result: Err(jdx_err::err!("Failed to parse command: {e}")),
                     };
                 }
             };
@@ -1347,7 +1347,7 @@ impl IpcClient {
                             return SpawnTaskResult {
                                 id,
                                 job: None,
-                                run_result: Err(miette::miette!("{e}")),
+                                run_result: Err(jdx_err::err!("{e}")),
                             };
                         }
                     },
@@ -1436,7 +1436,7 @@ impl IpcClient {
             .daemons
             .get(id)
             .cloned()
-            .ok_or_else(|| miette::miette!("Daemon config not found for {id}"))?;
+            .ok_or_else(|| jdx_err::err!("Daemon config not found for {id}"))?;
 
         // Render Tera templates and merge top-level env (per-daemon wins).
         // Building the context reads configuration and derives hostnames, so it
@@ -1447,12 +1447,12 @@ impl IpcClient {
                 render_daemon_config(&id, &mut daemon_config, &pt).map(|()| daemon_config)
             })
             .await
-            .map_err(|e| miette::miette!("template rendering task failed: {e}"))??
+            .map_err(|e| jdx_err::err!("template rendering task failed: {e}"))??
         };
 
         let run_opts = build_run_options(id, &daemon_config, overrides)
             .await
-            .map_err(|e| miette::miette!("{e}"))?;
+            .map_err(|e| jdx_err::err!("{e}"))?;
 
         if overrides.is_none_or(|o| o.proxy_idle.is_none()) {
             self.claim_daemons(&claimed).await?;
@@ -1616,7 +1616,7 @@ impl IpcClient {
             run_opts.ready_delay = Some(
                 crate::settings::settings()
                     .general_ready_delay_secs()
-                    .map_err(|e| miette::miette!("{e}"))?,
+                    .map_err(|e| jdx_err::err!("{e}"))?,
             );
         }
 

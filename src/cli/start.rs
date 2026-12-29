@@ -8,7 +8,6 @@ use crate::pitchfork_toml::PitchforkToml;
 use crate::settings::settings;
 use crate::trust::Gate;
 use crate::ui::style::{ncyan, ndim};
-use miette::IntoDiagnostic;
 use std::sync::Arc;
 
 /// Shared long help for the `start` command and its implicit fallback form.
@@ -156,9 +155,7 @@ impl Start {
         let mut gated_config = None;
         let ids: Vec<DaemonId> = if let Some(gate) = gate {
             let ids = PitchforkToml::resolve_ids(&self.id)?;
-            let startable = tokio::task::spawn_blocking(move || gate.startable(ids))
-                .await
-                .into_diagnostic()??;
+            let startable = tokio::task::spawn_blocking(move || gate.startable(ids)).await??;
             startable.warn_if_held_back(|_| true);
             if startable.ids.is_empty() {
                 return Ok(());

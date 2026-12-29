@@ -177,7 +177,7 @@ impl BootDisable {
         // disable() skips entries the caller lacks privileges to remove;
         // verify the result so we never report a false success.
         if boot_manager.is_enabled()? {
-            miette::bail!(
+            jdx_err::bail!(
                 "boot start could not be fully disabled; \
                 a system-level entry may require elevated privileges to remove"
             );

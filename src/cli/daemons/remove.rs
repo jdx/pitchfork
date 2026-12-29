@@ -2,7 +2,6 @@ use crate::Result;
 use crate::cli::daemons::resolve_config_path;
 use crate::daemon_id::DaemonId;
 use crate::pitchfork_toml::{PitchforkToml, namespace_from_path};
-use miette::IntoDiagnostic;
 
 /// Remove a daemon from a pitchfork config file
 #[derive(Debug, usage_rs::Args)]
@@ -38,10 +37,9 @@ impl Remove {
 
         let mut pt = {
             let path_clone = path.clone();
-            let result = tokio::task::spawn_blocking(move || PitchforkToml::read(&path_clone))
-                .await
-                .into_diagnostic()?;
-            result.map_err(|e| miette::miette!("{e}"))?
+            let result =
+                tokio::task::spawn_blocking(move || PitchforkToml::read(&path_clone)).await?;
+            result.map_err(|e| jdx_err::err!("{e}"))?
         };
         let canonical_path = tokio::fs::canonicalize(&path)
             .await
@@ -54,9 +52,8 @@ impl Remove {
         };
         if pt.daemons.shift_remove(&daemon_id).is_some() {
             tokio::task::spawn_blocking(move || pt.write())
-                .await
-                .into_diagnostic()?
-                .map_err(|e| miette::miette!("{e}"))?;
+                .await?
+                .map_err(|e| jdx_err::err!("{e}"))?;
             println!("removed {} from {}", daemon_id, path.display());
         } else {
             warn!("{} not found in {}", daemon_id, path.display());

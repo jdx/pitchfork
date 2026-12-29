@@ -2,7 +2,7 @@ use crate::daemon::Daemon;
 use crate::daemon_id::DaemonId;
 use crate::error::FileError;
 use crate::{Result, env};
-use miette::{IntoDiagnostic, WrapErr};
+use jdx_err::WrapErr;
 use once_cell::sync::Lazy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -88,10 +88,7 @@ impl StateFile {
         // Only a file that is not there means an empty state. One that cannot be
         // read may record running daemons.
         let failed = || format!("failed to read state file {}", path.display());
-        if !std::fs::exists(path)
-            .into_diagnostic()
-            .wrap_err_with(failed)?
-        {
+        if !std::fs::exists(path).wrap_err_with(failed)? {
             return Ok(Self::new(path.to_path_buf()));
         }
         let canonical_path = normalized_lock_path(path);
@@ -101,7 +98,7 @@ impl StateFile {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::new(path.to_path_buf()));
             }
-            Err(e) => return Err(e).into_diagnostic().wrap_err_with(failed),
+            Err(e) => return Err(e).wrap_err_with(failed),
         };
 
         // Try to parse directly (new format with qualified IDs)
@@ -141,7 +138,7 @@ impl StateFile {
                                  Raw content preserved at {}. Starting with empty state.",
                                 path.display()
                             );
-                            return Err(miette::miette!(
+                            return Err(jdx_err::err!(
                                 "Failed to migrate state file {}: {e}",
                                 path.display()
                             ));
@@ -149,7 +146,7 @@ impl StateFile {
                     }
                 }
                 // New-format parse failure: do NOT silently discard state.
-                Err(miette::miette!(
+                Err(jdx_err::err!(
                     "Failed to parse state file {}: {parse_err}",
                     path.display()
                 ))
@@ -182,7 +179,7 @@ impl StateFile {
 
         // Parse as generic TOML value
         let mut doc: toml::map::Map<String, Value> = toml::from_str(raw)
-            .map_err(|e| miette::miette!("failed to parse old state file: {e}"))?;
+            .map_err(|e| jdx_err::err!("failed to parse old state file: {e}"))?;
 
         // Re-key [daemons] entries: "name" -> "legacy/name"
         if let Some(Value::Table(daemons)) = doc.get_mut("daemons") {
@@ -232,14 +229,15 @@ impl StateFile {
             }
         }
 
-        let new_raw =
-            toml::to_string(&Value::Table(doc)).map_err(|e| FileError::SerializeError {
+        let new_raw = toml::to_string(&Value::Table(doc)).map_err(|e| {
+            jdx_err::Report::diagnostic(FileError::SerializeError {
                 path: PathBuf::new(),
                 source: e,
-            })?;
+            })
+        })?;
 
         let mut state_file: Self = toml::from_str(&new_raw)
-            .map_err(|e| miette::miette!("failed to parse migrated state file: {e}"))?;
+            .map_err(|e| jdx_err::err!("failed to parse migrated state file: {e}"))?;
         // Sync inner daemon id fields
         for (id, daemon) in state_file.daemons.iter_mut() {
             daemon.id = id.clone();
@@ -512,9 +510,11 @@ impl StateFile {
     pub fn write(&self) -> Result<()> {
         let canonical_path = normalized_lock_path(&self.path);
         let _lock = xx::fslock::get(&canonical_path, false)?;
-        let raw = toml::to_string(self).map_err(|e| FileError::SerializeError {
-            path: self.path.clone(),
-            source: e,
+        let raw = toml::to_string(self).map_err(|e| {
+            jdx_err::Report::diagnostic(FileError::SerializeError {
+                path: self.path.clone(),
+                source: e,
+            })
         })?;
         if self
             .last_content
@@ -547,11 +547,10 @@ impl StateFile {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(source) => {
-                return Err(FileError::ReadError {
+                return Err(jdx_err::Report::diagnostic(FileError::ReadError {
                     path: path.to_path_buf(),
                     source,
-                }
-                .into());
+                }));
             }
         };
         let Ok(mut on_disk) = toml::from_str::<Self>(&raw) else {
@@ -561,9 +560,11 @@ impl StateFile {
             return Ok(DiskRecord::Present);
         }
         on_disk.daemons.insert(daemon.id.clone(), daemon.clone());
-        let raw = toml::to_string(&on_disk).map_err(|e| FileError::SerializeError {
-            path: path.to_path_buf(),
-            source: e,
+        let raw = toml::to_string(&on_disk).map_err(|e| {
+            jdx_err::Report::diagnostic(FileError::SerializeError {
+                path: path.to_path_buf(),
+                source: e,
+            })
         })?;
         Self::write_raw(path, &raw)?;
         Ok(DiskRecord::Restored)
@@ -585,24 +586,25 @@ impl StateFile {
                 return Ok(out);
             }
             Err(source) => {
-                return Err(FileError::ReadError {
+                return Err(jdx_err::Report::diagnostic(FileError::ReadError {
                     path: path.to_path_buf(),
                     source,
-                }
-                .into());
+                }));
             }
         };
         let mut sf: Self = toml::from_str(&raw)
-            .map_err(|e| miette::miette!("failed to parse state file {}: {e}", path.display()))?;
+            .map_err(|e| jdx_err::err!("failed to parse state file {}: {e}", path.display()))?;
         sf.path = path.to_path_buf();
         for (id, daemon) in sf.daemons.iter_mut() {
             daemon.id = id.clone();
         }
         let (changed, out) = f(&mut sf);
         if changed {
-            let raw = toml::to_string(&sf).map_err(|e| FileError::SerializeError {
-                path: path.to_path_buf(),
-                source: e,
+            let raw = toml::to_string(&sf).map_err(|e| {
+                jdx_err::Report::diagnostic(FileError::SerializeError {
+                    path: path.to_path_buf(),
+                    source: e,
+                })
             })?;
             Self::write_raw(path, &raw)?;
         }
@@ -624,9 +626,11 @@ impl StateFile {
     /// Write the state file without acquiring the lock.
     /// Used internally when the lock is already held (e.g., during migration in read()).
     fn write_unlocked(&self) -> Result<()> {
-        let raw = toml::to_string(self).map_err(|e| FileError::SerializeError {
-            path: self.path.clone(),
-            source: e,
+        let raw = toml::to_string(self).map_err(|e| {
+            jdx_err::Report::diagnostic(FileError::SerializeError {
+                path: self.path.clone(),
+                source: e,
+            })
         })?;
         Self::write_raw(&self.path, &raw)?;
         *self.last_content.lock().unwrap() = Some(raw);
@@ -639,19 +643,25 @@ impl StateFile {
     /// calling this function; otherwise concurrent writes may corrupt the file.
     pub(crate) fn write_raw(path: &Path, raw: &str) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| FileError::WriteError {
-                path: parent.to_path_buf(),
-                details: Some(format!("failed to create state file directory: {e}")),
+            std::fs::create_dir_all(parent).map_err(|e| {
+                jdx_err::Report::diagnostic(FileError::WriteError {
+                    path: parent.to_path_buf(),
+                    details: Some(format!("failed to create state file directory: {e}")),
+                })
             })?;
         }
         let temp_path = path.with_extension("toml.tmp");
-        xx::file::write(&temp_path, raw).map_err(|e| FileError::WriteError {
-            path: temp_path.clone(),
-            details: Some(e.to_string()),
+        xx::file::write(&temp_path, raw).map_err(|e| {
+            jdx_err::Report::diagnostic(FileError::WriteError {
+                path: temp_path.clone(),
+                details: Some(e.to_string()),
+            })
         })?;
-        std::fs::rename(&temp_path, path).map_err(|e| FileError::WriteError {
-            path: path.to_path_buf(),
-            details: Some(format!("failed to rename temp file: {e}")),
+        std::fs::rename(&temp_path, path).map_err(|e| {
+            jdx_err::Report::diagnostic(FileError::WriteError {
+                path: path.to_path_buf(),
+                details: Some(format!("failed to rename temp file: {e}")),
+            })
         })?;
         Ok(())
     }

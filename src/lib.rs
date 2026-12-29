@@ -42,4 +42,4 @@ pub mod web;
 #[cfg(windows)]
 pub mod win_job;
 
-pub use miette::Result;
+pub use jdx_err::Result;

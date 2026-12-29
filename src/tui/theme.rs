@@ -110,12 +110,12 @@ impl Theme {
     /// the final `fg`. A new `bg` also colors the overlays that were following
     /// the screen background (same `bg` in `self`), unless `def` sets them;
     /// overlays that `self` colored differently keep their own color.
-    fn apply(mut self, name: &str, def: &ThemeDef) -> miette::Result<Self> {
-        let color = |key: &str, v: &Option<String>| -> miette::Result<Option<Color>> {
+    fn apply(mut self, name: &str, def: &ThemeDef) -> jdx_err::Result<Self> {
+        let color = |key: &str, v: &Option<String>| -> jdx_err::Result<Option<Color>> {
             v.as_deref()
                 .map(|s| {
                     Color::from_str(s).map_err(|_| {
-                        miette::miette!(
+                        jdx_err::err!(
                             "theme '{name}': invalid color '{s}' for '{key}' \
                              (use #rrggbb, an ANSI name such as bright_black, or reset)"
                         )
@@ -228,7 +228,7 @@ pub struct ThemeDef {
 /// `auto` without `base` customizes the built-in `auto`. Fails, listing the
 /// available names, if `name` is unknown; also fails on a `base` cycle or an
 /// invalid color.
-pub fn resolve(name: &str, custom: &IndexMap<String, ThemeDef>) -> miette::Result<Theme> {
+pub fn resolve(name: &str, custom: &IndexMap<String, ThemeDef>) -> jdx_err::Result<Theme> {
     resolve_inner(name, custom, &mut Vec::new())
 }
 
@@ -237,9 +237,9 @@ fn resolve_inner<'a>(
     name: &'a str,
     custom: &'a IndexMap<String, ThemeDef>,
     seen: &mut Vec<&'a str>,
-) -> miette::Result<Theme> {
+) -> jdx_err::Result<Theme> {
     if seen.contains(&name) {
-        miette::bail!("theme '{name}' is its own base ({})", seen.join(" -> "));
+        jdx_err::bail!("theme '{name}' is its own base ({})", seen.join(" -> "));
     }
     seen.push(name);
     // A custom theme shadows a built-in one of the same name.
@@ -260,7 +260,7 @@ fn resolve_inner<'a>(
     }
     let builtin = PALETTES.iter().map(|p| p.name).chain([AUTO]);
     let known: Vec<_> = builtin.chain(custom.keys().map(String::as_str)).collect();
-    miette::bail!(
+    jdx_err::bail!(
         "unknown TUI theme '{name}' (available: {})",
         known.join(", ")
     );

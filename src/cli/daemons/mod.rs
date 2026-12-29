@@ -4,7 +4,7 @@ mod remove;
 use crate::cli::json_output::{JsonDaemonConfigEntry, print_json};
 use crate::pitchfork_toml::PitchforkToml;
 use crate::{Result, env};
-use miette::{IntoDiagnostic, bail};
+use jdx_err::bail;
 use std::path::{Path, PathBuf};
 
 pub use add::Add;
@@ -161,9 +161,7 @@ impl Daemons {
             Some(DaemonsCommand::Add(add)) => add.run().await,
             Some(DaemonsCommand::Remove(remove)) => remove.run().await,
             None => {
-                let config = tokio::task::spawn_blocking(PitchforkToml::all_merged)
-                    .await
-                    .into_diagnostic()??;
+                let config = tokio::task::spawn_blocking(PitchforkToml::all_merged).await??;
                 if self.json {
                     let entries: Vec<JsonDaemonConfigEntry> = config
                         .daemons

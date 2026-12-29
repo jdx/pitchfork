@@ -132,7 +132,7 @@ async fn load_hook_config(daemon_dir: PathBuf) -> Result<PitchforkToml> {
 /// configured shell cannot be parsed, matching daemon startup validation —
 /// callers should log and skip the hook.
 fn hook_command(cmd: &str, mise: Option<&MiseWrap>) -> Result<tokio::process::Command> {
-    let parts = resolve_shell().map_err(|e| miette::miette!(e))?;
+    let parts = resolve_shell().map_err(|e| jdx_err::err!(e))?;
     let mut command = companion_command(parts, Some(cmd), mise);
     command.hide_console_window().close_inherited_fds();
     Ok(command)

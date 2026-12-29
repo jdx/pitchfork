@@ -5,7 +5,7 @@ use crate::settings::settings;
 use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::tokio::Stream as IpcStream;
 use interprocess::local_socket::traits::tokio::Listener;
-use miette::{IntoDiagnostic, bail, miette};
+use jdx_err::{bail, err};
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::io::{ReadHalf as RecvHalf, WriteHalf as SendHalf};
@@ -91,9 +91,7 @@ impl StartupLock {
         let key = env::PITCHFORK_STATE_DIR.join("sock");
         // Waiting can take as long as another supervisor's startup, so keep
         // it off the async workers.
-        let lock = tokio::task::spawn_blocking(move || xx::fslock::get(&key, false))
-            .await
-            .into_diagnostic()??;
+        let lock = tokio::task::spawn_blocking(move || xx::fslock::get(&key, false)).await??;
         Ok(Self(lock))
     }
 }
@@ -146,7 +144,7 @@ impl IpcServer {
             libc::umask(old_umask);
         }
 
-        let listener = listener_result.into_diagnostic()?;
+        let listener = listener_result?;
 
         // When the supervisor is started as root, the socket file and directory
         // are owned by root with restrictive permissions (0600/0700). Non-root CLI
@@ -220,7 +218,7 @@ impl IpcServer {
             bail!("IPC message contains null byte");
         }
         msg.push(0);
-        send.write_all(&msg).await.into_diagnostic()?;
+        send.write_all(&msg).await?;
         Ok(())
     }
 
@@ -229,7 +227,7 @@ impl IpcServer {
         recv: &mut BufReader<RecvHalf<IpcStream>>,
     ) -> Result<Option<Vec<u8>>> {
         let mut bytes = Vec::new();
-        recv.read_until(0, &mut bytes).await.into_diagnostic()?;
+        recv.read_until(0, &mut bytes).await?;
         if bytes.is_empty() {
             return Ok(None);
         }
@@ -336,25 +334,12 @@ impl IpcServer {
                 };
                 if let Err(err) = Self::send(&mut send, msg).await {
                     // Broken-pipe / reset is expected when a client disconnects normally
-                    // Traverse the error source chain to find the original io::Error
-                    // since miette wraps it in a DiagnosticError
-                    use std::error::Error as StdError;
-                    let is_disconnect = {
-                        let mut cur: Option<&dyn StdError> = Some(err.as_ref() as &dyn StdError);
-                        let mut found = false;
-                        while let Some(e) = cur {
-                            if let Some(io) = e.downcast_ref::<std::io::Error>() {
-                                found = matches!(
-                                    io.kind(),
-                                    std::io::ErrorKind::BrokenPipe
-                                        | std::io::ErrorKind::ConnectionReset
-                                );
-                                break;
-                            }
-                            cur = e.source();
-                        }
-                        found
-                    };
+                    let is_disconnect = err.find::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        )
+                    });
                     if is_disconnect {
                         debug!("IPC client disconnected: {err:?}");
                     } else {
@@ -372,7 +357,7 @@ impl IpcServer {
         self.rx
             .recv()
             .await
-            .ok_or_else(|| miette!("IPC channel closed"))
+            .ok_or_else(|| err!("IPC channel closed"))
     }
 
     pub fn close(&self) {
