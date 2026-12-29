@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 /// there. A lease can wait for hours without news.
 const CHECK_AFTER: Duration = Duration::from_secs(2);
 
-/// How many messages are taken in at once, so that a service that never stops
-/// sending does not hold up its caller.
-const MAX_NEWS: usize = 1000;
+/// How often news is read from the socket at once, so that a service that never
+/// stops sending does not hold up its caller.
+const MAX_READS: usize = 64;
 
 /// The longest message accepted. A snapshot has an entry for each lease.
 const MAX_MESSAGE: usize = 16 << 20;
@@ -28,6 +28,8 @@ const MAX_MESSAGE: usize = 16 << 20;
 pub struct Connection {
     socket: Socket,
     buffer: Vec<u8>,
+    /// How much of `buffer` is known to have no end of a message.
+    searched: usize,
     next_id: u64,
     server: Server,
     /// News that arrived while waiting for an answer.
@@ -61,6 +63,7 @@ impl Connection {
         let mut connection = Self {
             socket: connect(path, deadline)?,
             buffer: Vec::new(),
+            searched: 0,
             next_id: 0,
             server: Server {
                 scope: Default::default(),
@@ -107,16 +110,25 @@ impl Connection {
     /// What the service has said about leases since the last time. Does not
     /// wait. Fails once the service hung up and all it said was returned.
     pub fn news(&mut self) -> Result<Vec<Status>> {
-        for _ in 0..MAX_NEWS {
-            match self.receive() {
-                // Answers to `check` come without news.
-                Ok(Some(message)) => self.keep_news(message),
-                Ok(None) => break,
-                Err(_) if !self.news.is_empty() => break,
-                Err(e) => return Err(e),
+        match self.take_in() {
+            Err(e) if self.news.is_empty() => Err(e),
+            _ => Ok(std::mem::take(&mut self.news)),
+        }
+    }
+
+    /// Leaves no whole message in the buffer: nothing would say that it is
+    /// there, as the socket does for what was not read.
+    fn take_in(&mut self) -> Result<()> {
+        for reads in 0.. {
+            // Answers to `check` come without news.
+            while let Some(message) = self.buffered()? {
+                self.keep_news(message);
+            }
+            if reads == MAX_READS || !self.read()? {
+                break;
             }
         }
-        Ok(std::mem::take(&mut self.news))
+        Ok(())
     }
 
     /// Make sure now and then that the service is still there, without waiting
@@ -177,30 +189,30 @@ impl Connection {
 
     /// The answer to request `id`.
     fn answer<T: DeserializeOwned>(&mut self, id: u64, deadline: Instant) -> Result<T> {
+        let mut late = false;
         loop {
-            let Some(mut message) = self.receive()? else {
-                if !ready(&self.socket, libc::POLLIN, deadline)? {
-                    return Err(Error::TimedOut);
+            while let Some(mut message) = self.buffered()? {
+                // Without an ID it is about the connection as a whole.
+                let ours = message.get("id").is_none_or(|v| v.is_null() || *v == id);
+                if message.get("event").is_some() || !ours {
+                    self.keep_news(message);
+                    continue;
                 }
-                continue;
-            };
-            let event = message.get("event").is_some();
-            // Without an ID it is about the connection as a whole.
-            let ours = message.get("id").is_none_or(|v| v.is_null() || *v == id);
-            if event || !ours {
-                self.keep_news(message);
-                // Here as well, or the answer could be waited for forever
-                // while other messages keep coming.
-                if Instant::now() >= deadline {
-                    return Err(Error::TimedOut);
+                if let Some(failure) = message.get_mut("error").map(Value::take) {
+                    let failure: Failure = serde_json::from_value(failure).map_err(garbled)?;
+                    return Err(failure.into());
                 }
-                continue;
+                return serde_json::from_value(message["ok"].take()).map_err(garbled);
             }
-            if let Some(failure) = message.get_mut("error").map(Value::take) {
-                let failure: Failure = serde_json::from_value(failure).map_err(garbled)?;
-                return Err(failure.into());
+            // Even if there is more to read, which may never end. What had
+            // arrived in time still gets one look.
+            if late {
+                return Err(Error::TimedOut);
             }
-            return serde_json::from_value(message["ok"].take()).map_err(garbled);
+            late = Instant::now() >= deadline;
+            if !self.read()? && !ready(&self.socket, libc::POLLIN, deadline)? {
+                return Err(Error::TimedOut);
+            }
         }
     }
 
@@ -213,34 +225,45 @@ impl Connection {
         }
     }
 
-    /// The next message, or `None` if it has not arrived.
-    fn receive(&mut self) -> Result<Option<Value>> {
-        let mut searched = 0;
-        loop {
-            let end = self.buffer[searched..].iter().position(|b| *b == b'\n');
-            if let Some(end) = end {
-                let line: Vec<u8> = self.buffer.drain(..=searched + end).collect();
-                self.heard = Instant::now();
-                let message: Value = serde_json::from_slice(&line).map_err(garbled)?;
-                return if message.is_object() {
-                    Ok(Some(message))
-                } else {
-                    Err(Error::Incompatible("it sent something else".into()))
-                };
-            }
-            searched = self.buffer.len();
-            if searched > MAX_MESSAGE {
+    /// The next message that was read already, if there is a whole one.
+    fn buffered(&mut self) -> Result<Option<Value>> {
+        let end = self.buffer[self.searched..]
+            .iter()
+            .position(|b| *b == b'\n');
+        let Some(end) = end else {
+            self.searched = self.buffer.len();
+            if self.searched > MAX_MESSAGE {
                 return Err(Error::Incompatible("its answer does not end".into()));
             }
-            let mut chunk = [0; 4096];
-            match (&self.socket).read(&mut chunk) {
-                Ok(0) => return Err(Error::Disconnected),
-                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if hung_up(&e) => return Err(Error::Disconnected),
-                Err(e) => return Err(Error::Io(e)),
-            }
+            return Ok(None);
+        };
+        let line: Vec<u8> = self.buffer.drain(..=self.searched + end).collect();
+        self.searched = 0;
+        self.heard = Instant::now();
+        let message: Value = serde_json::from_slice(&line).map_err(garbled)?;
+        if message.is_object() {
+            Ok(Some(message))
+        } else {
+            Err(Error::Incompatible("it sent something else".into()))
+        }
+    }
+
+    /// Read once from the socket into the buffer, and say whether there was
+    /// anything. Does not wait.
+    fn read(&mut self) -> Result<bool> {
+        let mut chunk = [0; 4096];
+        loop {
+            return match (&self.socket).read(&mut chunk) {
+                Ok(0) => Err(Error::Disconnected),
+                Ok(n) => {
+                    self.buffer.extend_from_slice(&chunk[..n]);
+                    Ok(true)
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if hung_up(&e) => Err(Error::Disconnected),
+                Err(e) => Err(Error::Io(e)),
+            };
         }
     }
 }
@@ -323,4 +346,87 @@ fn hung_up(e: &std::io::Error) -> bool {
 
 fn garbled(e: serde_json::Error) -> Error {
     Error::Incompatible(format!("cannot understand its answer: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    /// A connection and the service's end of it.
+    fn pair() -> (Connection, UnixStream) {
+        let (socket, service) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let connection = Connection {
+            socket: std::os::fd::OwnedFd::from(socket).into(),
+            buffer: Vec::new(),
+            searched: 0,
+            next_id: 0,
+            server: Server {
+                scope: Default::default(),
+                version: String::new(),
+                features: Vec::new(),
+            },
+            news: Vec::new(),
+            heard: Instant::now(),
+            asked: None,
+        };
+        (connection, service)
+    }
+
+    /// The socket does not say that there is something in the buffer, so news
+    /// left there would not be noticed.
+    #[test]
+    fn no_news_stays_in_the_buffer() {
+        let (mut connection, mut service) = pair();
+        let mut said = "{\"event\":\"other\"}\n".repeat(5000);
+        said += "{\"event\":\"lease\",\"lease\":\"a\",\"state\":\"granted\"}\n";
+        connection.buffer = said.into_bytes();
+        assert_eq!(connection.news().unwrap().len(), 1);
+
+        // More than is read at once: the rest is still in the socket.
+        let writer = std::thread::spawn(move || {
+            let line = "{\"event\":\"lease\",\"lease\":\"a\",\"state\":\"waiting\"}\n";
+            for _ in 0..20_000 {
+                service.write_all(line.as_bytes()).unwrap();
+            }
+            service
+        });
+        let mut news = 0;
+        while news < 20_000 {
+            assert!(
+                ready(
+                    &connection.socket,
+                    libc::POLLIN,
+                    after(Duration::from_secs(10))
+                )
+                .unwrap()
+            );
+            news += connection.news().unwrap().len();
+            assert!(!connection.buffer.contains(&b'\n'));
+        }
+        assert_eq!(news, 20_000);
+        drop(writer.join().unwrap());
+        assert!(matches!(connection.news(), Err(Error::Disconnected)));
+    }
+
+    /// An answer that was there in time counts, whatever is before it.
+    #[test]
+    fn an_answer_behind_other_messages_is_found_at_the_deadline() {
+        let said = b"{\"event\":\"other\"}\n{\"id\":1,\"ok\":1}\n{\"id\":2,\"ok\":7}\n";
+        for read_already in [true, false] {
+            let (mut connection, mut service) = pair();
+            if read_already {
+                connection.buffer = said.to_vec();
+            } else {
+                service.write_all(said).unwrap();
+            }
+            assert_eq!(connection.answer::<u8>(2, Instant::now()).unwrap(), 7);
+            assert!(matches!(
+                connection.answer::<u8>(3, Instant::now()),
+                Err(Error::TimedOut)
+            ));
+        }
+    }
 }
