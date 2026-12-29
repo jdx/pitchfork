@@ -320,23 +320,30 @@ fn no_news_arrives_after_a_newer_answer() {
         })
         .collect();
     let claim = json!({"id": 1, "op": "claim", "lease": mine["lease"]}).to_string();
-    b.send(&claim);
-    loop {
-        let message = b.read().unwrap();
-        let answer = message.get("ok");
-        let now = answer.unwrap_or(&message)["ahead"].as_u64().unwrap();
-        assert!(now <= ahead, "{now} ahead after {ahead}: {message}");
-        ahead = now;
-        if answer.is_some() {
-            if ahead == 0 {
-                break;
+    // Reads up to an answer.
+    let mut check = |b: &mut Client| {
+        loop {
+            let message = b.read().unwrap();
+            let answer = message.get("ok");
+            let now = answer.unwrap_or(&message)["ahead"].as_u64().unwrap();
+            assert!(now <= ahead, "{now} ahead after {ahead}: {message}");
+            ahead = now;
+            if answer.is_some() {
+                return ahead;
             }
-            b.send(&claim);
         }
+    };
+    b.send(&claim);
+    while check(&mut b) > 0 {
+        b.send(&claim);
     }
     for release in releases {
         release.join().unwrap();
     }
+    // What is still on its way after that answer counts as well.
+    std::thread::sleep(Duration::from_millis(300));
+    b.send(&claim);
+    assert_eq!(check(&mut b), 0);
 }
 
 #[test]
