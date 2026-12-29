@@ -254,18 +254,22 @@ fn greeting() -> Op<'static> {
 
 fn connect(path: &Path, deadline: Instant) -> Result<Socket> {
     let address = SockAddr::unix(path).map_err(Error::Io)?;
-    let socket = Socket::new(Domain::UNIX, Type::STREAM, None).map_err(Error::Io)?;
-    // Linux applies this to connecting as well, which waits while the service
-    // accepts nothing. macOS never waits there. Not zero, which is forever.
-    let left = deadline.saturating_duration_since(Instant::now());
-    socket
-        .set_write_timeout(Some(left.max(Duration::from_millis(1))))
-        .map_err(Error::Io)?;
-    loop {
+    let socket = loop {
+        // Another one after a signal: what state that leaves it in is not
+        // defined, and the time that is left has to be set again.
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None).map_err(Error::Io)?;
+        // Linux applies this to connecting as well, which waits while the
+        // service accepts nothing. macOS never waits there. Not zero, which is
+        // forever.
+        let left = deadline.saturating_duration_since(Instant::now());
+        socket
+            .set_write_timeout(Some(left.max(Duration::from_millis(1))))
+            .map_err(Error::Io)?;
         match socket.connect(&address) {
-            Ok(()) => break,
+            Ok(()) => break socket,
             Err(e) => match e.kind() {
-                ErrorKind::Interrupted => {}
+                ErrorKind::Interrupted if Instant::now() < deadline => {}
+                ErrorKind::Interrupted => return Err(Error::TimedOut),
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
                     return Err(Error::NotRunning);
                 }
@@ -274,7 +278,7 @@ fn connect(path: &Path, deadline: Instant) -> Result<Socket> {
                 _ => return Err(Error::Io(e)),
             },
         }
-    }
+    };
     socket.set_nonblocking(true).map_err(Error::Io)?;
     Ok(socket)
 }

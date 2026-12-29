@@ -252,6 +252,84 @@ fn a_lost_connection_does_not_raise_sigpipe() {
     assert!(lease.withdraw().is_ok());
 }
 
+/// Reconnecting gets its tenth of a second, and not the client's whole timeout.
+#[test]
+fn a_short_wait_stays_short_while_the_service_is_stuck() {
+    let mut greeted = false;
+    let service = Fake::new(move |r| {
+        if r["op"] == "reserve" {
+            greeted = true;
+            let waiting = json!({"lease": r["lease"], "state": "waiting", "ahead": 1});
+            return vec![json!({"ok": waiting}), Value::Null];
+        }
+        // It is back, and says nothing.
+        if greeted {
+            return vec![];
+        }
+        hello(r, ALL).unwrap()
+    });
+    let mut client = Client::builder().socket(service.dir.path().join("budget.sock"));
+    client = client.timeout(Duration::from_secs(20));
+    let mut lease = client.connect().unwrap().reserve(&request()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    for wait in [Duration::ZERO, Duration::from_millis(1)] {
+        let start = Instant::now();
+        assert!(matches!(lease.wait(wait), Ok(State::Waiting(_))));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+/// Only Linux waits there. Elsewhere a full queue is refused.
+#[test]
+#[cfg(target_os = "linux")]
+fn signals_do_not_prolong_connecting() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    extern "C" fn nothing(_: libc::c_int) {}
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("budget.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    // SAFETY: the descriptor is open. This makes room for one connection,
+    // which is then taken.
+    assert_eq!(0, unsafe {
+        libc::listen(std::os::fd::AsRawFd::as_raw_fd(&listener), 0)
+    });
+    let _first = UnixStream::connect(&path).unwrap();
+
+    // SAFETY: the handler does nothing, and without SA_RESTART the signal
+    // interrupts what the thread is waiting for. The thread is this one, which
+    // outlives the other.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+        assert_eq!(
+            0,
+            libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut())
+        );
+    }
+    let thread = unsafe { libc::pthread_self() } as usize;
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Ends by itself too, so that a failure does not hang.
+            for _ in 0..100 {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGUSR1) };
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        let client = Client::builder().socket(&path);
+        let result = client.timeout(Duration::from_millis(500)).connect();
+        let took = start.elapsed();
+        done.store(true, Ordering::Relaxed);
+        assert!(matches!(result, Err(Error::TimedOut)), "{result:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    });
+}
+
 /// What the service said when it was first released, recorded from it. The
 /// other direction, those clients with the current service, is tested in
 /// pitchfork's `tests/test_client.rs`.

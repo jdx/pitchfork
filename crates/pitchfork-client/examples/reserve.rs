@@ -43,8 +43,11 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         state = lease.wait(Duration::from_secs(60))?;
     }
     let status = finish(command);
-    // Not needed right before the end of the process that holds the share.
-    lease.release()?;
+    // The share ends with this process in any case, so this changes nothing
+    // about how the command went.
+    if let Err(e) = lease.release() {
+        eprintln!("could not release the share: {e}");
+    }
     status
 }
 

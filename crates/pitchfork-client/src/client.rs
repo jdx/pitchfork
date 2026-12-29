@@ -183,6 +183,10 @@ impl Lease {
     /// Wait until it is granted or its place in line changes, for `timeout` at
     /// most. Returns where it stands then, and at once if it is granted.
     ///
+    /// If the service went away, connecting again gets a tenth of a second
+    /// even if `timeout` is shorter, or short waits would never reach it.
+    /// [`Lease::poll`] never waits.
+    ///
     /// If the service restarts meanwhile, this reconnects and the lease keeps
     /// its place. Fails with an [`Error::is_temporary`] if the service is away
     /// or stuck for longer than the client's
@@ -200,7 +204,7 @@ impl Lease {
                 Ok(until_check) => until_check,
                 Err(Error::Disconnected) => {
                     let away_since = *self.away_since.get_or_insert_with(Instant::now);
-                    // No longer than this may take, or it is tried next time.
+                    // About as long as this may take, or it is tried next time.
                     let time = self.client.timeout.min(left().max(RETRY));
                     match self.reconnect_within(time) {
                         Ok(state) if state != before => return Ok(state),
