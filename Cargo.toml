@@ -108,7 +108,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = { version = "1", features = ["preserve_order"] }
 rmcp = { version = "3", features = ["server", "transport-io"] }
 uuid = { version = "1", features = ["v4", "fast-rng"] }
-xx = { version = "2", features = ["fslock", "hash"] }
+xx = { version = "3", features = ["fslock", "hash"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29"
 fuzzy-matcher = "0.3"
