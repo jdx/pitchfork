@@ -301,6 +301,57 @@ fn a_slow_service_gets_one_timeout_per_call() {
     assert!(matches!(client.snapshot(), Err(Error::TimedOut)));
 }
 
+/// Neither waiting for an answer nor looking for news goes on for as long as
+/// other messages come in.
+#[test]
+fn a_service_that_never_stops_talking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("budget.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                for line in lines.map_while(Result::ok) {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let answer = match request["op"].as_str().unwrap() {
+                        "hello" => hello(&request, ALL).unwrap().remove(0)["ok"].take(),
+                        "reserve" => json!({"lease": request["lease"], "state": "waiting"}),
+                        _ => Value::Null,
+                    };
+                    if !answer.is_null() {
+                        let id = &request["id"];
+                        writeln!(stream, "{}", json!({"id": id, "ok": answer})).unwrap();
+                    }
+                    if request["op"] != "hello" {
+                        break;
+                    }
+                }
+                let chatter = "{\"event\":\"chatter\"}\n{\"id\":0,\"ok\":{}}\n".repeat(2000);
+                while stream.write_all(chatter.as_bytes()).is_ok() {}
+            });
+        }
+    });
+
+    let (tell, done) = channel();
+    std::thread::spawn(move || {
+        let client = Client::builder().socket(path);
+        let client = client.timeout(Duration::from_millis(500)).connect();
+        let client = client.unwrap();
+        tell.send(format!("{:?}", client.snapshot().unwrap_err()))
+            .unwrap();
+        let mut lease = client.reserve(&request()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(lease.poll(), Ok(State::Waiting(_))));
+        tell.send("polled".into()).unwrap();
+    });
+    for expected in ["TimedOut", "polled"] {
+        let got = done.recv_timeout(Duration::from_secs(10));
+        assert_eq!(got.as_deref(), Ok(expected));
+    }
+}
+
 /// Only Linux waits there. Elsewhere a full queue is refused.
 #[test]
 #[cfg(target_os = "linux")]

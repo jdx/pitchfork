@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 /// there. A lease can wait for hours without news.
 const CHECK_AFTER: Duration = Duration::from_secs(2);
 
+/// How many messages are taken in at once, so that a service that never stops
+/// sending does not hold up its caller.
+const MAX_NEWS: usize = 1000;
+
 /// The longest message accepted. A snapshot has an entry for each lease.
 const MAX_MESSAGE: usize = 16 << 20;
 
@@ -103,7 +107,7 @@ impl Connection {
     /// What the service has said about leases since the last time. Does not
     /// wait. Fails once the service hung up and all it said was returned.
     pub fn news(&mut self) -> Result<Vec<Status>> {
-        loop {
+        for _ in 0..MAX_NEWS {
             match self.receive() {
                 // Answers to `check` come without news.
                 Ok(Some(message)) => self.keep_news(message),
@@ -180,13 +184,16 @@ impl Connection {
                 }
                 continue;
             };
-            if message.get("event").is_some() {
-                self.keep_news(message);
-                continue;
-            }
+            let event = message.get("event").is_some();
             // Without an ID it is about the connection as a whole.
             let ours = message.get("id").is_none_or(|v| v.is_null() || *v == id);
-            if !ours {
+            if event || !ours {
+                self.keep_news(message);
+                // Here as well, or the answer could be waited for forever
+                // while other messages keep coming.
+                if Instant::now() >= deadline {
+                    return Err(Error::TimedOut);
+                }
                 continue;
             }
             if let Some(failure) = message.get_mut("error").map(Value::take) {
