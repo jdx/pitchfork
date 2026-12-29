@@ -3,7 +3,7 @@ use crate::budget::join::{self, Joined, MachineLease, Waiting};
 use crate::config_types::MemoryLimit;
 use crate::ipc::client::IpcClient;
 use crate::resources::{ResourceRequest, format_bytes, format_cores};
-use miette::{IntoDiagnostic, bail};
+use jdx_err::bail;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -117,7 +117,7 @@ impl Exec {
         let memory = match self.memory.as_deref().map(str::trim) {
             Some(text) if !text.is_empty() => {
                 text.parse::<MemoryLimit>()
-                    .map_err(|e| miette::miette!("invalid --memory {text:?}: {e}"))?
+                    .map_err(|e| jdx_err::err!("invalid --memory {text:?}: {e}"))?
                     .0
             }
             _ => 0,
@@ -320,7 +320,7 @@ async fn run_child(
     let mut child = tokio::process::Command::new(program)
         .args(args)
         .spawn()
-        .map_err(|e| miette::miette!("failed to run {program}: {e}"))?;
+        .map_err(|e| jdx_err::err!("failed to run {program}: {e}"))?;
     if let Some(pid) = child.id() {
         started(pid);
     }
@@ -336,10 +336,10 @@ async fn run_child(
         // its controlling terminal's foreground group (no terminal, or a
         // background job), where they cannot have come from the terminal.
         // The controlling terminal, not stdin, which may be redirected.
-        let mut int = signal(SignalKind::interrupt()).into_diagnostic()?;
-        let mut term = signal(SignalKind::terminate()).into_diagnostic()?;
-        let mut hup = signal(SignalKind::hangup()).into_diagnostic()?;
-        let mut quit = signal(SignalKind::quit()).into_diagnostic()?;
+        let mut int = signal(SignalKind::interrupt())?;
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        let mut quit = signal(SignalKind::quit())?;
         let pid = child.id();
         let forward = |sig: libc::c_int| {
             if let Some(pid) = pid {
@@ -362,7 +362,7 @@ async fn run_child(
         };
         loop {
             tokio::select! {
-                status = child.wait() => return status.into_diagnostic(),
+                status = child.wait() => return status.map_err(jdx_err::Report::from),
                 _ = int.recv() => if !from_terminal() { forward(libc::SIGINT) },
                 _ = term.recv() => forward(libc::SIGTERM),
                 _ = hup.recv() => forward(libc::SIGHUP),
@@ -376,7 +376,7 @@ async fn run_child(
         // Ctrl+C reaches every process on the console; outlive the command.
         loop {
             tokio::select! {
-                status = child.wait() => return status.into_diagnostic(),
+                status = child.wait() => return status.map_err(jdx_err::Report::from),
                 _ = tokio::signal::ctrl_c() => {}
             }
         }

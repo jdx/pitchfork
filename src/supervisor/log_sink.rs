@@ -36,7 +36,6 @@ use crate::log_store::LogStore;
 use crate::shell::HideConsoleWindow;
 use crate::state_file::StateFile;
 use crate::supervisor::SUPERVISOR;
-use miette::IntoDiagnostic;
 use std::collections::HashMap;
 use std::io::PipeReader;
 use tokio::sync::{Mutex, watch};
@@ -427,7 +426,7 @@ async fn newest_entry_id(
             .map(|entries| entries.first().map(|entry| entry.id))
     })
     .await
-    .map_err(|e| miette::miette!("log store check did not run: {e}"))?
+    .map_err(|e| jdx_err::err!("log store check did not run: {e}"))?
 }
 
 /// Holds a sink that has been started but not yet handed to `supervise`, and
@@ -485,7 +484,7 @@ impl SinkPipe {
         watch_for: WatchFor,
         relay_token: u64,
     ) -> Result<(Self, std::io::PipeWriter)> {
-        let (reader, writer) = std::io::pipe().into_diagnostic()?;
+        let (reader, writer) = std::io::pipe()?;
         Ok((
             Self {
                 reader,
@@ -571,7 +570,7 @@ impl SinkPipe {
 
     /// Spawn one sink process reading a duplicate of the retained read end.
     fn spawn(&self, id: &DaemonId) -> Result<tokio::process::Child> {
-        let reader = self.reader.try_clone().into_diagnostic()?;
+        let reader = self.reader.try_clone()?;
         let mut cmd = tokio::process::Command::new(&*crate::env::PITCHFORK_BIN);
         cmd.arg("log-sink")
             .arg("--daemon-id")
@@ -590,7 +589,7 @@ impl SinkPipe {
             .hide_console_window()
             .close_inherited_fds()
             .spawn()
-            .into_diagnostic()
+            .map_err(jdx_err::Report::from)
     }
 }
 

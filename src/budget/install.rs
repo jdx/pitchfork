@@ -5,7 +5,7 @@ use crate::Result;
 use crate::budget::client::Client;
 use crate::budget::config::{Config, Paths};
 use crate::budget::server::SERVICE_ACCOUNT;
-use miette::{Context, IntoDiagnostic, bail};
+use jdx_err::{Context, bail};
 use std::ffi::OsString;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -24,7 +24,7 @@ pub struct Changes {
 impl Changes {
     fn apply(&self, text: &str) -> Result<String> {
         // Edited in place, to keep comments and exceptions for accounts.
-        let mut doc: toml_edit::DocumentMut = text.parse().into_diagnostic()?;
+        let mut doc: toml_edit::DocumentMut = text.parse()?;
         if let Some(cpu) = self.cpu {
             doc["cpu"] = toml_edit::value(cpu);
         }
@@ -133,18 +133,16 @@ pub fn enable(changes: &Changes) -> Result<()> {
     let old = match std::fs::read_to_string(&paths.config) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).into_diagnostic(),
+        Err(e) => return Err(jdx_err::Report::from(e)),
     };
     let new = changes.apply(&old)?;
     // All checked before anything is changed.
-    let config: Config = toml::from_str(&new).into_diagnostic()?;
+    let config: Config = toml::from_str(&new)?;
     config
         .budget()
         .wrap_err("choose what to share with --cpu and --memory")?;
     if let Some(group) = &config.group
-        && nix::unistd::Group::from_name(group)
-            .into_diagnostic()?
-            .is_none()
+        && nix::unistd::Group::from_name(group)?.is_none()
     {
         bail!("there is no group {group}");
     }
@@ -158,11 +156,7 @@ pub fn enable(changes: &Changes) -> Result<()> {
 
     create_account()?;
     let binary = binary();
-    install_file(
-        &binary,
-        &std::fs::read(&*crate::env::PITCHFORK_BIN).into_diagnostic()?,
-        0o755,
-    )?;
+    install_file(&binary, &std::fs::read(&*crate::env::PITCHFORK_BIN)?, 0o755)?;
     if new != old {
         install_file(&paths.config, new.as_bytes(), 0o644)?;
     }
@@ -209,9 +203,7 @@ pub fn disable() -> Result<bool> {
     ] {
         match std::fs::remove_file(&file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e)
-                    .into_diagnostic()
-                    .wrap_err_with(|| format!("cannot remove {}", file.display()));
+                return Err(e).wrap_err_with(|| format!("cannot remove {}", file.display()));
             }
             _ => {}
         }
@@ -249,7 +241,7 @@ fn make_trusted_dir(dir: &Path, trusted: impl Fn(&std::fs::Metadata) -> bool) ->
     let mut left: Vec<OsString> = names(dir).collect();
     let mut links = 0;
     loop {
-        let meta = std::fs::symlink_metadata(&at).into_diagnostic()?;
+        let meta = std::fs::symlink_metadata(&at)?;
         if !meta.is_dir() {
             bail!("{} is not a directory", at.display());
         }
@@ -272,7 +264,7 @@ fn make_trusted_dir(dir: &Path, trusted: impl Fn(&std::fs::Metadata) -> bool) ->
                     if links > 40 {
                         bail!("too many symlinks on the way to {}", dir.display());
                     }
-                    let target = std::fs::read_link(&next).into_diagnostic()?;
+                    let target = std::fs::read_link(&next)?;
                     left.extend(names(&target));
                     if target.is_absolute() {
                         at = PathBuf::from("/");
@@ -283,13 +275,12 @@ fn make_trusted_dir(dir: &Path, trusted: impl Fn(&std::fs::Metadata) -> bool) ->
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(&next).into_diagnostic()?;
-                    std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755))
-                        .into_diagnostic()?;
+                    std::fs::create_dir(&next)?;
+                    std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755))?;
                     at = next;
                     break;
                 }
-                Err(e) => return Err(e).into_diagnostic(),
+                Err(e) => return Err(jdx_err::Report::from(e)),
             }
         }
     }
@@ -302,9 +293,9 @@ fn install_file(path: &Path, content: &[u8], mode: u32) -> Result<()> {
         make_trusted_dir(path.parent().expect("an absolute path"), only_root)?;
         let new = path.with_extension("new");
         let _ = std::fs::remove_file(&new);
-        std::fs::write(&new, content).into_diagnostic()?;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode)).into_diagnostic()?;
-        std::fs::rename(&new, path).into_diagnostic()?;
+        std::fs::write(&new, content)?;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode))?;
+        std::fs::rename(&new, path)?;
         // Where SELinux is in use, a new file needs its label to be run.
         #[cfg(target_os = "linux")]
         let _ = Command::new("restorecon").arg(path).output();
@@ -317,7 +308,6 @@ fn run(program: &str, args: &[&str]) -> Result<()> {
     let output = Command::new(program)
         .args(args)
         .output()
-        .into_diagnostic()
         .wrap_err_with(|| format!("cannot run {program}"))?;
     if !output.status.success() {
         bail!(
@@ -367,7 +357,7 @@ fn stop() -> Result<()> {
 }
 
 fn account_exists() -> Result<bool> {
-    let user = nix::unistd::User::from_name(SERVICE_ACCOUNT).into_diagnostic()?;
+    let user = nix::unistd::User::from_name(SERVICE_ACCOUNT)?;
     Ok(user.is_some())
 }
 
@@ -398,7 +388,7 @@ fn create_account() -> Result<()> {
         return Ok(());
     }
     // Left by an earlier attempt that did not get further.
-    let group = Group::from_name(SERVICE_ACCOUNT).into_diagnostic()?;
+    let group = Group::from_name(SERVICE_ACCOUNT)?;
     let group = group.map(|g| g.gid.as_raw());
     // IDs below 500 are for services, and those from 400 seldom used.
     let id = (400..500)
@@ -407,7 +397,7 @@ fn create_account() -> Result<()> {
             matches!(User::from_uid(Uid::from_raw(*id)), Ok(None))
                 && group.map_or(free, |gid| gid == *id || free)
         })
-        .ok_or_else(|| miette::miette!("there is no free ID for the account {SERVICE_ACCOUNT}"))?
+        .ok_or_else(|| jdx_err::err!("there is no free ID for the account {SERVICE_ACCOUNT}"))?
         .to_string();
     let gid = group.map_or_else(|| id.clone(), |gid| gid.to_string());
     let group = format!("/Groups/{SERVICE_ACCOUNT}");

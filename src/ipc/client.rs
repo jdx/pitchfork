@@ -8,7 +8,7 @@ use crate::{Result, supervisor};
 use exponential_backoff::Backoff;
 use interprocess::local_socket::tokio::Stream as IpcStream;
 use interprocess::local_socket::traits::tokio::Stream;
-use miette::Context;
+use jdx_err::Context;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -89,11 +89,7 @@ impl IpcClient {
                 debug!("Supervisor did not recognize ConnectV2, falling back to legacy Connect");
                 let rsp = client.request(IpcRequest::Connect).await?;
                 if !rsp.is_ok() {
-                    return Err(IpcError::UnexpectedResponse {
-                        expected: "Ok".to_string(),
-                        actual: format!("{rsp:?}"),
-                    }
-                    .into());
+                    return Err(Self::unexpected_response("Ok", &rsp));
                 }
                 if !version_mismatch_already_warned("legacy") {
                     warn!(
@@ -103,11 +99,7 @@ impl IpcClient {
                 }
             }
             _ => {
-                return Err(IpcError::UnexpectedResponse {
-                    expected: "ConnectOk or Error".to_string(),
-                    actual: format!("{rsp:?}"),
-                }
-                .into());
+                return Err(Self::unexpected_response("ConnectOk or Error", &rsp));
             }
         }
         debug!("Connected to IPC main");
@@ -186,50 +178,46 @@ impl IpcClient {
                             tokio::time::sleep(duration).await;
                             continue;
                         } else {
-                            return Err(IpcError::ConnectionFailed {
+                            return Err(jdx_err::Report::diagnostic(IpcError::ConnectionFailed {
                                 attempts: connect_attempts,
                                 source: Some(err),
                                 help: connection_help(),
-                            }
-                            .into());
+                            }));
                         }
                     }
                 }
             }
-            Err(IpcError::ConnectionFailed {
+            Err(jdx_err::Report::diagnostic(IpcError::ConnectionFailed {
                 attempts: connect_attempts,
                 source: None,
                 help: connection_help(),
-            }
-            .into())
+            }))
         })
         .await
         .unwrap_or_else(|_| {
-            Err(IpcError::ConnectionFailed {
+            Err(jdx_err::Report::diagnostic(IpcError::ConnectionFailed {
                 attempts: connect_attempts,
                 source: None,
                 help: format!(
                     "connection timed out after {connect_timeout:?}; {}",
                     connection_help()
                 ),
-            }
-            .into())
+            }))
         })
     }
 
     pub async fn send(&self, msg: IpcRequest) -> Result<()> {
         let mut msg = serialize(&msg)?;
         if msg.contains(&0) {
-            return Err(IpcError::InvalidMessage {
+            return Err(jdx_err::Report::diagnostic(IpcError::InvalidMessage {
                 reason: "message contains null byte".to_string(),
-            }
-            .into());
+            }));
         }
         msg.push(0);
         let mut send = self.send.lock().await;
         send.write_all(&msg)
             .await
-            .map_err(|e| IpcError::SendFailed { source: e })?;
+            .map_err(|e| jdx_err::Report::diagnostic(IpcError::SendFailed { source: e }))?;
         Ok(())
     }
 
@@ -242,10 +230,9 @@ impl IpcClient {
             Some(timeout) => match tokio::time::timeout(timeout, read).await {
                 Ok(result) => result,
                 Err(_) => {
-                    return Err(IpcError::Timeout {
+                    return Err(jdx_err::Report::diagnostic(IpcError::Timeout {
                         seconds: timeout.as_secs(),
-                    }
-                    .into());
+                    }));
                 }
             },
             None => read.await,
@@ -253,11 +240,13 @@ impl IpcClient {
         match result {
             Ok(_) => {}
             Err(err) => {
-                return Err(IpcError::ReadFailed { source: err }.into());
+                return Err(jdx_err::Report::diagnostic(IpcError::ReadFailed {
+                    source: err,
+                }));
             }
         }
         if bytes.is_empty() {
-            return Err(IpcError::ConnectionClosed.into());
+            return Err(jdx_err::Report::diagnostic(IpcError::ConnectionClosed));
         }
         deserialize(&bytes).wrap_err("failed to deserialize IPC response")
     }
@@ -267,11 +256,11 @@ impl IpcClient {
             .await
     }
 
-    pub(crate) fn unexpected_response(expected: &str, actual: &IpcResponse) -> IpcError {
-        IpcError::UnexpectedResponse {
+    pub(crate) fn unexpected_response(expected: &str, actual: &IpcResponse) -> jdx_err::Report {
+        jdx_err::Report::diagnostic(IpcError::UnexpectedResponse {
             expected: expected.to_string(),
             actual: format!("{actual:?}"),
-        }
+        })
     }
 
     pub(crate) async fn request_with_timeout(
@@ -317,8 +306,8 @@ impl IpcClient {
                 info!("Daemon {id_str} already enabled");
                 Ok(false)
             }
-            IpcResponse::Error(error) => Err(miette::miette!(error)),
-            rsp => Err(Self::unexpected_response("Yes or No", &rsp).into()),
+            IpcResponse::Error(error) => Err(jdx_err::err!(error)),
+            rsp => Err(Self::unexpected_response("Yes or No", &rsp)),
         }
     }
 
@@ -334,8 +323,8 @@ impl IpcClient {
                 info!("Daemon {id_str} already disabled");
                 Ok(false)
             }
-            IpcResponse::Error(error) => Err(miette::miette!(error)),
-            rsp => Err(Self::unexpected_response("Yes or No", &rsp).into()),
+            IpcResponse::Error(error) => Err(jdx_err::err!(error)),
+            rsp => Err(Self::unexpected_response("Yes or No", &rsp)),
         }
     }
 
@@ -457,7 +446,10 @@ impl IpcClient {
                     opts.id, attempts, start_port
                 )),
             }),
-            rsp => Err(Self::unexpected_response("DaemonStart or DaemonReady", &rsp).into()),
+            rsp => Err(Self::unexpected_response(
+                "DaemonStart or DaemonReady",
+                &rsp,
+            )),
         }
     }
 
@@ -478,7 +470,7 @@ impl IpcClient {
                 Ok(Some(std::time::Duration::from_millis(budget_ms)))
             }
             IpcResponse::Error(_) => Ok(None),
-            rsp => Err(Self::unexpected_response("ShuttingDown", &rsp).into()),
+            rsp => Err(Self::unexpected_response("ShuttingDown", &rsp)),
         }
     }
 
@@ -486,7 +478,7 @@ impl IpcClient {
         let rsp = self.request(IpcRequest::GetActiveDaemons).await?;
         match rsp {
             IpcResponse::ActiveDaemons(daemons) => Ok(daemons),
-            rsp => Err(Self::unexpected_response("ActiveDaemons", &rsp).into()),
+            rsp => Err(Self::unexpected_response("ActiveDaemons", &rsp)),
         }
     }
 
@@ -511,9 +503,9 @@ impl IpcClient {
                     Ok(records_of(&state, &ids))
                 })
                 .await
-                .map_err(|e| miette::miette!("reading the state file panicked: {e}"))?
+                .map_err(|e| jdx_err::err!("reading the state file panicked: {e}"))?
             }
-            rsp => Err(Self::unexpected_response("Daemons", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Daemons", &rsp)),
         }
     }
 
@@ -528,7 +520,7 @@ impl IpcClient {
             IpcResponse::Ok => {
                 trace!("updated shell dir for pid {shell_pid} to {}", dir.display());
             }
-            rsp => return Err(Self::unexpected_response("Ok", &rsp).into()),
+            rsp => return Err(Self::unexpected_response("Ok", &rsp)),
         }
         Ok(())
     }
@@ -557,7 +549,7 @@ impl IpcClient {
             .await?;
         match rsp {
             IpcResponse::Ok => Ok(()),
-            rsp => Err(Self::unexpected_response("Ok", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Ok", &rsp)),
         }
     }
 
@@ -573,7 +565,7 @@ impl IpcClient {
             .await?;
         match rsp {
             IpcResponse::Ok => Ok(()),
-            rsp => Err(Self::unexpected_response("Ok", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Ok", &rsp)),
         }
     }
 
@@ -583,7 +575,7 @@ impl IpcClient {
             IpcResponse::Ok => {
                 info!("Cleaned up stopped/failed daemons");
             }
-            rsp => return Err(Self::unexpected_response("Ok", &rsp).into()),
+            rsp => return Err(Self::unexpected_response("Ok", &rsp)),
         }
         Ok(())
     }
@@ -603,7 +595,7 @@ impl IpcClient {
             .await?;
         match rsp {
             IpcResponse::Cleaned { count } => Ok(count),
-            rsp => Err(Self::unexpected_response("Cleaned", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Cleaned", &rsp)),
         }
     }
 
@@ -628,7 +620,7 @@ impl IpcClient {
                 debug!("supervisor predates idle shutdown; nothing to claim: {e}");
                 Ok(())
             }
-            rsp => Err(Self::unexpected_response("Ok", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Ok", &rsp)),
         }
     }
 
@@ -636,7 +628,7 @@ impl IpcClient {
         let rsp = self.request(IpcRequest::GetDisabledDaemons).await?;
         match rsp {
             IpcResponse::DisabledDaemons(daemons) => Ok(daemons),
-            rsp => Err(Self::unexpected_response("DisabledDaemons", &rsp).into()),
+            rsp => Err(Self::unexpected_response("DisabledDaemons", &rsp)),
         }
     }
 
@@ -644,7 +636,7 @@ impl IpcClient {
         let rsp = self.request(IpcRequest::GetNotifications).await?;
         match rsp {
             IpcResponse::Notifications(notifications) => Ok(notifications),
-            rsp => Err(Self::unexpected_response("Notifications", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Notifications", &rsp)),
         }
     }
 
@@ -662,7 +654,7 @@ impl IpcClient {
                 info!("mDNS sync skipped: {e}");
                 Ok(())
             }
-            rsp => Err(Self::unexpected_response("MdnsSynced", &rsp).into()),
+            rsp => Err(Self::unexpected_response("MdnsSynced", &rsp)),
         }
     }
 
@@ -678,7 +670,7 @@ impl IpcClient {
                 debug!("config reload skipped: {e}");
                 Ok(())
             }
-            Ok(rsp) => Err(Self::unexpected_response("ConfigReloaded", &rsp).into()),
+            Ok(rsp) => Err(Self::unexpected_response("ConfigReloaded", &rsp)),
             Err(err) => {
                 debug!("config reload skipped: {err:?}");
                 Ok(())
@@ -699,7 +691,7 @@ impl IpcClient {
                 trace!("entered project session pid {pid} in {}", dir.display());
                 Ok(())
             }
-            rsp => Err(Self::unexpected_response("Ok", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Ok", &rsp)),
         }
     }
 
@@ -716,7 +708,7 @@ impl IpcClient {
                 trace!("left project session pid {pid} in {}", dir.display());
                 Ok(())
             }
-            rsp => Err(Self::unexpected_response("Ok", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Ok", &rsp)),
         }
     }
 
@@ -725,7 +717,7 @@ impl IpcClient {
         let rsp = self.request(IpcRequest::GetProjectSessions).await?;
         match rsp {
             IpcResponse::ProjectSessions(sessions) => Ok(sessions),
-            rsp => Err(Self::unexpected_response("ProjectSessions", &rsp).into()),
+            rsp => Err(Self::unexpected_response("ProjectSessions", &rsp)),
         }
     }
 
@@ -752,10 +744,10 @@ impl IpcClient {
         match rsp {
             IpcResponse::ResourcesGranted { lease } => Ok((lease, None)),
             IpcResponse::ResourcesQueued { lease, ahead } => Ok((lease, Some(ahead))),
-            IpcResponse::Error(e) => Err(miette::miette!(
+            IpcResponse::Error(e) => Err(jdx_err::err!(
                 "{e}\nThe supervisor may predate resource reservations; restart it with `pitchfork supervisor start --force`."
             )),
-            rsp => Err(Self::unexpected_response("ResourcesGranted", &rsp).into()),
+            rsp => Err(Self::unexpected_response("ResourcesGranted", &rsp)),
         }
     }
 
@@ -763,7 +755,7 @@ impl IpcClient {
     pub async fn release_resources(&self, lease: u64) -> Result<()> {
         match self.request(IpcRequest::ReleaseResources { lease }).await? {
             IpcResponse::Ok => Ok(()),
-            rsp => Err(Self::unexpected_response("Ok", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Ok", &rsp)),
         }
     }
 
@@ -771,10 +763,10 @@ impl IpcClient {
     pub async fn get_resources(&self) -> Result<crate::resources::ResourceSnapshot> {
         match self.request(IpcRequest::GetResources).await? {
             IpcResponse::Resources(snapshot) => Ok(snapshot),
-            IpcResponse::Error(e) => Err(miette::miette!(
+            IpcResponse::Error(e) => Err(jdx_err::err!(
                 "{e}\nThe supervisor may predate resource reservations; restart it with `pitchfork supervisor start --force`."
             )),
-            rsp => Err(Self::unexpected_response("Resources", &rsp).into()),
+            rsp => Err(Self::unexpected_response("Resources", &rsp)),
         }
     }
 
@@ -792,7 +784,7 @@ impl IpcClient {
                 debug!("web url lookup skipped: {e}");
                 Ok(None)
             }
-            rsp => Err(Self::unexpected_response("WebUrl", &rsp).into()),
+            rsp => Err(Self::unexpected_response("WebUrl", &rsp)),
         }
     }
 
@@ -836,17 +828,17 @@ impl IpcClient {
             }
             IpcResponse::DaemonStopFailed { error } => {
                 error!("Failed to stop daemon {id_str}: {error}");
-                Err(crate::error::DaemonError::StopFailed {
-                    id: id_str.clone(),
-                    error,
-                }
-                .into())
+                Err(jdx_err::Report::diagnostic(
+                    crate::error::DaemonError::StopFailed {
+                        id: id_str.clone(),
+                        error,
+                    },
+                ))
             }
             rsp => Err(Self::unexpected_response(
                 "Ok, DaemonNotRunning, DaemonNotFound, DaemonWasNotRunning, or DaemonStopFailed",
                 &rsp,
-            )
-            .into()),
+            )),
         }
     }
 }

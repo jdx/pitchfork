@@ -15,7 +15,7 @@ use crate::pitchfork_toml::{
 };
 use crate::state_file::StateFile;
 use crate::{Result, env, extra_configs};
-use miette::{IntoDiagnostic, WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -95,23 +95,23 @@ impl TrustStore {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => {
-                return Err(FileError::ReadError {
+                return Err(jdx_err::Report::diagnostic(FileError::ReadError {
                     path: path.to_path_buf(),
                     source,
-                }
-                .into());
+                }));
             }
         };
         toml::from_str(&raw)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to parse {}", path.display()))
             .map(Some)
     }
 
     fn write(&self, path: &Path) -> Result<()> {
-        let raw = toml::to_string(self).map_err(|source| FileError::SerializeError {
-            path: path.to_path_buf(),
-            source,
+        let raw = toml::to_string(self).map_err(|source| {
+            jdx_err::Report::diagnostic(FileError::SerializeError {
+                path: path.to_path_buf(),
+                source,
+            })
         })?;
         StateFile::write_raw(path, &raw)?;
         // Under sudo the state directory belongs to the invoking user, who has
@@ -135,7 +135,6 @@ impl TrustStore {
 
 fn lock(path: &Path) -> Result<Option<xx::fslock::LockFile>> {
     xx::fslock::get(path, false)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to acquire lock on {}", path.display()))
 }
 

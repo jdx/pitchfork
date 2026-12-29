@@ -8,7 +8,7 @@ use crate::pitchfork_toml::{
 };
 use crate::settings::settings;
 use indexmap::IndexMap;
-use miette::{IntoDiagnostic, bail};
+use jdx_err::bail;
 use std::path::PathBuf;
 
 /// Add a new daemon to pitchfork.toml
@@ -152,13 +152,12 @@ impl Add {
             let config_path_clone = config_path.clone();
             let result =
                 tokio::task::spawn_blocking(move || PitchforkToml::read(&config_path_clone))
-                    .await
-                    .into_diagnostic()?;
-            result.map_err(|e| miette::miette!("{e}"))?
+                    .await?;
+            result.map_err(|e| jdx_err::err!("{e}"))?
         } else {
             if let Some(parent) = config_path.parent() {
                 tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                    miette::miette!(
+                    jdx_err::err!(
                         "Failed to create config directory {}: {e}",
                         parent.display()
                     )
@@ -303,9 +302,8 @@ impl Add {
             PitchforkToml::validate_aliases_after_save(&project_dir, &pt)?;
             pt.write()
         })
-        .await
-        .into_diagnostic()?
-        .map_err(|e| miette::miette!("{e}"))?;
+        .await?
+        .map_err(|e| jdx_err::err!("{e}"))?;
         let path_display = config_path.display();
         println!("added {daemon_id} to {path_display}");
         Ok(())

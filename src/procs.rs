@@ -2,7 +2,6 @@ use crate::Result;
 use crate::settings::settings;
 #[cfg(windows)]
 use crate::shell::HideConsoleWindow;
-use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -206,8 +205,7 @@ impl Procs {
         tokio::task::spawn_blocking(move || {
             PROCS.kill_process_group(pid, stop_signal, stop_timeout, None)
         })
-        .await
-        .into_diagnostic()?
+        .await?
     }
 
     /// Kill a process group only while its leader still has `expected_start_time`.
@@ -235,8 +233,7 @@ impl Procs {
         tokio::task::spawn_blocking(move || {
             PROCS.kill_process_group(pid, stop_signal, stop_timeout, Some(expected_start_time))
         })
-        .await
-        .into_diagnostic()?
+        .await?
     }
 
     /// Kill a single process only if it is still the generation identified by
@@ -274,8 +271,7 @@ impl Procs {
         tokio::task::spawn_blocking(move || {
             PROCS.kill_if_start_time_matches(pid, expected_start_time, stop_signal, stop_timeout)
         })
-        .await
-        .into_diagnostic()?
+        .await?
     }
 
     #[cfg(target_os = "linux")]
@@ -293,7 +289,7 @@ impl Procs {
                 return Ok(false);
             }
             Err(err) => {
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "cannot securely identify process {pid}: {err}"
                 ));
             }
@@ -390,7 +386,7 @@ impl Procs {
                 );
                 Ok(false)
             }
-            None if self.is_running(pid) => Err(miette::miette!(
+            None if self.is_running(pid) => Err(jdx_err::err!(
                 "cannot verify the identity of pid {pid}: its start time is unreadable; not signalling it"
             )),
             None => {
@@ -465,7 +461,7 @@ impl Procs {
                 return Ok(false);
             }
             if err.raw_os_error() == Some(libc::EPERM) {
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "failed to send {signal_name} to process group {pgid}: permission denied"
                 ));
             }
@@ -530,7 +526,7 @@ impl Procs {
         }
         // Report failure so callers do not mark the daemon Stopped (and start
         // a replacement) while a member is still alive.
-        Err(miette::miette!(
+        Err(jdx_err::err!(
             "process group {pgid} still has members after SIGKILL \
              (possibly stuck in uninterruptible sleep)"
         ))
@@ -644,7 +640,7 @@ impl Procs {
                 Ok(added) => added,
                 Err(err) => {
                     let _ = signal_pidfds(&members, libc::SIGCONT, "SIGCONT");
-                    return Err(miette::miette!(
+                    return Err(jdx_err::err!(
                         "failed to scan pinned process group {pid}: {err}"
                     ));
                 }
@@ -773,7 +769,7 @@ impl Procs {
                     debug!("process {pid} exited after Ctrl+C");
                     // Whatever it started and left running goes with it.
                     if job.as_ref().is_some_and(job_outlives_termination) {
-                        return Err(miette::miette!(
+                        return Err(jdx_err::err!(
                             "process {pid} exited after Ctrl+C, but processes it started may \
                              still be running: its job was not terminated and emptied within {}s",
                             JOB_EXIT_WAIT.as_secs()
@@ -821,14 +817,14 @@ impl Procs {
             // the exit and fire on_stop/on_exit hooks.
             std::thread::sleep(std::time::Duration::from_millis(200));
             if !taskkill_succeeded && self.is_running(pid) {
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "taskkill failed and process {pid} is still running"
                 ));
             }
             // A process still exiting can hold a port the next start needs,
             // so the stop is not reported as done while one remains.
             if job_outlived {
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "processes of daemon {pid} may still be running: its job was not \
                      terminated and emptied within {}s",
                     JOB_EXIT_WAIT.as_secs()
@@ -862,11 +858,11 @@ impl Procs {
                     return Ok(false);
                 }
                 if err.raw_os_error() == Some(libc::EPERM) {
-                    return Err(miette::miette!(
+                    return Err(jdx_err::err!(
                         "failed to send {signal_name} to process {pid}: permission denied"
                     ));
                 }
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "failed to send {signal_name} to process {pid}: {err}"
                 ));
             }
@@ -1441,7 +1437,7 @@ fn signal_pidfds(members: &[(u32, OwnedFd)], signal: i32, signal_name: &str) -> 
             if err.raw_os_error() == Some(libc::ESRCH) {
                 continue;
             }
-            return Err(miette::miette!(
+            return Err(jdx_err::err!(
                 "failed to send {signal_name} to pinned process {pid}: {err}"
             ));
         }
@@ -1460,7 +1456,7 @@ fn stop_pidfds(members: &[(u32, OwnedFd)]) -> Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    Err(miette::miette!(
+    Err(jdx_err::err!(
         "timed out while freezing orphan process group"
     ))
 }

@@ -8,7 +8,7 @@ use crate::state_file::StateFile;
 use crate::tui::theme::ThemeDef;
 use crate::{Result, env};
 use indexmap::IndexMap;
-use miette::Context;
+use jdx_err::Context;
 use once_cell::sync::Lazy;
 use schemars::JsonSchema;
 use std::collections::{HashMap, HashSet};
@@ -262,18 +262,18 @@ pub fn expand_group(groups: &IndexMap<String, GroupEntry>, name: &str) -> Result
         let Some(group) = groups.get(name) else {
             let suggestion = find_similar_daemon(name, groups.keys().map(|s| s.as_str()));
             return Err(match path.last() {
-                Some(parent) => miette::miette!(
+                Some(parent) => jdx_err::err!(
                     "group '{parent}' includes undefined group '{name}'{}",
                     suggestion.map(|s| format!(", {s}")).unwrap_or_default()
                 ),
-                None => miette::miette!(
+                None => jdx_err::err!(
                     "group '{name}' not found in configuration{}",
                     suggestion.map(|s| format!(", {s}")).unwrap_or_default()
                 ),
             });
         };
         if path.iter().any(|p| p == name) {
-            return Err(miette::miette!(
+            return Err(jdx_err::err!(
                 "group include cycle: {} -> {name}",
                 path.join(" -> ")
             ));
@@ -739,12 +739,13 @@ fn daemon_from_raw(
     let id = match DaemonId::try_new(namespace, &short_name) {
         Ok(id) => id,
         Err(e) => {
-            return Err(ConfigParseError::InvalidDaemonName {
-                name: short_name,
-                path: path.to_path_buf(),
-                reason: e.to_string(),
-            }
-            .into());
+            return Err(jdx_err::Report::diagnostic(
+                ConfigParseError::InvalidDaemonName {
+                    name: short_name,
+                    path: path.to_path_buf(),
+                    reason: e.to_string(),
+                },
+            ));
         }
     };
 
@@ -755,11 +756,13 @@ fn daemon_from_raw(
             DependencyRaw::Id(id) => (id, None),
             DependencyRaw::Named { id, alias } => (id, Some(alias)),
         };
-        let invalid = |dependency: String, reason: String| ConfigParseError::InvalidDependency {
-            daemon: short_name.clone(),
-            dependency,
-            path: path.to_path_buf(),
-            reason,
+        let invalid = |dependency: String, reason: String| {
+            jdx_err::Report::diagnostic(ConfigParseError::InvalidDependency {
+                daemon: short_name.clone(),
+                dependency,
+                path: path.to_path_buf(),
+                reason,
+            })
         };
         let parsed = if dep.contains('/') {
             DaemonId::parse(&dep)
@@ -768,7 +771,7 @@ fn daemon_from_raw(
         };
         let dep_id = match parsed {
             Ok(id) => id,
-            Err(e) => return Err(invalid(dep, e.to_string()).into()),
+            Err(e) => return Err(invalid(dep, e.to_string())),
         };
         if let Some(alias) = alias {
             if alias.is_empty()
@@ -777,20 +780,18 @@ fn daemon_from_raw(
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             {
                 return Err(invalid(
-                        dep,
-                        format!(
-                            "`as` name {alias:?} must be non-empty and use only letters, digits, '_' or '-'"
-                        ),
-                    )
-                    .into());
+                    dep,
+                    format!(
+                        "`as` name {alias:?} must be non-empty and use only letters, digits, '_' or '-'"
+                    ),
+                ));
             }
             if let Some(existing) = depends_as.get(&alias) {
                 if *existing != dep_id {
                     return Err(invalid(
                         dep,
                         format!("`as` name {alias:?} is already used for dependency {existing}"),
-                    )
-                    .into());
+                    ));
                 }
             } else if daemon_names.contains(&alias)
                 && !(dep_id.namespace() == namespace && dep_id.name() == alias)
@@ -800,8 +801,7 @@ fn daemon_from_raw(
                     format!(
                         "`as` name {alias:?} clashes with the daemon {alias:?} in this namespace"
                     ),
-                )
-                .into());
+                ));
             }
             depends_as.insert(alias, dep_id.clone());
         }
@@ -872,12 +872,13 @@ fn daemon_from_raw(
         ("proxy_port", raw_daemon.proxy_port),
     ] {
         if value == Some(0) {
-            return Err(ConfigParseError::ProxyPortZero {
-                daemon: short_name.clone(),
-                key,
-                path: path.to_path_buf(),
-            }
-            .into());
+            return Err(jdx_err::Report::diagnostic(
+                ConfigParseError::ProxyPortZero {
+                    daemon: short_name.clone(),
+                    key,
+                    path: path.to_path_buf(),
+                },
+            ));
         }
     }
 
@@ -886,13 +887,14 @@ fn daemon_from_raw(
     if let Some(port_want) = proxy_tls_port {
         let declared = port.as_ref().map(|p| p.expect.clone()).unwrap_or_default();
         if !declared.contains(&port_want) {
-            return Err(ConfigParseError::ProxyPortNotDeclared {
-                daemon: short_name.clone(),
-                port: port_want,
-                declared,
-                path: path.to_path_buf(),
-            }
-            .into());
+            return Err(jdx_err::Report::diagnostic(
+                ConfigParseError::ProxyPortNotDeclared {
+                    daemon: short_name.clone(),
+                    port: port_want,
+                    declared,
+                    path: path.to_path_buf(),
+                },
+            ));
         }
     }
 
@@ -905,32 +907,35 @@ fn daemon_from_raw(
             .as_ref()
             .is_none_or(|p| p.expect.iter().all(|&port| port == 0))
     {
-        return Err(ConfigParseError::PassthroughWithoutPort {
-            daemon: short_name.clone(),
-            path: path.to_path_buf(),
-        }
-        .into());
+        return Err(jdx_err::Report::diagnostic(
+            ConfigParseError::PassthroughWithoutPort {
+                daemon: short_name.clone(),
+                path: path.to_path_buf(),
+            },
+        ));
     }
 
     if let Some(proxy_path) = &raw_daemon.proxy_path {
         if let Some(reason) = proxy_path_problem(proxy_path) {
-            return Err(ConfigParseError::InvalidProxyPath {
-                daemon: short_name.clone(),
-                proxy_path: proxy_path.clone(),
-                reason,
-                path: path.to_path_buf(),
-            }
-            .into());
+            return Err(jdx_err::Report::diagnostic(
+                ConfigParseError::InvalidProxyPath {
+                    daemon: short_name.clone(),
+                    proxy_path: proxy_path.clone(),
+                    reason,
+                    path: path.to_path_buf(),
+                },
+            ));
         }
         if raw_daemon
             .proxy_tls
             .is_some_and(ProxyTlsMode::is_passthrough)
         {
-            return Err(ConfigParseError::ProxyPathWithPassthrough {
-                daemon: short_name.clone(),
-                path: path.to_path_buf(),
-            }
-            .into());
+            return Err(jdx_err::Report::diagnostic(
+                ConfigParseError::ProxyPathWithPassthrough {
+                    daemon: short_name.clone(),
+                    path: path.to_path_buf(),
+                },
+            ));
         }
     } else if raw_daemon.proxy_strip_prefix == Some(true) {
         warn!("daemon {short_name}: proxy_strip_prefix has no effect without proxy_path");
@@ -950,20 +955,22 @@ fn daemon_from_raw(
     if let RunCommand::Argv(argv) = &raw_daemon.run {
         match argv.first().map(String::as_str) {
             None => {
-                return Err(ConfigParseError::EmptyRunArgv {
-                    daemon: short_name.clone(),
-                    path: path.to_path_buf(),
-                }
-                .into());
+                return Err(jdx_err::Report::diagnostic(
+                    ConfigParseError::EmptyRunArgv {
+                        daemon: short_name.clone(),
+                        path: path.to_path_buf(),
+                    },
+                ));
             }
             // Almost certainly a shell command line carried over: in
             // an array it would look for a program called `exec`.
             Some("exec") => {
-                return Err(ConfigParseError::ExecInRunArgv {
-                    daemon: short_name.clone(),
-                    path: path.to_path_buf(),
-                }
-                .into());
+                return Err(jdx_err::Report::diagnostic(
+                    ConfigParseError::ExecInRunArgv {
+                        daemon: short_name.clone(),
+                        path: path.to_path_buf(),
+                    },
+                ));
             }
             Some(_) => {}
         }
@@ -974,18 +981,20 @@ fn daemon_from_raw(
             // An empty program would fail every probe, and with no
             // timeout the start would wait for readiness forever.
             None | Some("") => {
-                return Err(ConfigParseError::EmptyReadyCmdArgv {
-                    daemon: short_name.clone(),
-                    path: path.to_path_buf(),
-                }
-                .into());
+                return Err(jdx_err::Report::diagnostic(
+                    ConfigParseError::EmptyReadyCmdArgv {
+                        daemon: short_name.clone(),
+                        path: path.to_path_buf(),
+                    },
+                ));
             }
             Some("exec") => {
-                return Err(ConfigParseError::ExecInReadyCmdArgv {
-                    daemon: short_name.clone(),
-                    path: path.to_path_buf(),
-                }
-                .into());
+                return Err(jdx_err::Report::diagnostic(
+                    ConfigParseError::ExecInReadyCmdArgv {
+                        daemon: short_name.clone(),
+                        path: path.to_path_buf(),
+                    },
+                ));
             }
             Some(_) => {}
         }
@@ -996,18 +1005,20 @@ fn daemon_from_raw(
             // An empty program would fail every probe, and the daemon
             // would be killed once its health check retries ran out.
             None | Some("") => {
-                return Err(ConfigParseError::EmptyHealthCmdArgv {
-                    daemon: short_name.clone(),
-                    path: path.to_path_buf(),
-                }
-                .into());
+                return Err(jdx_err::Report::diagnostic(
+                    ConfigParseError::EmptyHealthCmdArgv {
+                        daemon: short_name.clone(),
+                        path: path.to_path_buf(),
+                    },
+                ));
             }
             Some("exec") => {
-                return Err(ConfigParseError::ExecInHealthCmdArgv {
-                    daemon: short_name.clone(),
-                    path: path.to_path_buf(),
-                }
-                .into());
+                return Err(jdx_err::Report::diagnostic(
+                    ConfigParseError::ExecInHealthCmdArgv {
+                        daemon: short_name.clone(),
+                        path: path.to_path_buf(),
+                    },
+                ));
             }
             Some(_) => {}
         }
@@ -1066,12 +1077,13 @@ fn daemon_from_raw(
     if daemon.is_oneshot() {
         let conflicts = daemon.oneshot_conflicts();
         if !conflicts.is_empty() {
-            return Err(ConfigParseError::OneshotConflict {
-                daemon: short_name.clone(),
-                path: path.to_path_buf(),
-                conflicts: conflicts.into_iter().map(str::to_string).collect(),
-            }
-            .into());
+            return Err(jdx_err::Report::diagnostic(
+                ConfigParseError::OneshotConflict {
+                    daemon: short_name.clone(),
+                    path: path.to_path_buf(),
+                    conflicts: conflicts.into_iter().map(str::to_string).collect(),
+                },
+            ));
         }
     }
     Ok((id, daemon))
@@ -1203,20 +1215,26 @@ pub(crate) fn is_dot_config_pitchfork(path: &Path) -> bool {
 fn parse_string_key(path: &Path, content: &str, key: &str) -> Result<Option<String>> {
     use toml::Value;
 
-    let doc: Value = toml::from_str(content)
-        .map_err(|e| ConfigParseError::from_toml_error(path, content.to_string(), e))?;
+    let doc: Value = toml::from_str(content).map_err(|e| {
+        jdx_err::Report::diagnostic(ConfigParseError::from_toml_error(
+            path,
+            content.to_string(),
+            e,
+        ))
+    })?;
     let Some(value) = doc.get(key) else {
         return Ok(None);
     };
 
     match value {
         Value::String(s) => Ok(Some(s.clone())),
-        _ => Err(ConfigParseError::InvalidNamespace {
-            path: path.to_path_buf(),
-            namespace: value.to_string(),
-            reason: format!("top-level '{key}' must be a string"),
-        }
-        .into()),
+        _ => Err(jdx_err::Report::diagnostic(
+            ConfigParseError::InvalidNamespace {
+                path: path.to_path_buf(),
+                namespace: value.to_string(),
+                reason: format!("top-level '{key}' must be a string"),
+            },
+        )),
     }
 }
 
@@ -1224,9 +1242,11 @@ fn read_string_key(path: &Path, key: &str) -> Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
-    let content = std::fs::read_to_string(path).map_err(|e| FileError::ReadError {
-        path: path.to_path_buf(),
-        source: e,
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        jdx_err::Report::diagnostic(FileError::ReadError {
+            path: path.to_path_buf(),
+            source: e,
+        })
     })?;
     parse_string_key(path, &content, key)
 }
@@ -1288,16 +1308,17 @@ fn directory_namespace_override(
         if let Some((selected_namespace, selected_path)) = &selected
             && selected_namespace != &namespace
         {
-            return Err(ConfigParseError::InvalidNamespace {
-                path: candidate,
-                namespace,
-                reason: format!(
-                    "namespace does not match directory-level namespace '{}' declared in {}",
-                    selected_namespace,
-                    selected_path.display()
-                ),
-            }
-            .into());
+            return Err(jdx_err::Report::diagnostic(
+                ConfigParseError::InvalidNamespace {
+                    path: candidate,
+                    namespace,
+                    reason: format!(
+                        "namespace does not match directory-level namespace '{}' declared in {}",
+                        selected_namespace,
+                        selected_path.display()
+                    ),
+                },
+            ));
         }
         selected = Some((namespace, candidate));
     }
@@ -1306,12 +1327,13 @@ fn directory_namespace_override(
 
 fn validate_namespace(path: &Path, namespace: &str) -> Result<String> {
     if let Err(e) = DaemonId::try_new(namespace, "probe") {
-        return Err(ConfigParseError::InvalidNamespace {
-            path: path.to_path_buf(),
-            namespace: namespace.to_string(),
-            reason: e.to_string(),
-        }
-        .into());
+        return Err(jdx_err::Report::diagnostic(
+            ConfigParseError::InvalidNamespace {
+                path: path.to_path_buf(),
+                namespace: namespace.to_string(),
+                reason: e.to_string(),
+            },
+        ));
     }
     Ok(namespace.to_string())
 }
@@ -1349,23 +1371,24 @@ fn derived_namespace_for_dir(
         }));
     };
     let rendered = crate::template::render_worktree_namespace(&template, &root).map_err(|e| {
-        ConfigParseError::InvalidNamespace {
+        jdx_err::Report::diagnostic(ConfigParseError::InvalidNamespace {
             path: source.clone(),
             namespace: template.clone(),
             reason: format!("cannot render worktree_namespace: {e}"),
-        }
+        })
     })?;
     // The rule must stand on its own: cleaning up `----web` would give `web`,
     // the same namespace in every worktree.
     let Some(rule) = sanitize_derived_namespace(&rendered)
         .filter(|rule| DaemonId::try_new(rule, "probe").is_ok())
     else {
-        return Err(ConfigParseError::InvalidNamespace {
-            path: source,
-            namespace: rendered,
-            reason: "worktree_namespace rendered no usable namespace".to_string(),
-        }
-        .into());
+        return Err(jdx_err::Report::diagnostic(
+            ConfigParseError::InvalidNamespace {
+                path: source,
+                namespace: rendered,
+                reason: "worktree_namespace rendered no usable namespace".to_string(),
+            },
+        ));
     };
     Ok(Some(if is_root {
         rule
@@ -1504,9 +1527,9 @@ fn derive_namespace_from_dir(path: &Path, content: Option<&str>) -> Result<Strin
     }
     let dir = dir_for_namespace
         .as_deref()
-        .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("cannot derive namespace from path '{}'", path.display()))?;
     let raw_namespace = derived_namespace_for_dir(path, dir, content)?
-        .ok_or_else(|| miette::miette!("cannot derive namespace from path '{}'", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("cannot derive namespace from path '{}'", path.display()))?;
     if let Some(namespace) = sanitize_derived_namespace(&raw_namespace)
         && DaemonId::try_new(&namespace, "probe").is_ok()
     {
@@ -1514,14 +1537,13 @@ fn derive_namespace_from_dir(path: &Path, content: Option<&str>) -> Result<Strin
     }
 
     validate_namespace(path, &raw_namespace).map_err(|e| {
-        ConfigParseError::InvalidNamespace {
+        jdx_err::Report::diagnostic(ConfigParseError::InvalidNamespace {
             path: path.to_path_buf(),
             namespace: raw_namespace,
             reason: format!(
                 "{e}. Set a valid top-level namespace, e.g. namespace = \"my-project\""
             ),
-        }
-        .into()
+        })
     })
 }
 
@@ -1534,12 +1556,13 @@ fn namespace_from_path_with_override(
         if let Some(ns) = explicit
             && ns != "global"
         {
-            return Err(ConfigParseError::InvalidNamespace {
-                path: path.to_path_buf(),
-                namespace: ns.to_string(),
-                reason: "global config files must use namespace 'global'".to_string(),
-            }
-            .into());
+            return Err(jdx_err::Report::diagnostic(
+                ConfigParseError::InvalidNamespace {
+                    path: path.to_path_buf(),
+                    namespace: ns.to_string(),
+                    reason: "global config files must use namespace 'global'".to_string(),
+                },
+            ));
         }
         return Ok("global".to_string());
     }
@@ -1731,7 +1754,7 @@ impl PitchforkToml {
                         let mut candidates: Vec<String> =
                             matches.iter().map(|id| id.qualified()).collect();
                         candidates.sort();
-                        return Err(miette::miette!(
+                        return Err(jdx_err::err!(
                             "slug '{}' maps to daemon '{}' which matches multiple daemons: {}",
                             user_id,
                             daemon_name,
@@ -1760,7 +1783,7 @@ impl PitchforkToml {
                     let mut candidates: Vec<String> =
                         state_matches.iter().map(|id| id.qualified()).collect();
                     candidates.sort();
-                    return Err(miette::miette!(
+                    return Err(jdx_err::err!(
                         "daemon '{}' is ambiguous; matches: {}. Use a qualified daemon ID (namespace/name)",
                         user_id,
                         candidates.join(", ")
@@ -1869,7 +1892,7 @@ impl PitchforkToml {
                         let mut candidates: Vec<String> =
                             matches.iter().map(|id| id.qualified()).collect();
                         candidates.sort();
-                        return Err(miette::miette!(
+                        return Err(jdx_err::err!(
                             "slug '{}' maps to daemon '{}' which matches multiple daemons: {}",
                             user_id,
                             daemon_name,
@@ -1890,7 +1913,7 @@ impl PitchforkToml {
         if matches.len() > 1 {
             let mut candidates: Vec<String> = matches.iter().map(|id| id.qualified()).collect();
             candidates.sort();
-            return Err(miette::miette!(
+            return Err(jdx_err::err!(
                 "daemon '{}' is ambiguous; matches: {}. Use a qualified daemon ID (namespace/name)",
                 user_id,
                 candidates.join(", ")
@@ -1909,11 +1932,12 @@ impl PitchforkToml {
         }
 
         let suggestion = find_similar_daemon(user_id, self.daemons.keys().map(|id| id.name()));
-        Err(DependencyError::DaemonNotFound {
-            name: user_id.to_string(),
-            suggestion,
-        }
-        .into())
+        Err(jdx_err::Report::diagnostic(
+            DependencyError::DaemonNotFound {
+                name: user_id.to_string(),
+                suggestion,
+            },
+        ))
     }
 
     /// Resolve a project's namespace even when it has no ordinary config file.
@@ -2096,7 +2120,7 @@ impl PitchforkToml {
                 .map(|id| id.qualified())
                 .collect();
             if !missing.is_empty() {
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "group '{}' references undefined daemon{}: {}",
                     name,
                     if missing.len() > 1 { "s" } else { "" },
@@ -2182,7 +2206,7 @@ impl PitchforkToml {
         .await
         {
             Ok(result) => result,
-            Err(e) => Err(miette::miette!("reading the merged config panicked: {e}")),
+            Err(e) => Err(jdx_err::err!("reading the merged config panicked: {e}")),
         }
     }
 
@@ -2221,7 +2245,7 @@ impl PitchforkToml {
         .await
         {
             Ok(result) => result,
-            Err(e) => Err(miette::miette!("reading the merged config panicked: {e}")),
+            Err(e) => Err(jdx_err::err!("reading the merged config panicked: {e}")),
         }
     }
 
@@ -2446,12 +2470,13 @@ impl PitchforkToml {
                         if let Some((other_path, other_dir)) = ns_to_origin.get(ns.as_str())
                             && *other_dir != origin_dir
                         {
-                            return Err(crate::error::ConfigParseError::NamespaceCollision {
-                                path_a: other_path.clone(),
-                                path_b: p.clone(),
-                                ns,
-                            }
-                            .into());
+                            return Err(jdx_err::Report::diagnostic(
+                                crate::error::ConfigParseError::NamespaceCollision {
+                                    path_a: other_path.clone(),
+                                    path_b: p.clone(),
+                                    ns,
+                                },
+                            ));
                         }
                         ns_to_origin.insert(ns, (p.clone(), origin_dir));
                     }
@@ -2514,13 +2539,12 @@ impl PitchforkToml {
         template_name: &str,
         template: &DaemonTemplate,
     ) -> Result<()> {
-        let invalid = |reason: String| -> miette::Report {
-            ConfigParseError::InvalidDaemonTemplate {
+        let invalid = |reason: String| -> jdx_err::Report {
+            jdx_err::Report::diagnostic(ConfigParseError::InvalidDaemonTemplate {
                 template: template_name.to_string(),
                 path: template.path.clone().unwrap_or_default(),
                 reason,
-            }
-            .into()
+            })
         };
         let instances = template
             .instances
@@ -2579,7 +2603,7 @@ impl PitchforkToml {
         &mut self,
         name: String,
         daemons: Vec<DaemonId>,
-        invalid: &impl Fn(String) -> miette::Report,
+        invalid: &impl Fn(String) -> jdx_err::Report,
     ) -> Result<()> {
         if self.groups.contains_key(&name) {
             return Err(invalid(format!(
@@ -2618,30 +2642,32 @@ impl PitchforkToml {
                     if sibling == *target {
                         continue;
                     }
-                    return Err(ConfigParseError::InvalidDependency {
-                        daemon: id.name().to_string(),
-                        dependency: target.qualified(),
-                        path: daemon.path.clone().unwrap_or_default(),
-                        reason: format!(
-                            "`as` name {alias:?} clashes with the daemon {alias:?} of template {:?}",
-                            instance.template
-                        ),
-                    }
-                    .into());
+                    return Err(jdx_err::Report::diagnostic(
+                        ConfigParseError::InvalidDependency {
+                            daemon: id.name().to_string(),
+                            dependency: target.qualified(),
+                            path: daemon.path.clone().unwrap_or_default(),
+                            reason: format!(
+                                "`as` name {alias:?} clashes with the daemon {alias:?} of template {:?}",
+                                instance.template
+                            ),
+                        },
+                    ));
                 }
                 let Ok(clash) = DaemonId::try_new(id.namespace(), alias) else {
                     continue;
                 };
                 if clash != *target && self.daemons.contains_key(&clash) {
-                    return Err(ConfigParseError::InvalidDependency {
-                        daemon: id.name().to_string(),
-                        dependency: target.qualified(),
-                        path: daemon.path.clone().unwrap_or_default(),
-                        reason: format!(
-                            "`as` name {alias:?} clashes with the daemon {alias:?} in this namespace"
-                        ),
-                    }
-                    .into());
+                    return Err(jdx_err::Report::diagnostic(
+                        ConfigParseError::InvalidDependency {
+                            daemon: id.name().to_string(),
+                            dependency: target.qualified(),
+                            path: daemon.path.clone().unwrap_or_default(),
+                            reason: format!(
+                                "`as` name {alias:?} clashes with the daemon {alias:?} in this namespace"
+                            ),
+                        },
+                    ));
                 }
             }
         }
@@ -2677,8 +2703,13 @@ impl PitchforkToml {
     ///
     /// This is useful for validating user-edited content before saving it.
     pub fn parse_str(content: &str, path: &Path) -> Result<Self> {
-        let mut raw_config: PitchforkTomlRaw = toml::from_str(content)
-            .map_err(|e| ConfigParseError::from_toml_error(path, content.to_string(), e))?;
+        let mut raw_config: PitchforkTomlRaw = toml::from_str(content).map_err(|e| {
+            jdx_err::Report::diagnostic(ConfigParseError::from_toml_error(
+                path,
+                content.to_string(),
+                e,
+            ))
+        })?;
         if let Some(settings) = &mut raw_config.settings {
             settings.canonicalize_aliases();
         }
@@ -2731,20 +2762,20 @@ impl PitchforkToml {
             for daemon_name in &raw_group.daemons {
                 let id = if daemon_name.contains('/') {
                     DaemonId::parse(daemon_name).map_err(|e| {
-                        ConfigParseError::InvalidDependency {
+                        jdx_err::Report::diagnostic(ConfigParseError::InvalidDependency {
                             daemon: group_name.clone(),
                             dependency: daemon_name.clone(),
                             path: path.to_path_buf(),
                             reason: e.to_string(),
-                        }
+                        })
                     })?
                 } else {
                     DaemonId::try_new(&namespace, daemon_name).map_err(|e| {
-                        ConfigParseError::InvalidDaemonName {
+                        jdx_err::Report::diagnostic(ConfigParseError::InvalidDaemonName {
                             name: daemon_name.clone(),
                             path: path.to_path_buf(),
                             reason: e.to_string(),
-                        }
+                        })
                     })?
                 };
                 daemons.push(id);
@@ -2759,15 +2790,17 @@ impl PitchforkToml {
         }
 
         for (template_name, raw_template) in raw_config.daemon_templates {
-            let invalid = |reason: String| ConfigParseError::InvalidDaemonTemplate {
-                template: template_name.clone(),
-                path: path.to_path_buf(),
-                reason,
+            let invalid = |reason: String| {
+                jdx_err::Report::diagnostic(ConfigParseError::InvalidDaemonTemplate {
+                    template: template_name.clone(),
+                    path: path.to_path_buf(),
+                    reason,
+                })
             };
             const LABEL_RULE: &str = "must be non-empty, use only ASCII letters, digits, '_' or '-', \
                  and not start or end with '-' or contain '--'";
             if !is_template_label(&template_name) {
-                return Err(invalid(format!("its name {LABEL_RULE}")).into());
+                return Err(invalid(format!("its name {LABEL_RULE}")));
             }
             let count = match &raw_template.instances {
                 Some(TemplateInstances::Count(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
@@ -2777,17 +2810,16 @@ impl PitchforkToml {
             if count > MAX_TEMPLATE_INSTANCES {
                 return Err(invalid(format!(
                     "it has {count} instances, more than the limit of {MAX_TEMPLATE_INSTANCES}"
-                ))
-                .into());
+                )));
             }
             if let Some(TemplateInstances::Names(names)) = &raw_template.instances {
                 let mut seen = HashSet::new();
                 for name in names {
                     if !is_template_label(name) {
-                        return Err(invalid(format!("instance name {name:?} {LABEL_RULE}")).into());
+                        return Err(invalid(format!("instance name {name:?} {LABEL_RULE}")));
                     }
                     if !seen.insert(name) {
-                        return Err(invalid(format!("instance {name:?} is listed twice")).into());
+                        return Err(invalid(format!("instance {name:?} is listed twice")));
                     }
                 }
             }
@@ -2795,7 +2827,7 @@ impl PitchforkToml {
             let mut daemons = IndexMap::new();
             for (short_name, raw_daemon) in raw_template.daemons {
                 if !is_template_label(&short_name) {
-                    return Err(invalid(format!("daemon name {short_name:?} {LABEL_RULE}")).into());
+                    return Err(invalid(format!("daemon name {short_name:?} {LABEL_RULE}")));
                 }
                 let (_, daemon) =
                     daemon_from_raw(&namespace, &short_name, raw_daemon, path, &template_daemons)?;
@@ -2824,9 +2856,11 @@ impl PitchforkToml {
         }
         let _lock = xx::fslock::get(path, false)
             .wrap_err_with(|| format!("failed to acquire lock on {}", path.display()))?;
-        let raw = std::fs::read_to_string(path).map_err(|e| FileError::ReadError {
-            path: path.to_path_buf(),
-            source: e,
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            jdx_err::Report::diagnostic(FileError::ReadError {
+                path: path.to_path_buf(),
+                source: e,
+            })
         })?;
         Self::parse_str(&raw, path)
     }
@@ -2837,7 +2871,7 @@ impl PitchforkToml {
                 .wrap_err_with(|| format!("failed to acquire lock on {}", path.display()))?;
             self.write_unlocked()
         } else {
-            Err(FileError::NoPath.into())
+            Err(jdx_err::Report::diagnostic(FileError::NoPath))
         }
     }
 
@@ -2882,7 +2916,7 @@ impl PitchforkToml {
             };
             for (id, daemon) in &self.daemons {
                 if id.namespace() != config_namespace {
-                    return Err(miette::miette!(
+                    return Err(jdx_err::err!(
                         "cannot write daemon '{}' to {}: daemon belongs to namespace '{}' but file namespace is '{}'",
                         id,
                         path.display(),
@@ -2950,18 +2984,22 @@ impl PitchforkToml {
                 raw.namespaces.insert(name.clone(), entry.into());
             }
 
-            let raw_str = toml::to_string(&raw).map_err(|e| FileError::SerializeError {
-                path: path.clone(),
-                source: e,
+            let raw_str = toml::to_string(&raw).map_err(|e| {
+                jdx_err::Report::diagnostic(FileError::SerializeError {
+                    path: path.clone(),
+                    source: e,
+                })
             })?;
-            xx::file::write(path, &raw_str).map_err(|e| FileError::WriteError {
-                path: path.clone(),
-                details: Some(e.to_string()),
+            xx::file::write(path, &raw_str).map_err(|e| {
+                jdx_err::Report::diagnostic(FileError::WriteError {
+                    path: path.clone(),
+                    details: Some(e.to_string()),
+                })
             })?;
             invalidate_config_cache();
             Ok(())
         } else {
-            Err(FileError::NoPath.into())
+            Err(jdx_err::Report::diagnostic(FileError::NoPath))
         }
     }
 
@@ -3155,9 +3193,11 @@ impl PitchforkToml {
         let _lock = xx::fslock::get(global_path, false)
             .wrap_err_with(|| format!("failed to acquire lock on {}", global_path.display()))?;
 
-        let raw = std::fs::read_to_string(global_path).map_err(|e| FileError::ReadError {
-            path: global_path.to_path_buf(),
-            source: e,
+        let raw = std::fs::read_to_string(global_path).map_err(|e| {
+            jdx_err::Report::diagnostic(FileError::ReadError {
+                path: global_path.to_path_buf(),
+                source: e,
+            })
         })?;
         let mut pt = Self::parse_str(&raw, global_path)?;
 
@@ -3202,7 +3242,7 @@ impl PitchforkToml {
                 if crate::extra_configs::namespace_has_running_daemon(name) {
                     // Retargeting would show the old project's running daemons
                     // to the new one.
-                    miette::bail!(
+                    jdx_err::bail!(
                         "namespace '{name}' has running daemons from {}, which no longer exists; stop them first",
                         entry.dir.display()
                     );
@@ -3216,7 +3256,7 @@ impl PitchforkToml {
                 && crate::extra_configs::normalize(&entry.dir)
                     != crate::extra_configs::normalize(&dir)
             {
-                miette::bail!(
+                jdx_err::bail!(
                     "namespace '{name}' has external configuration attached to another directory"
                 );
             }

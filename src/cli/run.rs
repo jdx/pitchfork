@@ -4,7 +4,7 @@ use crate::ipc::client::IpcClient;
 use crate::pitchfork_toml::PitchforkToml;
 use crate::settings::settings;
 use crate::{Result, env};
-use miette::bail;
+use jdx_err::bail;
 
 /// Runs a one-off daemon
 #[derive(Debug, usage_rs::Args)]

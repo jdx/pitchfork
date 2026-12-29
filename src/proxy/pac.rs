@@ -66,7 +66,7 @@ pub fn hostname_fits(name: &str, tld: &str) -> bool {
 /// name.
 pub fn generate(tld: &str, host: &str, port: u16) -> crate::Result<String> {
     if !is_valid_tld(tld) {
-        miette::bail!(
+        jdx_err::bail!(
             "proxy.tld {tld:?} is not a valid host name suffix, so no PAC file can be generated"
         );
     }

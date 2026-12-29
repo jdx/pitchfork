@@ -6,7 +6,6 @@ use crate::trust::Gate;
 use crate::{Result, env};
 use duct::cmd;
 use itertools::Itertools;
-use miette::IntoDiagnostic;
 use std::collections::HashSet;
 
 #[derive(Debug, usage_rs::Args)]
@@ -69,9 +68,8 @@ impl Cd {
             let ids = if stopped.is_empty() {
                 stopped
             } else {
-                let startable = tokio::task::spawn_blocking(move || gate.startable(stopped))
-                    .await
-                    .into_diagnostic()??;
+                let startable =
+                    tokio::task::spawn_blocking(move || gate.startable(stopped)).await??;
                 // The previous directory asked for the same daemon, and said why
                 // it did not start.
                 let before = previous.as_deref().map(Gate::for_dir);
@@ -89,10 +87,7 @@ impl Cd {
                 args.extend(ids.iter().map(DaemonId::qualified));
                 // `start` applies the gate itself. It has to run where the
                 // shell is, since PITCHFORK_CONFIG is relative to that.
-                cmd(&*env::PITCHFORK_BIN, args)
-                    .dir(&*env::CWD)
-                    .run()
-                    .into_diagnostic()?;
+                cmd(&*env::PITCHFORK_BIN, args).dir(&*env::CWD).run()?;
             }
             super::drain_notifications(&ipc).await;
         } else {

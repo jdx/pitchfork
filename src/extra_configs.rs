@@ -4,7 +4,6 @@ use crate::env;
 use crate::namespace_registry::{Editor, Registrations, combine};
 use crate::pitchfork_toml::{NamespaceEntry, current_meta};
 use indexmap::IndexMap;
-use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -123,7 +122,7 @@ pub fn resolve_path(dir: &Path, path: &str) -> PathBuf {
 }
 
 fn parse_registrations(content: &str) -> Result<IndexMap<String, NamespaceEntry>> {
-    let raw: Registrations = toml::from_str(content).into_diagnostic()?;
+    let raw: Registrations = toml::from_str(content)?;
     Ok(raw
         .namespaces
         .into_iter()
@@ -175,7 +174,7 @@ pub fn entries() -> Vec<Entry> {
             // time nor its size, so a failed read must not be cached.
             unreadable |= content.is_err();
             match content
-                .into_diagnostic()
+                .map_err(jdx_err::Report::from)
                 .and_then(|s| parse_registrations(&s))
             {
                 // The registry is read first, so this is the user config
@@ -481,7 +480,7 @@ pub fn add(namespace: &str, dir: &Path, file: &Path, label: Option<(&str, bool)>
                 && (entry.config.contains(&file)
                     || (!entry.config.is_empty() && normalize(&entry.dir) == dir)))
         {
-            miette::bail!(
+            jdx_err::bail!(
                 "external configuration conflicts with namespace '{name}' ({})",
                 entry.dir.display()
             );

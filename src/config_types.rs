@@ -1963,20 +1963,20 @@ impl OnOutputHook {
     /// must be a valid humantime duration.
     pub fn validate(&self, daemon_name: &str) -> crate::Result<()> {
         if self.filter.is_some() && self.regex.is_some() {
-            miette::bail!(
+            jdx_err::bail!(
                 "daemon {daemon_name}: on_output.filter and on_output.regex are mutually exclusive"
             );
         }
         if let Some(ref pattern) = self.regex {
             regex::Regex::new(pattern).map_err(|e| {
-                miette::miette!(
+                jdx_err::err!(
                     "daemon {daemon_name}: on_output.regex {pattern:?} is not a valid regular expression: {e}"
                 )
             })?;
         }
         if let Some(ref d) = self.debounce {
             humantime::parse_duration(d).map_err(|e| {
-                miette::miette!(
+                jdx_err::err!(
                     "daemon {daemon_name}: on_output.debounce {d:?} is not a valid duration: {e}"
                 )
             })?;

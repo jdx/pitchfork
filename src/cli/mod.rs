@@ -1,5 +1,4 @@
 use crate::Result;
-use miette::IntoDiagnostic as _;
 use std::ffi::{OsStr, OsString};
 use tokio::io::AsyncWriteExt as _;
 use usage_rs::Cli;
@@ -169,7 +168,7 @@ impl Invocation {
             }
             _ => tokio::runtime::Builder::new_multi_thread(),
         };
-        builder.enable_all().build().into_diagnostic()
+        builder.enable_all().build().map_err(jdx_err::Report::from)
     }
 
     /// Execute within a runtime; async library callers may supply their own.
@@ -240,21 +239,15 @@ async fn dispatch(command: Commands) -> Result<()> {
                     let rendered = usage_rs::help::render(StartFallback::spec(), cmd, long)
                         .expect("derived help metadata should render");
                     let mut stdout = tokio::io::stdout();
-                    stdout
-                        .write_all(rendered.as_bytes())
-                        .await
-                        .into_diagnostic()?;
-                    stdout.flush().await.into_diagnostic()?;
+                    stdout.write_all(rendered.as_bytes()).await?;
+                    stdout.flush().await?;
                     Ok(())
                 }
                 Err(usage_rs::Error::Version { .. }) => {
                     let rendered = format!("pitchfork {}\n", env!("CARGO_PKG_VERSION"));
                     let mut stdout = tokio::io::stdout();
-                    stdout
-                        .write_all(rendered.as_bytes())
-                        .await
-                        .into_diagnostic()?;
-                    stdout.flush().await.into_diagnostic()?;
+                    stdout.write_all(rendered.as_bytes()).await?;
+                    stdout.flush().await?;
                     Ok(())
                 }
                 Err(error) => {

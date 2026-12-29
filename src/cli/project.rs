@@ -4,7 +4,6 @@ use crate::pitchfork_toml::{PitchforkToml, PitchforkTomlAuto};
 use crate::trust::Gate;
 use crate::ui::table::print_table;
 use crate::{Result, env};
-use miette::IntoDiagnostic;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -97,8 +96,8 @@ impl Project {
 /// back to canonicalizing both sides when a plain `starts_with` fails.
 fn resolve_directory(directory: &Option<PathBuf>) -> Result<PathBuf> {
     let canonical = match directory {
-        Some(d) => d.canonicalize().into_diagnostic()?,
-        None => env::CWD.canonicalize().into_diagnostic()?,
+        Some(d) => d.canonicalize()?,
+        None => env::CWD.canonicalize()?,
     };
     Ok(dunce::simplified(&canonical).to_path_buf())
 }
@@ -151,13 +150,12 @@ impl Enter {
                     .args(&args)
                     .current_dir(&target_dir)
                     .status()
-                    .await
-                    .into_diagnostic()?;
+                    .await?;
                 if !status.success() {
                     // Roll back the session so a failed start doesn't leave an
                     // orphaned entry that would affect autostop on the next leave.
                     let _ = ipc.project_leave(self.pid, target_dir).await;
-                    miette::bail!(
+                    jdx_err::bail!(
                         "pitchfork start {} exited with {status}",
                         args[1..].join(" ")
                     );

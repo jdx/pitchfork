@@ -6,7 +6,6 @@ use crate::log_store::{
 };
 use chrono::{DateTime, Local, TimeZone};
 use log::{debug, error};
-use miette::IntoDiagnostic;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -82,7 +81,7 @@ fn add_regexp_function(conn: &Connection) -> Result<()> {
             Ok(re.is_match(&text))
         },
     )
-    .into_diagnostic()
+    .map_err(jdx_err::Report::from)
 }
 
 /// SQLite-backed log store with WAL mode for concurrent readers.
@@ -125,7 +124,7 @@ fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
                     e.code,
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
                 ) && std::time::Instant::now() < deadline => {}
-            Err(e) => return Err(e).into_diagnostic(),
+            Err(e) => return Err(jdx_err::Report::from(e)),
         }
     }
 }
@@ -140,9 +139,7 @@ fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
 fn checkpoint_truncate(conn: &Connection) -> Result<()> {
     const ATTEMPTS: usize = 3;
     for attempt in 0..ATTEMPTS {
-        let busy: i64 = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-            .into_diagnostic()?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         if busy == 0 {
             return Ok(());
         }
@@ -197,9 +194,9 @@ impl SqliteLogStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).into_diagnostic()?;
+            std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(&path).into_diagnostic()?;
+        let conn = Connection::open(&path)?;
 
         // A contended write must wait for the lock rather than fail: WAL
         // allows concurrent readers but still serializes writers, and a writer
@@ -208,7 +205,7 @@ impl SqliteLogStore {
         // the requirement is visible here and does not rest on a dependency's
         // default. Set before anything else, since the statements below take
         // locks of their own.
-        conn.busy_timeout(BUSY_TIMEOUT).into_diagnostic()?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
 
         add_regexp_function(&conn)?;
 
@@ -220,12 +217,9 @@ impl SqliteLogStore {
         // Skipped for an existing database: the setting is a no-op there and
         // still needs a write lock, which a busy peer could hold past the
         // timeout and make `open` fail.
-        let is_new: i64 = conn
-            .query_row("PRAGMA page_count", [], |r| r.get(0))
-            .into_diagnostic()?;
+        let is_new: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         if is_new == 0 {
-            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
-                .into_diagnostic()?;
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         }
 
         enable_wal(&conn);
@@ -233,8 +227,7 @@ impl SqliteLogStore {
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA mmap_size = 268435456;",
-        )
-        .into_diagnostic()?;
+        )?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS log_entries (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -247,33 +240,25 @@ impl SqliteLogStore {
                 fields_json TEXT
             );",
             [],
-        )
-        .into_diagnostic()?;
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_daemon_ts ON log_entries(daemon_id, timestamp);",
             [],
-        )
-        .into_diagnostic()?;
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_daemon_id ON log_entries(daemon_id, id);",
             [],
-        )
-        .into_diagnostic()?;
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_timestamp ON log_entries(timestamp);",
             [],
-        )
-        .into_diagnostic()?;
+        )?;
 
         // Migrate existing tables: add columns introduced in this version.
         // Must run BEFORE creating indexes that reference the new columns.
         let existing_cols: Vec<String> = {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(log_entries)")
-                .into_diagnostic()?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(1))
-                .into_diagnostic()?;
+            let mut stmt = conn.prepare("PRAGMA table_info(log_entries)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
             rows.filter_map(|r| r.ok()).collect()
         };
         for col in ["level", "msg", "logger", "fields_json"] {
@@ -281,15 +266,13 @@ impl SqliteLogStore {
                 conn.execute(
                     &format!("ALTER TABLE log_entries ADD COLUMN {col} TEXT"),
                     [],
-                )
-                .into_diagnostic()?;
+                )?;
             }
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_daemon_level_ts ON log_entries(daemon_id, level, timestamp);",
             [],
-        )
-        .into_diagnostic()?;
+        )?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS log_clear_generations (
@@ -297,8 +280,7 @@ impl SqliteLogStore {
                 generation INTEGER NOT NULL DEFAULT 0
             );",
             [],
-        )
-        .into_diagnostic()?;
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
             path,
@@ -323,7 +305,7 @@ impl SqliteLogStore {
         let conn = self.conn.lock().unwrap();
         let pragma = |name: &str| -> Result<i64> {
             conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
-                .into_diagnostic()
+                .map_err(jdx_err::Report::from)
         };
         let size_before = self.file_len();
         let before = pragma("freelist_count")?;
@@ -336,18 +318,15 @@ impl SqliteLogStore {
         if pragma("auto_vacuum")? == AUTO_VACUUM_INCREMENTAL {
             // Each step frees one page, so the statement has to be run to
             // completion rather than just executed once.
-            let mut stmt = conn
-                .prepare("PRAGMA incremental_vacuum")
-                .into_diagnostic()?;
-            let mut rows = stmt.query([]).into_diagnostic()?;
-            while rows.next().into_diagnostic()?.is_some() {}
+            let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+            let mut rows = stmt.query([])?;
+            while rows.next()?.is_some() {}
         } else {
             let total = pragma("page_count")?;
             if !convert_legacy || (before as f64) < (total as f64) * VACUUM_MIN_FREE_RATIO {
                 return Ok(0);
             }
-            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
-                .into_diagnostic()?;
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
         }
         // The freed pages sit in the WAL until it is checkpointed, so the main
         // file would not shrink if no further writes trigger one.
@@ -409,7 +388,7 @@ impl SqliteLogStore {
         // drop the hook, or retention would prune entries that were never
         // archived.
         let shell =
-            crate::settings::resolve_shell().map_err(|e| miette::miette!("archive hook: {e}"))?;
+            crate::settings::resolve_shell().map_err(|e| jdx_err::err!("archive hook: {e}"))?;
         let (shell_program, shell_args) = shell.split_first().unwrap();
 
         for chunk in entries.chunks(archive_hook.batch_size.max(1)) {
@@ -423,8 +402,8 @@ impl SqliteLogStore {
                 .hide_console_window()
                 .close_inherited_fds()
                 .spawn()
-                .into_diagnostic()
-                .map_err(|e| miette::miette!("failed to spawn archive hook: {e}"))?;
+                .map_err(jdx_err::Report::from)
+                .map_err(|e| jdx_err::err!("failed to spawn archive hook: {e}"))?;
 
             // Write entries to stdin. On error, kill and reap the child
             // before propagating — Child::drop does not call wait(), so
@@ -441,9 +420,7 @@ impl SqliteLogStore {
                         "message": entry.message,
                     });
                     if let Err(e) = writeln!(stdin, "{}", line) {
-                        result = Err(miette::miette!(
-                            "failed to write to archive hook stdin: {e}"
-                        ));
+                        result = Err(jdx_err::err!("failed to write to archive hook stdin: {e}"));
                         break;
                     }
                 }
@@ -457,7 +434,7 @@ impl SqliteLogStore {
                 if result.is_ok()
                     && let Err(e) = stdin.flush()
                 {
-                    result = Err(miette::miette!("failed to flush archive hook stdin: {e}"));
+                    result = Err(jdx_err::err!("failed to flush archive hook stdin: {e}"));
                 }
                 result
                 // BufWriter + ChildStdin drop here, closing stdin (EOF signal).
@@ -469,10 +446,10 @@ impl SqliteLogStore {
                 return Err(e);
             }
 
-            let output = child.wait_with_output().into_diagnostic()?;
+            let output = child.wait_with_output()?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(miette::miette!(
+                return Err(jdx_err::err!(
                     "archive hook failed with status {}: {stderr}",
                     output.status
                 ));
@@ -500,9 +477,7 @@ impl SqliteLogStore {
                 "DELETE FROM log_entries WHERE id IN ({})",
                 placeholders.join(", ")
             );
-            total += conn
-                .execute(&sql, rusqlite::params_from_iter(chunk.iter()))
-                .into_diagnostic()? as u64;
+            total += conn.execute(&sql, rusqlite::params_from_iter(chunk.iter()))? as u64;
         }
         Ok(total)
     }
@@ -534,15 +509,12 @@ impl SqliteLogStore {
                              WHERE daemon_id = ?1 AND timestamp < ?2
                              ORDER BY timestamp ASC, id ASC
                              LIMIT ?3",
-                        )
-                        .into_diagnostic()?;
+                        )?;
                     stmt.query_map(
                         params![daemon_id.qualified(), cutoff, hook.batch_size as i64],
                         Self::row_to_entry,
-                    )
-                    .into_diagnostic()?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .into_diagnostic()?
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
                 };
 
                 if entries.is_empty() {
@@ -561,12 +533,10 @@ impl SqliteLogStore {
             Ok(total_deleted)
         } else {
             let conn = self.conn.lock().unwrap();
-            let rows = conn
-                .execute(
-                    "DELETE FROM log_entries WHERE daemon_id = ?1 AND timestamp < ?2",
-                    params![daemon_id.qualified(), cutoff],
-                )
-                .into_diagnostic()?;
+            let rows = conn.execute(
+                "DELETE FROM log_entries WHERE daemon_id = ?1 AND timestamp < ?2",
+                params![daemon_id.qualified(), cutoff],
+            )?;
             Ok(rows as u64)
         }
     }
@@ -589,13 +559,11 @@ impl SqliteLogStore {
         // Determine how many entries to delete.
         let to_delete: i64 = {
             let conn = self.conn.lock().unwrap();
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM log_entries WHERE daemon_id = ?1",
-                    [daemon_id.qualified()],
-                    |row| row.get(0),
-                )
-                .into_diagnostic()?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM log_entries WHERE daemon_id = ?1",
+                [daemon_id.qualified()],
+                |row| row.get(0),
+            )?;
             count.saturating_sub(max_count as i64)
         };
 
@@ -618,15 +586,12 @@ impl SqliteLogStore {
                              WHERE daemon_id = ?1
                              ORDER BY timestamp ASC, id ASC
                              LIMIT ?2",
-                        )
-                        .into_diagnostic()?;
+                        )?;
                     stmt.query_map(
                         params![daemon_id.qualified(), batch_len],
                         Self::row_to_entry,
-                    )
-                    .into_diagnostic()?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .into_diagnostic()?
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
                 };
 
                 if entries.is_empty() {
@@ -647,15 +612,13 @@ impl SqliteLogStore {
             Ok(total_deleted)
         } else {
             let conn = self.conn.lock().unwrap();
-            let rows = conn
-                .execute(
-                    "DELETE FROM log_entries WHERE id IN (
+            let rows = conn.execute(
+                "DELETE FROM log_entries WHERE id IN (
                         SELECT id FROM log_entries WHERE daemon_id = ?1
                         ORDER BY timestamp ASC, id ASC LIMIT ?2
                     )",
-                    params![daemon_id.qualified(), to_delete],
-                )
-                .into_diagnostic()?;
+                params![daemon_id.qualified(), to_delete],
+            )?;
             Ok(rows as u64)
         }
     }
@@ -670,7 +633,7 @@ impl SqliteLogStore {
             return Ok(0);
         }
 
-        let file = std::fs::File::open(&text_path).into_diagnostic()?;
+        let file = std::fs::File::open(&text_path)?;
         let reader = BufReader::new(file);
         let re = regex::Regex::new(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ([\w./-]+) (.*)$")
             .expect("invalid regex");
@@ -681,7 +644,7 @@ impl SqliteLogStore {
         let mut total_migrated: u64 = 0;
 
         for line in reader.lines() {
-            let line = line.into_diagnostic()?;
+            let line = line?;
             if let Some(caps) = re.captures(&line) {
                 if let Some(ts) = current_timestamp.take() {
                     entries.push((ts, std::mem::take(&mut current_message)));
@@ -731,21 +694,18 @@ impl SqliteLogStore {
         entries: &[(DateTime<Local>, String)],
     ) -> Result<u64> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().into_diagnostic()?;
+        let tx = conn.transaction()?;
         let mut count = 0u64;
         {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT INTO log_entries (daemon_id, timestamp, message) VALUES (?1, ?2, ?3)",
-                )
-                .into_diagnostic()?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO log_entries (daemon_id, timestamp, message) VALUES (?1, ?2, ?3)",
+            )?;
             for (ts, msg) in entries {
-                stmt.execute(params![daemon_id.qualified(), ts.timestamp_millis(), msg])
-                    .into_diagnostic()?;
+                stmt.execute(params![daemon_id.qualified(), ts.timestamp_millis(), msg])?;
                 count += 1;
             }
         }
-        tx.commit().into_diagnostic()?;
+        tx.commit()?;
         Ok(count)
     }
 
@@ -993,13 +953,11 @@ impl SqliteLogStore {
                         let conn = Connection::open_with_flags(
                             &path,
                             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                        )
-                        .into_diagnostic()?;
+                        )?;
                         conn.execute_batch(
                             "PRAGMA mmap_size = 268435456;
                              PRAGMA query_only = 1;",
-                        )
-                        .into_diagnostic()?;
+                        )?;
                         if needs_regexp {
                             add_regexp_function(&conn)?;
                         }
@@ -1038,15 +996,13 @@ impl SqliteLogStore {
         sql: &str,
         query_params: &[Box<dyn rusqlite::ToSql>],
     ) -> Result<Vec<LogEntry>> {
-        let mut stmt = conn.prepare(sql).into_diagnostic()?;
+        let mut stmt = conn.prepare(sql)?;
         let params_ref: Vec<&dyn rusqlite::ToSql> =
             query_params.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt
-            .query_map(params_ref.as_slice(), Self::row_to_entry)
-            .into_diagnostic()?;
+        let rows = stmt.query_map(params_ref.as_slice(), Self::row_to_entry)?;
         let mut entries = Vec::new();
         for row in rows {
-            entries.push(row.into_diagnostic()?);
+            entries.push(row?);
         }
         Ok(entries)
     }
@@ -1057,21 +1013,17 @@ impl SqliteLogStore {
     /// only needs a representative sample, not the full history.
     pub fn distinct_loggers(&self, daemon_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT DISTINCT logger FROM ( \
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT logger FROM ( \
                   SELECT logger FROM log_entries \
                   WHERE daemon_id = ?1 AND logger IS NOT NULL \
                   ORDER BY id DESC LIMIT 5000 \
                  ) ORDER BY logger",
-            )
-            .into_diagnostic()?;
-        let rows = stmt
-            .query_map(params![daemon_id], |row| row.get::<_, String>(0))
-            .into_diagnostic()?;
+        )?;
+        let rows = stmt.query_map(params![daemon_id], |row| row.get::<_, String>(0))?;
         let mut loggers = Vec::new();
         for row in rows {
-            loggers.push(row.into_diagnostic()?);
+            loggers.push(row?);
         }
         Ok(loggers)
     }
@@ -1083,23 +1035,19 @@ impl SqliteLogStore {
     /// Scans only the most recent 5000 entries for performance.
     pub fn distinct_field_keys(&self, daemon_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT DISTINCT je.key \
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT je.key \
                  FROM ( \
                    SELECT fields_json FROM log_entries \
                    WHERE daemon_id = ?1 AND fields_json IS NOT NULL \
                    ORDER BY id DESC LIMIT 5000 \
                  ), json_each(fields_json) AS je \
                  ORDER BY je.key",
-            )
-            .into_diagnostic()?;
-        let rows = stmt
-            .query_map(params![daemon_id], |row| row.get::<_, String>(0))
-            .into_diagnostic()?;
+        )?;
+        let rows = stmt.query_map(params![daemon_id], |row| row.get::<_, String>(0))?;
         let mut keys = Vec::new();
         for row in rows {
-            keys.push(row.into_diagnostic()?);
+            keys.push(row?);
         }
         Ok(keys)
     }
@@ -1114,12 +1062,10 @@ impl LogStore for SqliteLogStore {
         // Sample while holding the lock so timestamp order matches insertion
         // order under concurrent writers.
         let ts = Local::now().timestamp_millis();
-        let _ = conn
-            .execute(
-                "INSERT INTO log_entries (daemon_id, timestamp, message) VALUES (?1, ?2, ?3)",
-                params![id, ts, msg],
-            )
-            .into_diagnostic()?;
+        let _ = conn.execute(
+            "INSERT INTO log_entries (daemon_id, timestamp, message) VALUES (?1, ?2, ?3)",
+            params![id, ts, msg],
+        )?;
         Ok(())
     }
 
@@ -1141,11 +1087,9 @@ impl LogStore for SqliteLogStore {
         let tx = begin_write(&conn)?;
         let base_ts = Local::now().timestamp_millis();
         {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT INTO log_entries (daemon_id, timestamp, message) VALUES (?1, ?2, ?3)",
-                )
-                .into_diagnostic()?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO log_entries (daemon_id, timestamp, message) VALUES (?1, ?2, ?3)",
+            )?;
             for msg in messages.iter() {
                 // Use the same timestamp for the whole batch: `id` is
                 // AUTOINCREMENT (insertion order), and queries order by
@@ -1154,10 +1098,10 @@ impl LogStore for SqliteLogStore {
                 // the timestamps of a later batch flushed within this batch's
                 // fabricated span, interleaving the two batches.
                 let ts = base_ts;
-                stmt.execute(params![id, ts, msg]).into_diagnostic()?;
+                stmt.execute(params![id, ts, msg])?;
             }
         }
-        tx.commit().into_diagnostic()?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1173,8 +1117,7 @@ impl LogStore for SqliteLogStore {
                 "INSERT INTO log_entries (daemon_id, timestamp, message, level, msg, logger, fields_json) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![id, ts, parsed.message, parsed.level, parsed.msg, parsed.logger, parsed.fields_json],
-            )
-            .into_diagnostic()?;
+            )?;
         Ok(())
     }
 
@@ -1196,8 +1139,7 @@ impl LogStore for SqliteLogStore {
                 .prepare(
                     "INSERT INTO log_entries (daemon_id, timestamp, message, level, msg, logger, fields_json) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                )
-                .into_diagnostic()?;
+                )?;
             for entry in entries.iter() {
                 // Same timestamp for the whole batch; queries order by
                 // (timestamp, id) and `id` is AUTOINCREMENT, so insertion
@@ -1212,11 +1154,10 @@ impl LogStore for SqliteLogStore {
                     entry.msg,
                     entry.logger,
                     entry.fields_json
-                ])
-                .into_diagnostic()?;
+                ])?;
             }
         }
-        tx.commit().into_diagnostic()?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1253,22 +1194,20 @@ impl LogStore for SqliteLogStore {
 
     fn clear(&self, daemon_ids: &[DaemonId]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().into_diagnostic()?;
+        let tx = conn.transaction()?;
         for id in daemon_ids {
             tx.execute(
                 "DELETE FROM log_entries WHERE daemon_id = ?1",
                 params![id.qualified()],
-            )
-            .into_diagnostic()?;
+            )?;
             tx.execute(
                 "INSERT INTO log_clear_generations (daemon_id, generation)
                  VALUES (?1, 1)
                  ON CONFLICT(daemon_id) DO UPDATE SET generation = generation + 1",
                 params![id.qualified()],
-            )
-            .into_diagnostic()?;
+            )?;
         }
-        tx.commit().into_diagnostic()?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1276,27 +1215,22 @@ impl LogStore for SqliteLogStore {
         let conn = self.conn.lock().unwrap();
         // MAX(id) returns NULL when no rows exist for the daemon; the
         // Option<i64> decode maps NULL to None automatically.
-        let id: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(id) FROM log_entries WHERE daemon_id = ?1",
-                params![daemon_id.qualified()],
-                |row| row.get(0),
-            )
-            .into_diagnostic()?;
+        let id: Option<i64> = conn.query_row(
+            "SELECT MAX(id) FROM log_entries WHERE daemon_id = ?1",
+            params![daemon_id.qualified()],
+            |row| row.get(0),
+        )?;
         Ok(id)
     }
 
     fn list_daemon_ids(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT daemon_id FROM log_entries")
-            .into_diagnostic()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT daemon_id FROM log_entries")?;
         let ids = stmt
             .query_map([], |row| {
                 let id: String = row.get(0)?;
                 Ok(id)
-            })
-            .into_diagnostic()?
+            })?
             .filter_map(|r| r.ok())
             .collect();
         Ok(ids)
@@ -1346,17 +1280,15 @@ impl LogStore for SqliteLogStore {
 
     fn last_clear_generation(&self, daemon_id: &DaemonId) -> Result<Option<u64>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT generation FROM log_clear_generations WHERE daemon_id = ?1")
-            .into_diagnostic()?;
+        let mut stmt =
+            conn.prepare("SELECT generation FROM log_clear_generations WHERE daemon_id = ?1")?;
         let generation: Option<i64> = stmt
             .query_row(params![daemon_id.qualified()], |row| row.get(0))
-            .optional()
-            .into_diagnostic()?;
+            .optional()?;
         generation
             .map(|generation| {
                 u64::try_from(generation)
-                    .map_err(|_| miette::miette!("log clear generation cannot be negative"))
+                    .map_err(|_| jdx_err::err!("log clear generation cannot be negative"))
             })
             .transpose()
     }
@@ -1375,7 +1307,7 @@ impl LogStore for SqliteLogStore {
         // instead of self.query(): the latter may delegate to query_parallel
         // which opens separate connections outside this transaction, breaking
         // the snapshot guarantee.
-        conn.execute_batch("BEGIN").into_diagnostic()?;
+        conn.execute_batch("BEGIN")?;
         let result = (|| {
             let (sql, query_params) = Self::build_query_sql(opts, None);
             let entries = Self::execute_built_query(&conn, &sql, &query_params)?;
@@ -1385,12 +1317,11 @@ impl LogStore for SqliteLogStore {
                     params![daemon_id.qualified()],
                     |row| row.get(0),
                 )
-                .optional()
-                .into_diagnostic()?;
+                .optional()?;
             let generation = generation
                 .map(|g| {
                     u64::try_from(g)
-                        .map_err(|_| miette::miette!("log clear generation cannot be negative"))
+                        .map_err(|_| jdx_err::err!("log clear generation cannot be negative"))
                 })
                 .transpose()?;
             Ok((entries, generation))

@@ -11,7 +11,7 @@ use crate::budget::process;
 use crate::budget::protocol::{
     Amount, FEATURES, Failure, Hello, LeaseStatus, MAX_LINE, Op, PROTOCOL, State, code,
 };
-use miette::{Context, IntoDiagnostic, bail};
+use jdx_err::{Context, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -62,7 +62,6 @@ pub async fn serve(paths: Paths) -> Result<()> {
         // Root opens this in a directory that the service's account owns.
         .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("cannot create {}", lock_path.display()))?;
     if lock.try_lock().is_err() {
         bail!(
@@ -127,7 +126,7 @@ fn say(message: &str) {
 fn rules(config: &Config) -> Result<Rules> {
     let mut exceptions = BTreeMap::new();
     for (name, account) in &config.accounts {
-        match nix::unistd::User::from_name(name).into_diagnostic()? {
+        match nix::unistd::User::from_name(name)? {
             Some(user) => {
                 exceptions.insert(user.uid.as_raw(), account.share);
             }
@@ -153,9 +152,7 @@ fn make_dir(dir: &Path, mode: u32) -> Result<()> {
         }
         std::fs::symlink_metadata(dir)
     })();
-    let meta = result
-        .into_diagnostic()
-        .wrap_err_with(|| format!("cannot create {}", dir.display()))?;
+    let meta = result.wrap_err_with(|| format!("cannot create {}", dir.display()))?;
     let allowed = [
         nix::unistd::geteuid().as_raw(),
         // Handed to the service's account by an earlier start.
@@ -167,14 +164,15 @@ fn make_dir(dir: &Path, mode: u32) -> Result<()> {
     if !meta.is_dir() || !allowed.contains(&meta.uid()) {
         bail!("{} belongs to another account", dir.display());
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).into_diagnostic()
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+        .map_err(jdx_err::Report::from)
 }
 
 /// Bind the socket, for everyone or for the members of one group. Connecting
 /// takes write permission on it, so the kernel enforces that.
 fn bind(path: &Path, group: Option<&str>) -> Result<UnixListener> {
     let gid = match group {
-        Some(name) => match nix::unistd::Group::from_name(name).into_diagnostic()? {
+        Some(name) => match nix::unistd::Group::from_name(name)? {
             Some(group) => Some(group.gid),
             None => {
                 bail!("there is no group {name}");
@@ -190,14 +188,12 @@ fn bind(path: &Path, group: Option<&str>) -> Result<UnixListener> {
     let listener = UnixListener::bind(path);
     // SAFETY: as above.
     unsafe { libc::umask(old) };
-    let listener = listener
-        .into_diagnostic()
-        .wrap_err_with(|| format!("cannot listen on {}", path.display()))?;
+    let listener = listener.wrap_err_with(|| format!("cannot listen on {}", path.display()))?;
     if gid.is_some() {
-        std::os::unix::fs::chown(path, None, gid.map(|g| g.as_raw())).into_diagnostic()?;
+        std::os::unix::fs::chown(path, None, gid.map(|g| g.as_raw()))?;
     }
     let mode = if gid.is_some() { 0o660 } else { 0o666 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).into_diagnostic()?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(listener)
 }
 
@@ -216,7 +212,7 @@ impl Identity {
         if !nix::unistd::geteuid().is_root() {
             return Ok(Self::Same);
         }
-        match nix::unistd::User::from_name(SERVICE_ACCOUNT).into_diagnostic()? {
+        match nix::unistd::User::from_name(SERVICE_ACCOUNT)? {
             Some(user) if !user.uid.is_root() => Ok(Self::Service {
                 uid: user.uid,
                 gid: user.gid,
@@ -234,7 +230,7 @@ impl Identity {
             Self::Same => Ok(()),
             Self::Service { uid, gid } => {
                 std::os::unix::fs::chown(path, Some(uid.as_raw()), Some(gid.as_raw()))
-                    .into_diagnostic()
+                    .map_err(jdx_err::Report::from)
             }
         }
     }
@@ -251,9 +247,7 @@ impl Identity {
                 && libc::setuid(uid.as_raw()) == 0
         };
         if !dropped {
-            return Err(std::io::Error::last_os_error())
-                .into_diagnostic()
-                .wrap_err("cannot give up root");
+            return Err(std::io::Error::last_os_error()).wrap_err("cannot give up root");
         }
         // SAFETY: as above.
         if unsafe { libc::setuid(0) } == 0 {

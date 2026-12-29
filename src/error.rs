@@ -1,12 +1,9 @@
-//! Custom diagnostic error types for rich error reporting via miette.
+//! Custom diagnostic error types for rich error reporting via jdx-err.
 //!
-//! This module provides structured error types that leverage miette's diagnostic
+//! This module provides structured error types that leverage jdx-err's diagnostic
 //! features including error codes, help text, source code highlighting, and suggestions.
 
-// False positive: fields are used in #[error] format strings and miette derive macros
-#![allow(unused_assignments)]
-
-use miette::{Diagnostic, NamedSource, SourceSpan};
+use jdx_err::{Diagnostic, Source, Span};
 use std::io;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -216,11 +213,11 @@ pub enum ConfigParseError {
     TomlError {
         /// The source file contents for display
         #[source_code]
-        src: NamedSource<String>,
+        src: Source,
 
         /// The location of the error in the source
         #[label("{message}")]
-        span: SourceSpan,
+        span: Span,
 
         /// The error message from the TOML parser
         message: String,
@@ -487,11 +484,11 @@ impl ConfigParseError {
         // Try to get span information from the TOML error
         let span = err
             .span()
-            .map(|r| SourceSpan::from(r.start..r.end))
-            .unwrap_or_else(|| SourceSpan::from(0..0));
+            .map(Span::from)
+            .unwrap_or_else(|| Span::from(0..0));
 
         Self::TomlError {
-            src: NamedSource::new(path.display().to_string(), contents),
+            src: Source::new(path.display().to_string(), contents),
             span,
             message,
             help: Some("check TOML syntax at https://toml.io".to_string()),
@@ -620,13 +617,24 @@ pub enum IpcError {
 ///
 /// This is useful when you want to collect and report all validation errors at once
 /// instead of failing on the first error.
-#[derive(Debug, Error, Diagnostic)]
+#[derive(Debug, Error)]
 #[error("multiple errors occurred ({} total)", errors.len())]
-#[diagnostic(code(pitchfork::multiple_errors))]
 #[allow(dead_code)]
 pub struct MultipleErrors {
-    #[related]
     pub errors: Vec<Box<dyn Diagnostic + Send + Sync + 'static>>,
+}
+
+impl Diagnostic for MultipleErrors {
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(std::borrow::Cow::Borrowed("pitchfork::multiple_errors"))
+    }
+
+    fn related(&self) -> Vec<&dyn Diagnostic> {
+        self.errors
+            .iter()
+            .map(|e| e.as_ref() as &dyn Diagnostic)
+            .collect()
+    }
 }
 
 #[allow(dead_code)]

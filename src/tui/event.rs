@@ -2,7 +2,6 @@ use crate::Result;
 use crate::daemon_id::DaemonId;
 use crate::tui::app::{App, EditMode, PendingAction, View};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use miette::IntoDiagnostic;
 
 pub enum Action {
     Quit,
@@ -25,7 +24,7 @@ pub enum Action {
 }
 
 pub fn handle_event(app: &mut App) -> Result<Option<Action>> {
-    let event = event::read().into_diagnostic()?;
+    let event = event::read()?;
 
     match event {
         Event::Key(key) => {

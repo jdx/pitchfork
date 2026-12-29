@@ -17,14 +17,13 @@ impl ShellExec {
         #[cfg(windows)]
         {
             use crate::shell::ShellScript;
-            use miette::IntoDiagnostic;
             use windows_sys::Win32::System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler};
 
             let Some((program, args)) = self.command.split_first() else {
-                miette::bail!("shell-exec requires a shell and a script");
+                jdx_err::bail!("shell-exec requires a shell and a script");
             };
             let Some((script, options)) = args.split_last() else {
-                miette::bail!("shell-exec requires a script");
+                jdx_err::bail!("shell-exec requires a script");
             };
 
             // Keep the bridge alive while the shell handles Ctrl+C. A handler
@@ -33,7 +32,7 @@ impl ShellExec {
                 i32::from(event == CTRL_C_EVENT)
             }
             if unsafe { SetConsoleCtrlHandler(Some(handle_interrupt), 1) } == 0 {
-                return Err(std::io::Error::last_os_error()).into_diagnostic();
+                return Err(jdx_err::Report::from(std::io::Error::last_os_error()));
             }
 
             // Inherit the existing console, including an invisible console.
@@ -42,13 +41,12 @@ impl ShellExec {
             let status = tokio::process::Command::new(program)
                 .shell_script(program, options, script)
                 .status()
-                .await
-                .into_diagnostic()?;
+                .await?;
             std::process::exit(status.code().unwrap_or(1));
         }
         #[cfg(not(windows))]
         {
-            miette::bail!("shell-exec is only used on Windows");
+            jdx_err::bail!("shell-exec is only used on Windows");
         }
     }
 }

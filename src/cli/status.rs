@@ -82,7 +82,7 @@ impl Status {
                     match config.daemons.get(&qualified_id) {
                         Some(dc) => (build_placeholder_daemon(&qualified_id, dc), true),
                         None => {
-                            miette::bail!("Daemon {} not found", qualified_id);
+                            jdx_err::bail!("Daemon {} not found", qualified_id);
                         }
                     }
                 }

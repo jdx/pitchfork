@@ -57,10 +57,10 @@ itertools = "0.16"
 jaq-core = "3"
 jaq-json = "2"
 jaq-std = "3"
+jdx-err = { version = "0.1", features = ["cli"] }
 log = { version = "0.4", features = ["serde"] }
 mdns-sd = "0.23"
 mise-dotenv = "2026"
-miette = { version = "7", features = ["fancy"] }
 notify = { version = "9" }
 notify-debouncer-full = "0.8"
 once_cell = "1"

@@ -6,7 +6,7 @@ use crate::ipc::client::IpcClient;
 use crate::pitchfork_toml::{PitchforkToml, is_global_config, project_dir_for_config};
 use crate::procs::PROCS;
 use crate::state_file::StateFile;
-use miette::WrapErr;
+use jdx_err::WrapErr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -183,7 +183,7 @@ impl Stop {
         // The prompt reads stdin synchronously.
         tokio::task::spawn_blocking(move || confirm_outside_project(&outside))
             .await
-            .map_err(|e| miette::miette!("confirmation prompt failed: {e}"))?
+            .map_err(|e| jdx_err::err!("confirmation prompt failed: {e}"))?
     }
 
     /// With no supervisor, nothing pitchfork manages is running unless a
@@ -264,10 +264,10 @@ impl Stop {
                 leaderless.join("; ")
             );
         }
-        Err(miette::miette!(
-            help = help,
+        Err(jdx_err::err!(
             "supervisor is not running, but daemons it started are still running: {list}"
-        ))
+        )
+        .help(help))
     }
 
     /// Whether no daemon was named or selected, so the command picks
@@ -360,27 +360,26 @@ fn confirm_outside_project(outside: &[DaemonId]) -> Result<()> {
         .join("\n");
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if !interactive {
-        miette::bail!(
-            help = "re-run with --force to stop them, or use --local to stop only this \
-                    project's daemons",
-            "--all would stop daemons outside this project:\n{list}"
+        return Err(
+            jdx_err::err!("--all would stop daemons outside this project:\n{list}").help(
+                "re-run with --force to stop them, or use --local to stop only this \
+                 project's daemons",
+            ),
         );
     }
     eprintln!("This will stop the following daemons outside this project:\n{list}");
     eprint!("Stop all daemons? [y/N] ");
     std::io::stderr()
         .flush()
-        .map_err(|e| miette::miette!("Failed to write prompt: {e}"))?;
+        .map_err(|e| jdx_err::err!("Failed to write prompt: {e}"))?;
     let mut answer = String::new();
     std::io::stdin()
         .lock()
         .read_line(&mut answer)
-        .map_err(|e| miette::miette!("Failed to read confirmation: {e}"))?;
+        .map_err(|e| jdx_err::err!("Failed to read confirmation: {e}"))?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        miette::bail!(
-            help = "use --local to stop only this project's daemons",
-            "Aborted, no daemons were stopped"
-        );
+        return Err(jdx_err::err!("Aborted, no daemons were stopped")
+            .help("use --local to stop only this project's daemons"));
     }
     Ok(())
 }

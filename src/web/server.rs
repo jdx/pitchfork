@@ -159,7 +159,7 @@ async fn web_tls_config(cert: &str, key: &str) -> Result<Option<Arc<rustls::Serv
     use rustls_pemfile::{certs, private_key};
 
     if let Some(problem) = tls_pair_problem(cert, key) {
-        miette::bail!("{problem}");
+        jdx_err::bail!("{problem}");
     }
     if cert.is_empty() {
         return Ok(None);
@@ -169,30 +169,30 @@ async fn web_tls_config(cert: &str, key: &str) -> Result<Option<Arc<rustls::Serv
 
     let cert_pem = tokio::fs::read(cert_path)
         .await
-        .map_err(|e| miette::miette!("Failed to read web.tls_cert {}: {e}", cert_path.display()))?;
+        .map_err(|e| jdx_err::err!("Failed to read web.tls_cert {}: {e}", cert_path.display()))?;
     let key_pem = tokio::fs::read(key_path)
         .await
-        .map_err(|e| miette::miette!("Failed to read web.tls_key {}: {e}", key_path.display()))?;
+        .map_err(|e| jdx_err::err!("Failed to read web.tls_key {}: {e}", key_path.display()))?;
 
     let cert_ders: Vec<CertificateDer<'static>> = certs(&mut cert_pem.as_slice())
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| miette::miette!("Failed to parse {}: {e}", cert_path.display()))?;
+        .map_err(|e| jdx_err::err!("Failed to parse {}: {e}", cert_path.display()))?;
     if cert_ders.is_empty() {
-        miette::bail!("No certificates found in {}", cert_path.display());
+        jdx_err::bail!("No certificates found in {}", cert_path.display());
     }
     let key_der = private_key(&mut key_pem.as_slice())
-        .map_err(|e| miette::miette!("Failed to parse {}: {e}", key_path.display()))?
-        .ok_or_else(|| miette::miette!("No private key found in {}", key_path.display()))?;
+        .map_err(|e| jdx_err::err!("Failed to parse {}: {e}", key_path.display()))?
+        .ok_or_else(|| jdx_err::err!("No private key found in {}", key_path.display()))?;
 
     // Install ring as the default CryptoProvider if none has been set yet.
     let _ = crate::tls::ring_provider().install_default();
 
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
-        .map_err(|e| miette::miette!("Failed to use the key in {}: {e}", key_path.display()))?;
+        .map_err(|e| jdx_err::err!("Failed to use the key in {}: {e}", key_path.display()))?;
     rustls::sign::CertifiedKey::new(cert_ders.clone(), signing_key)
         .keys_match()
         .map_err(|e| {
-            miette::miette!(
+            jdx_err::err!(
                 "web.tls_key {} does not match web.tls_cert {}: {e}",
                 key_path.display(),
                 cert_path.display()
@@ -202,10 +202,10 @@ async fn web_tls_config(cert: &str, key: &str) -> Result<Option<Arc<rustls::Serv
     let provider = Arc::new(crate::tls::ring_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| miette::miette!("Failed to build TLS configuration: {e}"))?
+        .map_err(|e| jdx_err::err!("Failed to build TLS configuration: {e}"))?
         .with_no_client_auth()
         .with_single_cert(cert_ders, key_der)
-        .map_err(|e| miette::miette!("Failed to build TLS configuration: {e}"))?;
+        .map_err(|e| jdx_err::err!("Failed to build TLS configuration: {e}"))?;
     // Advertise HTTP/2 and HTTP/1.1 via ALPN so browsers can multiplex the
     // dashboard's polling and SSE requests over one connection.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -273,7 +273,7 @@ async fn try_bind(
 ) -> Result<(tokio::net::TcpListener, u16)> {
     let ip_addr: std::net::IpAddr = bind_address
         .parse()
-        .map_err(|e| miette::miette!("Invalid bind address '{}': {}", bind_address, e))?;
+        .map_err(|e| jdx_err::err!("Invalid bind address '{}': {}", bind_address, e))?;
 
     let mut last_error = None;
     for offset in 0..port_attempts {
@@ -284,7 +284,7 @@ async fn try_bind(
             Ok(listener) => {
                 let actual_port = listener
                     .local_addr()
-                    .map_err(|e| miette::miette!("Failed to inspect bound port: {}", e))?;
+                    .map_err(|e| jdx_err::err!("Failed to inspect bound port: {}", e))?;
                 return Ok((listener, actual_port.port()));
             }
             Err(e) => {
@@ -294,7 +294,7 @@ async fn try_bind(
         }
     }
 
-    Err(miette::miette!(
+    Err(jdx_err::err!(
         "Failed to bind: tried ports {}-{}, all in use. Last error: {}",
         port,
         port.saturating_add(port_attempts - 1),
@@ -383,7 +383,7 @@ pub async fn serve(port: u16, web_path: Option<String>) -> Result<()> {
         Some(tls_config) => serve_tls(listener, app, tls_config).await,
         None => axum::serve(listener, app)
             .await
-            .map_err(|e| miette::miette!("Web server error: {}", e)),
+            .map_err(|e| jdx_err::err!("Web server error: {}", e)),
     }
 }
 
@@ -427,7 +427,7 @@ pub async fn serve_api(port: u16, _web_path: Option<String>) -> Result<()> {
 
     axum::serve(listener, app)
         .await
-        .map_err(|e| miette::miette!("API server error: {}", e))
+        .map_err(|e| jdx_err::err!("API server error: {}", e))
 }
 
 #[cfg(test)]

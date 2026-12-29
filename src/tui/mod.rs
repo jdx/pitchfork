@@ -16,7 +16,6 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use log::LevelFilter;
-use miette::IntoDiagnostic;
 use ratatui::prelude::*;
 use std::io;
 use std::sync::Arc;
@@ -116,11 +115,11 @@ async fn launch(namespace_filter: NamespaceFilter, compact: bool, resources: boo
     log::set_max_level(LevelFilter::Off);
 
     // Setup terminal
-    enable_raw_mode().into_diagnostic()?;
+    enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).into_diagnostic()?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).into_diagnostic()?;
+    let mut terminal = Terminal::new(backend)?;
 
     // Run with cleanup guaranteed
     let result = run_with_cleanup(&mut terminal, namespace_filter, compact, resources).await;
@@ -187,7 +186,7 @@ async fn run_app(
 
     loop {
         // Draw UI
-        terminal.draw(|f| ui::draw(f, app)).into_diagnostic()?;
+        terminal.draw(|f| ui::draw(f, app))?;
 
         // Drain completed background task results
         while let Ok(result) = rx.try_recv() {
@@ -421,7 +420,7 @@ async fn run_app(
         }
 
         // Handle events with timeout
-        if crossterm::event::poll(tick_rate).into_diagnostic()?
+        if crossterm::event::poll(tick_rate)?
             && let Some(action) = event::handle_event(app)?
         {
             match action {

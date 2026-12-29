@@ -1,6 +1,5 @@
 use crate::Result;
 use crate::cli::Cli;
-use miette::IntoDiagnostic as _;
 use tokio::io::AsyncWriteExt as _;
 
 /// Generates a usage spec for the CLI
@@ -27,11 +26,8 @@ impl Usage {
             include_str!("../../pitchfork-extras.usage.kdl")
         );
         let mut stdout = tokio::io::stdout();
-        stdout
-            .write_all(rendered.as_bytes())
-            .await
-            .into_diagnostic()?;
-        stdout.flush().await.into_diagnostic()?;
+        stdout.write_all(rendered.as_bytes()).await?;
+        stdout.flush().await?;
         Ok(())
     }
 }

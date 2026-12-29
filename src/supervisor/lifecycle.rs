@@ -22,7 +22,6 @@ use crate::shell::{HideConsoleWindow, Shell, ShellScript, mise_shell_words};
 use crate::supervisor::state::UpsertDaemonOpts;
 use crate::{Result, env};
 use indexmap::IndexMap;
-use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashMap;
@@ -1947,13 +1946,13 @@ impl Supervisor {
             let slave_file = std::fs::File::from(
                 pair.slave
                     .try_clone()
-                    .map_err(|e| miette::miette!("failed to dup slave PTY fd: {e}"))?,
+                    .map_err(|e| jdx_err::err!("failed to dup slave PTY fd: {e}"))?,
             );
             cmd.stdin(std::process::Stdio::from(slave_file.try_clone().map_err(
-                |e| miette::miette!("failed to clone slave PTY fd for stdin: {e}"),
+                |e| jdx_err::err!("failed to clone slave PTY fd for stdin: {e}"),
             )?));
             cmd.stdout(std::process::Stdio::from(slave_file.try_clone().map_err(
-                |e| miette::miette!("failed to clone slave PTY fd for stdout: {e}"),
+                |e| jdx_err::err!("failed to clone slave PTY fd for stdout: {e}"),
             )?));
             cmd.stderr(std::process::Stdio::from(slave_file));
         } else if let Some(writer) = sink_writer.take() {
@@ -1961,7 +1960,7 @@ impl Supervisor {
             // to a pipe this process does not read. See supervisor::log_sink.
             let dup = writer
                 .try_clone()
-                .map_err(|e| miette::miette!("failed to dup log pipe for stderr: {e}"))?;
+                .map_err(|e| jdx_err::err!("failed to dup log pipe for stderr: {e}"))?;
             cmd.stdout(std::process::Stdio::from(writer))
                 .stderr(std::process::Stdio::from(dup));
         } else {
@@ -1973,7 +1972,7 @@ impl Supervisor {
         if let Some(writer) = sink_writer.take() {
             let dup = writer
                 .try_clone()
-                .map_err(|e| miette::miette!("failed to dup log pipe for stderr: {e}"))?;
+                .map_err(|e| jdx_err::err!("failed to dup log pipe for stderr: {e}"))?;
             cmd.stdout(std::process::Stdio::from(writer))
                 .stderr(std::process::Stdio::from(dup));
         } else {
@@ -2053,7 +2052,7 @@ impl Supervisor {
         // basis, and run_once runs once per retry attempt, so a daemon that
         // consistently fails to spawn would otherwise accumulate sinks.
         // A failed spawn returns here; the sink is terminated by PendingSink.
-        let mut child = cmd.spawn().into_diagnostic()?;
+        let mut child = cmd.spawn()?;
         // In a job of its own, so its whole process tree can be stopped; see
         // `win_job`.
         #[cfg(windows)]
@@ -3149,7 +3148,10 @@ impl Supervisor {
             let readiness_failed = ready_fail_kill.is_some();
             let mut termination_error = None;
             if let Some(kill) = ready_fail_kill {
-                let result = kill.await.into_diagnostic().and_then(|result| result);
+                let result = kill
+                    .await
+                    .map_err(jdx_err::Report::from)
+                    .and_then(|result| result);
                 let failure = match result {
                     Ok(_) => {
                         // The process is gone; free its ports and its share
@@ -3459,7 +3461,7 @@ impl Supervisor {
                 response
             });
             if wait_ready {
-                completion.await.into_diagnostic()
+                completion.await.map_err(jdx_err::Report::from)
             } else {
                 Ok(started)
             }
@@ -3823,23 +3825,21 @@ fn resolve_configured_user(user: &str) -> Result<RunIdentity> {
     if user.chars().all(|c| c.is_ascii_digit()) {
         let uid = user
             .parse::<u32>()
-            .map_err(|e| miette::miette!("invalid run user UID '{}': {}", user, e))?;
-        let user_record = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
-            .into_diagnostic()?
-            .ok_or_else(|| miette::miette!("run user UID '{}' does not exist", user))?;
+            .map_err(|e| jdx_err::err!("invalid run user UID '{}': {}", user, e))?;
+        let user_record = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))?
+            .ok_or_else(|| jdx_err::err!("run user UID '{}' does not exist", user))?;
         return run_identity_from_user_record(user_record);
     }
 
-    let user_record = nix::unistd::User::from_name(user)
-        .into_diagnostic()?
-        .ok_or_else(|| miette::miette!("run user '{}' does not exist", user))?;
+    let user_record = nix::unistd::User::from_name(user)?
+        .ok_or_else(|| jdx_err::err!("run user '{}' does not exist", user))?;
     run_identity_from_user_record(user_record)
 }
 
 #[cfg(unix)]
 fn run_identity_from_user_record(user: nix::unistd::User) -> Result<RunIdentity> {
     let username = CString::new(user.name)
-        .map_err(|e| miette::miette!("run user name contains an interior nul byte: {}", e))?;
+        .map_err(|e| jdx_err::err!("run user name contains an interior nul byte: {}", e))?;
     Ok(RunIdentity::Switch {
         uid: user.uid,
         gid: user.gid,
@@ -3883,7 +3883,7 @@ fn ensure_can_use_identity(
     if current_uid.is_root() {
         return Ok(());
     }
-    Err(miette::miette!(
+    Err(jdx_err::err!(
         "daemon is configured to run as '{}', but the supervisor is running as uid={} gid={}. Restart the supervisor with sudo to switch to uid={} gid={}, or choose a user matching the supervisor.",
         configured_user,
         current_uid.as_raw(),
@@ -4123,11 +4123,10 @@ async fn check_ports_available(
             // If any candidate port is 0 but the original expected port wasn't 0,
             // it means we've wrapped around and should stop
             if candidate_ports.contains(&0) && !expected_ports.contains(&0) {
-                return Err(PortError::NoAvailablePort {
+                return Err(jdx_err::Report::diagnostic(PortError::NoAvailablePort {
                     start_port: expected_ports[0],
                     attempts: bump_offset + 1,
-                }
-                .into());
+                }));
             }
             if bump_offset > 0 {
                 info!("ports {expected_ports:?} bumped by {bump_offset} to {candidate_ports:?}");
@@ -4140,33 +4139,30 @@ async fn check_ports_available(
             && !auto_bump
             && let Some((port, daemon)) = conflicting_claim
         {
-            return Err(PortError::Claimed {
+            return Err(jdx_err::Report::diagnostic(PortError::Claimed {
                 port,
                 daemon: daemon.to_string(),
-            }
-            .into());
+            }));
         }
         if bump_offset == 0
             && !auto_bump
             && let Some((port, address)) = conflicting_port
         {
             let (pid, process) = identify_port_owner(port, address).await;
-            return Err(PortError::InUse {
+            return Err(jdx_err::Report::diagnostic(PortError::InUse {
                 port,
                 address: Some(shown_address(address)),
                 process,
                 pid,
-            }
-            .into());
+            }));
         }
     }
 
     // No available ports found after max attempts
-    Err(PortError::NoAvailablePort {
+    Err(jdx_err::Report::diagnostic(PortError::NoAvailablePort {
         start_port: expected_ports[0],
         attempts: max_attempts + 1,
-    }
-    .into())
+    }))
 }
 
 /// Check whether a port is currently in use by attempting to bind on multiple addresses.
@@ -4329,7 +4325,7 @@ async fn identify_port_owner(port: u16, conflict: std::net::IpAddr) -> (u32, Str
 }
 
 /// The response to a start whose port check ([`claim_ports`]) failed.
-fn port_error_response(error: &miette::Report) -> IpcResponse {
+fn port_error_response(error: &jdx_err::Report) -> IpcResponse {
     match error.downcast_ref::<PortError>() {
         Some(PortError::InUse {
             port,

@@ -8,7 +8,6 @@ use std::thread;
 
 use crate::{env, ui};
 use log::{Level, LevelFilter, Metadata, Record};
-use miette::IntoDiagnostic;
 use once_cell::sync::Lazy;
 
 /// Atomic level storage so settings can update log levels after init.
@@ -217,5 +216,5 @@ fn init_log_file(log_file: &Path) -> Result<File> {
         .create(true)
         .append(true)
         .open(log_file)
-        .into_diagnostic()
+        .map_err(jdx_err::Report::from)
 }

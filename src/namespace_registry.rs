@@ -13,7 +13,7 @@ use crate::pitchfork_toml::{
     NamespaceEntry, NamespaceEntryRaw, PitchforkToml, invalidate_config_cache,
 };
 use indexmap::IndexMap;
-use miette::{IntoDiagnostic, WrapErr};
+use jdx_err::WrapErr;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::path::Path;
@@ -36,16 +36,14 @@ fn read_file(path: &Path) -> Result<IndexMap<String, NamespaceEntry>> {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(IndexMap::new()),
         Err(source) => {
-            return Err(FileError::ReadError {
+            return Err(jdx_err::Report::diagnostic(FileError::ReadError {
                 path: path.to_path_buf(),
                 source,
-            }
-            .into());
+            }));
         }
     };
-    let raw: Registrations = toml::from_str(&content)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
+    let raw: Registrations =
+        toml::from_str(&content).wrap_err_with(|| format!("failed to parse {}", path.display()))?;
     Ok(raw
         .namespaces
         .into_iter()
@@ -55,7 +53,6 @@ fn read_file(path: &Path) -> Result<IndexMap<String, NamespaceEntry>> {
 
 fn lock(path: &Path) -> Result<Lock> {
     xx::fslock::get(path, false)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to acquire lock on {}", path.display()))
 }
 
@@ -124,20 +121,19 @@ impl Editor {
         let config_path = &*env::PITCHFORK_GLOBAL_CONFIG_USER;
         let registry_path = &*env::PITCHFORK_NAMESPACE_REGISTRY;
         if let Some(parent) = config_path.parent() {
-            std::fs::create_dir_all(parent)
-                .into_diagnostic()
-                .wrap_err_with(|| {
-                    format!("failed to create config directory {}", parent.display())
-                })?;
+            std::fs::create_dir_all(parent).wrap_err_with(|| {
+                format!("failed to create config directory {}", parent.display())
+            })?;
         }
         let config_lock = lock(config_path)?;
         let registry_lock = lock(registry_path)?;
         let mut config = if config_path.exists() {
-            let raw =
-                std::fs::read_to_string(config_path).map_err(|source| FileError::ReadError {
+            let raw = std::fs::read_to_string(config_path).map_err(|source| {
+                jdx_err::Report::diagnostic(FileError::ReadError {
                     path: config_path.to_path_buf(),
                     source,
-                })?;
+                })
+            })?;
             PitchforkToml::parse_str(&raw, config_path)?
         } else {
             PitchforkToml::new(config_path.clone())
@@ -246,18 +242,22 @@ impl Editor {
 
 /// Delete the `[namespaces]` tables of `path`, leaving the rest as written.
 fn strip_namespaces(path: &Path) -> Result<()> {
-    let content = std::fs::read_to_string(path).map_err(|source| FileError::ReadError {
-        path: path.to_path_buf(),
-        source,
+    let content = std::fs::read_to_string(path).map_err(|source| {
+        jdx_err::Report::diagnostic(FileError::ReadError {
+            path: path.to_path_buf(),
+            source,
+        })
     })?;
     let Some(kept) = without_namespaces(&content)
         .wrap_err_with(|| format!("failed to parse {}", path.display()))?
     else {
         return Ok(());
     };
-    xx::file::write(path, kept).map_err(|e| FileError::WriteError {
-        path: path.to_path_buf(),
-        details: Some(e.to_string()),
+    xx::file::write(path, kept).map_err(|e| {
+        jdx_err::Report::diagnostic(FileError::WriteError {
+            path: path.to_path_buf(),
+            details: Some(e.to_string()),
+        })
     })?;
     invalidate_config_cache();
     Ok(())
@@ -269,7 +269,7 @@ fn strip_namespaces(path: &Path) -> Result<()> {
 /// Every other line is kept byte for byte, so that no comment can move. Comments
 /// on the removed lines, and those directly above a removed header, go too.
 fn without_namespaces(content: &str) -> Result<Option<String>> {
-    let doc = Document::parse(content).into_diagnostic()?;
+    let doc = Document::parse(content)?;
     let Some((key, item)) = doc.as_table().get_key_value("namespaces") else {
         return Ok(None);
     };
@@ -308,10 +308,10 @@ fn without_namespaces(content: &str) -> Result<Option<String>> {
 
     // Cutting lines must change nothing else. Should some layout defeat it,
     // rewrite from the parsed document instead.
-    let mut expected: toml::Table = toml::from_str(content).into_diagnostic()?;
+    let mut expected: toml::Table = toml::from_str(content)?;
     expected.remove("namespaces");
     if toml::from_str::<toml::Table>(&kept).ok() != Some(expected) {
-        let mut doc: DocumentMut = content.parse().into_diagnostic()?;
+        let mut doc: DocumentMut = content.parse()?;
         doc.remove("namespaces");
         kept = doc.to_string();
     }
@@ -338,13 +338,17 @@ fn write_registry(path: &Path, entries: &IndexMap<String, NamespaceEntry>) -> Re
             .map(|(name, entry)| (name.clone(), entry.into()))
             .collect(),
     };
-    let content = toml::to_string(&raw).map_err(|source| FileError::SerializeError {
-        path: path.to_path_buf(),
-        source,
+    let content = toml::to_string(&raw).map_err(|source| {
+        jdx_err::Report::diagnostic(FileError::SerializeError {
+            path: path.to_path_buf(),
+            source,
+        })
     })?;
-    xx::file::write(path, content).map_err(|e| FileError::WriteError {
-        path: path.to_path_buf(),
-        details: Some(e.to_string()),
+    xx::file::write(path, content).map_err(|e| {
+        jdx_err::Report::diagnostic(FileError::WriteError {
+            path: path.to_path_buf(),
+            details: Some(e.to_string()),
+        })
     })?;
     // `sudo pitchfork proxy add` must not leave the user a root-owned file.
     #[cfg(unix)]

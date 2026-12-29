@@ -7,7 +7,6 @@ use crate::resources::{
     ReservationInfo, ResourceRequest, ResourceSnapshot, budget_display, capacity_display,
     elapsed_display, unix_now,
 };
-use miette::IntoDiagnostic;
 
 /// Show the resource budget and who holds or waits for it
 #[derive(Debug, usage_rs::Args)]
@@ -50,9 +49,7 @@ impl Resources {
     pub async fn run(&self) -> Result<()> {
         let ipc = IpcClient::connect(true).await?;
         let snapshot = ipc.get_resources().await?;
-        let machine = tokio::task::spawn_blocking(join::snapshot)
-            .await
-            .into_diagnostic()?;
+        let machine = tokio::task::spawn_blocking(join::snapshot).await?;
         if self.json {
             let (machine, machine_error) = match machine {
                 Some(Ok(machine)) => (Some(machine), None),

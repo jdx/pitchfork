@@ -169,7 +169,7 @@ fn lookup_user(spec: &str) -> Option<InvokingUser> {
 /// root login shell records nothing and keeps a plain root service.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn boot_service_invoking_user() -> crate::Result<Option<String>> {
-    if let Some(user) = INVOKING_USER.clone().map_err(|e| miette::miette!(e))? {
+    if let Some(user) = INVOKING_USER.clone().map_err(|e| jdx_err::err!(e))? {
         return Ok(Some(service_user_spec(&user)));
     }
     if !nix::unistd::Uid::effective().is_root() {
@@ -182,7 +182,7 @@ pub fn boot_service_invoking_user() -> crate::Result<Option<String>> {
         return Ok(None);
     };
     let user = lookup_user(&sudo_user)
-        .ok_or_else(|| miette::miette!("could not look up the sudo-calling user '{sudo_user}'"))?;
+        .ok_or_else(|| jdx_err::err!("could not look up the sudo-calling user '{sudo_user}'"))?;
     Ok(Some(service_user_spec(&user)))
 }
 

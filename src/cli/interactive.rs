@@ -17,7 +17,7 @@ use std::io::IsTerminal;
 /// to avoid side effects when the command is non-interactive.
 pub(crate) fn require_interactive_terminal() -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        miette::bail!(
+        jdx_err::bail!(
             "No daemon ID specified. Provide one or more daemon IDs, \
              or run in an interactive terminal to use the selection prompt."
         );
@@ -36,7 +36,7 @@ pub(crate) fn select_daemons_interactively(
     action: &str,
 ) -> Result<Vec<DaemonId>> {
     if candidates.is_empty() {
-        miette::bail!("No daemons available to {action}");
+        jdx_err::bail!("No daemons available to {action}");
     }
 
     // Defense-in-depth: caller should have checked already, but verify again
@@ -58,14 +58,14 @@ pub(crate) fn select_daemons_interactively(
 
     let selected: Vec<DaemonId> = ms.run().map_err(|e| {
         if e.kind() == std::io::ErrorKind::Interrupted {
-            miette::miette!("Selection cancelled")
+            jdx_err::err!("Selection cancelled")
         } else {
-            miette::miette!("Interactive selection failed: {e}")
+            jdx_err::err!("Interactive selection failed: {e}")
         }
     })?;
 
     if selected.is_empty() {
-        miette::bail!("No daemons selected");
+        jdx_err::bail!("No daemons selected");
     }
 
     Ok(selected)

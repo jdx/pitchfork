@@ -1,7 +1,6 @@
 use crate::Result;
 use crate::ipc::client::IpcClient;
 use crate::{daemon_id::DaemonId, env, pitchfork_toml::PitchforkToml};
-use miette::IntoDiagnostic;
 
 fn resolve_daemon_filters<F>(ids: &[String], local_namespace: F) -> Result<Vec<DaemonId>>
 where
@@ -98,8 +97,7 @@ impl Clean {
             let report = tokio::task::spawn_blocking(move || {
                 PitchforkToml::prune_stale_registrations(&keep, &namespaces)
             })
-            .await
-            .into_diagnostic()??;
+            .await??;
             if !report.is_empty() {
                 info!(
                     "Pruned {} namespace(s), {} slug(s) and {} config file(s) whose paths no longer exist",

@@ -352,7 +352,7 @@ async fn build_daemon_entries() -> crate::Result<Vec<ApiDaemonEntry>> {
     let stats_map = if !pids.is_empty() {
         tokio::task::spawn_blocking(move || PROCS.refresh_and_get_batch_stats_if_stale(&pids))
             .await
-            .map_err(|e| miette::miette!("process stats refresh failed: {e}"))?
+            .map_err(|e| jdx_err::err!("process stats refresh failed: {e}"))?
     } else {
         std::collections::HashMap::new()
     };

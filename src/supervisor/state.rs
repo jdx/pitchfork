@@ -367,10 +367,10 @@ impl Supervisor {
             let cmd = config
                 .run
                 .argv()
-                .map_err(|e| miette::miette!("failed to parse command for daemon {id}: {e}"))?;
+                .map_err(|e| jdx_err::err!("failed to parse command for daemon {id}: {e}"))?;
             let mut opts = config.to_run_options(&id, cmd);
             opts.config_hash =
-                Some(crate::ipc::batch::config_hash(&opts).map_err(|e| miette::miette!("{e}"))?);
+                Some(crate::ipc::batch::config_hash(&opts).map_err(|e| jdx_err::err!("{e}"))?);
             // A client's start resolves these from the daemon's project before
             // it reaches the supervisor, which would otherwise use its own
             // settings. Rendering assumed the project's, so launch has to as well.
@@ -386,13 +386,13 @@ impl Supervisor {
                 opts.ready_delay = Some(
                     settings
                         .general_ready_delay_secs()
-                        .map_err(|e| miette::miette!("{e}"))?,
+                        .map_err(|e| jdx_err::err!("{e}"))?,
                 );
             }
             Ok(opts)
         })
         .await
-        .map_err(|e| miette::miette!("rendering daemon config panicked: {e}"))?
+        .map_err(|e| jdx_err::err!("rendering daemon config panicked: {e}"))?
     }
 
     /// Upsert a daemon's state, merging with existing values
@@ -596,7 +596,7 @@ impl Supervisor {
         let mut state_file = self.state_file.lock().await;
         let exists = state_file.daemons.contains_key(id) || config.daemons.contains_key(id);
         if !exists {
-            return Err(miette::miette!("daemon '{}' not found", id));
+            return Err(jdx_err::err!("daemon '{}' not found", id));
         }
         let result = state_file.enable_daemon(id);
         Ok(result)
@@ -606,7 +606,7 @@ impl Supervisor {
     pub async fn disable(&self, id: &DaemonId) -> Result<bool> {
         info!("disabling daemon: {id}");
         let config = PitchforkToml::all_merged_all_namespaces().await?;
-        let not_found = || miette::miette!("daemon '{}' not found", id);
+        let not_found = || jdx_err::err!("daemon '{}' not found", id);
         // Checked before `stop_lock`, whose entries are never removed, so an
         // unknown ID does not leave one behind.
         if !config.daemons.contains_key(id)
@@ -828,10 +828,10 @@ impl Supervisor {
         dir: PathBuf,
     ) -> Result<Option<crate::state_file::ProjectSession>> {
         if pid == 0 {
-            return Err(miette::miette!("invalid host PID 0"));
+            return Err(jdx_err::err!("invalid host PID 0"));
         }
         if pid > i32::MAX as u32 {
-            return Err(miette::miette!("host PID {pid} exceeds i32::MAX"));
+            return Err(jdx_err::err!("host PID {pid} exceeds i32::MAX"));
         }
         PROCS.refresh_pids(&[pid]);
         let liveness_title = PROCS.title(pid);
@@ -842,7 +842,7 @@ impl Supervisor {
         // `project leave`.
         #[cfg(unix)]
         if !PROCS.is_running(pid) {
-            return Err(miette::miette!("host PID {pid} is not running"));
+            return Err(jdx_err::err!("host PID {pid} is not running"));
         }
         let mut state_file = self.state_file.lock().await;
         let previous = state_file.set_project_session(

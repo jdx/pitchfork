@@ -1,6 +1,6 @@
 use crate::trust::{self, TrustStore};
 use crate::{Result, env, extra_configs};
-use miette::bail;
+use jdx_err::bail;
 use std::path::{Path, PathBuf};
 
 /// Let a project start its daemons automatically

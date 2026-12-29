@@ -3,7 +3,7 @@
 use crate::Result;
 use crate::budget::protocol::Limit;
 use crate::config_types::MemoryLimit;
-use miette::{Context, IntoDiagnostic, bail};
+use jdx_err::{Context, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -106,11 +106,9 @@ impl Default for Config {
 impl Config {
     pub fn read(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
-            .into_diagnostic()
             .wrap_err_with(|| format!("cannot read {}", path.display()))?;
-        let config: Self = toml::from_str(&text)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("{} is not valid", path.display()))?;
+        let config: Self =
+            toml::from_str(&text).wrap_err_with(|| format!("{} is not valid", path.display()))?;
         config
             .budget()
             .wrap_err_with(|| format!("{} is not valid", path.display()))?;
@@ -158,7 +156,7 @@ mod tests {
     use super::*;
 
     fn parse(text: &str) -> Result<Limit> {
-        toml::from_str::<Config>(text).into_diagnostic()?.budget()
+        toml::from_str::<Config>(text)?.budget()
     }
 
     #[test]

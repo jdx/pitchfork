@@ -6,7 +6,6 @@ use super::{SUPERVISOR, Supervisor};
 use crate::Result;
 use crate::ipc::server::IpcServer;
 use crate::ipc::{IpcRequest, IpcResponse};
-use miette::IntoDiagnostic;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -180,8 +179,7 @@ impl Supervisor {
                     crate::settings::reload_settings();
                     crate::logger::apply_settings();
                 })
-                .await
-                .into_diagnostic()?;
+                .await?;
                 IpcResponse::ConfigReloaded
             }
             IpcRequest::ProjectEnter { pid, dir } => {

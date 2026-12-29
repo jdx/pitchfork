@@ -1946,7 +1946,7 @@ impl App {
         let editor = self
             .editor_state
             .as_mut()
-            .ok_or_else(|| miette::miette!("No editor state"))?;
+            .ok_or_else(|| jdx_err::err!("No editor state"))?;
 
         // Validate
         if !editor.validate() {
@@ -1959,7 +1959,7 @@ impl App {
 
         // Parse daemon ID from string
         let daemon_id = DaemonId::parse(&editor.daemon_id)
-            .map_err(|e| miette::miette!("Invalid daemon ID: {}", e))?;
+            .map_err(|e| jdx_err::err!("Invalid daemon ID: {}", e))?;
 
         // Read existing config (or create new)
         let mut config = PitchforkToml::read(&editor.config_path)?;
@@ -1970,7 +1970,7 @@ impl App {
             EditMode::Edit { original_id } => {
                 // Only a duplicate if ID changed AND new ID already exists
                 let original_daemon_id = DaemonId::parse(original_id)
-                    .map_err(|e| miette::miette!("Invalid original daemon ID: {}", e))?;
+                    .map_err(|e| jdx_err::err!("Invalid original daemon ID: {}", e))?;
                 original_daemon_id != daemon_id && config.daemons.contains_key(&daemon_id)
             }
         };
@@ -1983,7 +1983,7 @@ impl App {
         // Handle rename case
         if let EditMode::Edit { original_id } = &editor.mode {
             let original_daemon_id = DaemonId::parse(original_id)
-                .map_err(|e| miette::miette!("Invalid original daemon ID: {}", e))?;
+                .map_err(|e| jdx_err::err!("Invalid original daemon ID: {}", e))?;
             if original_daemon_id != daemon_id {
                 config.daemons.shift_remove(&original_daemon_id);
             }

@@ -3,7 +3,7 @@ use crate::cli::daemons::resolve_config_path;
 use crate::cli::json_output::{JsonSettingEntry, print_json};
 use crate::pitchfork_toml::PitchforkToml;
 use crate::settings::{SettingsPartial, settings_resolved};
-use miette::{IntoDiagnostic, bail};
+use jdx_err::bail;
 use usage_rs::config::{PropMeta, Registry, Resolved, Scope, SourceKind, Ty};
 
 const LOG_LEVEL_VALUES: &[&str] = &["trace", "debug", "info", "warn", "error"];
@@ -271,7 +271,7 @@ impl ExplainCmd {
 
         let resolved = settings_resolved();
         let explanation = usage_rs::config::explain(&resolved, key)
-            .ok_or_else(|| miette::miette!("unknown setting '{key}'"))?;
+            .ok_or_else(|| jdx_err::err!("unknown setting '{key}'"))?;
         print!("{explanation}");
         Ok(())
     }
@@ -298,13 +298,12 @@ impl SetCmd {
             let config_path_clone = config_path.clone();
             let result =
                 tokio::task::spawn_blocking(move || PitchforkToml::read(&config_path_clone))
-                    .await
-                    .into_diagnostic()?;
-            result.map_err(|e| miette::miette!("{e}"))?
+                    .await?;
+            result.map_err(|e| jdx_err::err!("{e}"))?
         } else {
             if let Some(parent) = config_path.parent() {
                 tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                    miette::miette!(
+                    jdx_err::err!(
                         "Failed to create config directory {}: {e}",
                         parent.display()
                     )
@@ -317,9 +316,8 @@ impl SetCmd {
         apply_setting_to_partial(&mut pt.settings, key, value)?;
 
         tokio::task::spawn_blocking(move || pt.write())
-            .await
-            .into_diagnostic()?
-            .map_err(|e| miette::miette!("{e}"))?;
+            .await?
+            .map_err(|e| jdx_err::err!("{e}"))?;
 
         let path_display = config_path.display();
         println!("set {key} = {value} in {path_display}");
@@ -457,7 +455,7 @@ fn apply_setting_to_partial(partial: &mut SettingsPartial, key: &str, value: &st
                 }
             }),
             "Integer" => toml::Value::Integer(value.parse::<i64>().map_err(|_| {
-                miette::miette!("invalid integer value '{value}'. Expected a number")
+                jdx_err::err!("invalid integer value '{value}'. Expected a number")
             })?),
             "Float" => toml::Value::Float(
                 value
@@ -465,14 +463,14 @@ fn apply_setting_to_partial(partial: &mut SettingsPartial, key: &str, value: &st
                     .ok()
                     .filter(|f| f.is_finite())
                     .ok_or_else(|| {
-                        miette::miette!("invalid number value '{value}'. Expected a number")
+                        jdx_err::err!("invalid number value '{value}'. Expected a number")
                     })?,
             ),
             _ => toml::Value::String(value.to_string()),
         };
 
     let mut table = toml::Table::try_from(&*partial)
-        .map_err(|e| miette::miette!("failed to serialize settings: {e}"))?;
+        .map_err(|e| jdx_err::err!("failed to serialize settings: {e}"))?;
     let parts: Vec<&str> = meta.key.split('.').collect();
     let mut cursor = &mut table;
     for part in &parts[..parts.len() - 1] {
@@ -480,12 +478,12 @@ fn apply_setting_to_partial(partial: &mut SettingsPartial, key: &str, value: &st
             .entry(part.to_string())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
-            .ok_or_else(|| miette::miette!("setting group '{part}' is not a table"))?;
+            .ok_or_else(|| jdx_err::err!("setting group '{part}' is not a table"))?;
     }
     cursor.insert(parts[parts.len() - 1].to_string(), toml_value);
     *partial = table
         .try_into()
-        .map_err(|e| miette::miette!("failed to apply setting '{key}': {e}"))?;
+        .map_err(|e| jdx_err::err!("failed to apply setting '{key}': {e}"))?;
 
     Ok(())
 }

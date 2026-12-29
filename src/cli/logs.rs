@@ -10,7 +10,6 @@ use crate::{Result, env};
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
 use console;
 use itertools::Itertools;
-use miette::IntoDiagnostic;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
@@ -575,8 +574,8 @@ impl Logs {
             // Validate the regex early so the user gets a clear CLI error
             // instead of a SQLite user-function failure at query time.
             let _ = regex::Regex::new(pattern)
-                .into_diagnostic()
-                .map_err(|e| miette::miette!("invalid regex pattern: {e}"))?;
+                .map_err(jdx_err::Report::from)
+                .map_err(|e| jdx_err::err!("invalid regex pattern: {e}"))?;
             filters.push(MessageFilter::Regex {
                 pattern: pattern.clone(),
             });
@@ -590,7 +589,7 @@ impl Logs {
             // Normalize the user-supplied level so "ERROR", "Error", "fatal"
             // all match the stored canonical form.
             let normalized = crate::log_parse::normalize_level_str(level).ok_or_else(|| {
-                miette::miette!(
+                jdx_err::err!(
                     "invalid level '{level}'; expected one of: \
                          error, err, fatal, critical, panic, alert, emerg, \
                          warn, warning, info, inf, information, notice, \
@@ -602,9 +601,9 @@ impl Logs {
         for pair in &self.field {
             let (key, value) = pair
                 .split_once('=')
-                .ok_or_else(|| miette::miette!("--field expects KEY=VALUE, got: {pair}"))?;
+                .ok_or_else(|| jdx_err::err!("--field expects KEY=VALUE, got: {pair}"))?;
             if key.is_empty() {
-                miette::bail!("--field key cannot be empty: {pair}");
+                jdx_err::bail!("--field key cannot be empty: {pair}");
             }
             // Whitelist key characters to prevent SQL injection via
             // json_extract path interpolation.
@@ -612,7 +611,7 @@ impl Logs {
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
             {
-                miette::bail!(
+                jdx_err::bail!(
                     "--field key may only contain alphanumeric, underscore, and dot; got: {key}"
                 );
             }
@@ -712,20 +711,20 @@ impl Logs {
                         debug!("Failed to get pager stdin, falling back to direct output");
                         let stdout = io::stdout();
                         let mut buf = io::BufWriter::new(stdout.lock());
-                        write_entries(&mut buf).into_diagnostic()?;
+                        write_entries(&mut buf)?;
                     }
                 }
                 Err(e) => {
                     debug!("Failed to spawn pager: {e}, falling back to direct output");
                     let stdout = io::stdout();
                     let mut buf = io::BufWriter::new(stdout.lock());
-                    write_entries(&mut buf).into_diagnostic()?;
+                    write_entries(&mut buf)?;
                 }
             }
         } else {
             let stdout = io::stdout();
             let mut buf = io::BufWriter::new(stdout.lock());
-            write_entries(&mut buf).into_diagnostic()?;
+            write_entries(&mut buf)?;
         }
 
         Ok(())
@@ -1060,8 +1059,7 @@ pub async fn tail_logs(
             for entry in &out {
                 date_buf.clear();
                 write!(date_buf, "{}", entry.timestamp.format(ts_format))
-                    .map_err(io::Error::other)
-                    .into_diagnostic()?;
+                    .map_err(io::Error::other)?;
                 write_formatted_log(
                     &mut buf,
                     entry,
@@ -1070,19 +1068,18 @@ pub async fn tail_logs(
                     strip_ansi,
                     show_timestamp,
                     raw,
-                )
-                .into_diagnostic()?;
+                )?;
             }
         }
     }
 }
 
 fn parse_datetime(s: &str) -> Result<DateTime<Local>> {
-    let naive_dt = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").into_diagnostic()?;
+    let naive_dt = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")?;
     Local
         .from_local_datetime(&naive_dt)
         .single()
-        .ok_or_else(|| miette::miette!("Invalid or ambiguous datetime: '{}'. ", s))
+        .ok_or_else(|| jdx_err::err!("Invalid or ambiguous datetime: '{}'. ", s))
 }
 
 /// Parse time input string into DateTime.
@@ -1103,7 +1100,7 @@ fn parse_time_input(s: &str, is_since: bool) -> Result<DateTime<Local>> {
         return Local
             .from_local_datetime(&naive_dt)
             .single()
-            .ok_or_else(|| miette::miette!("Invalid or ambiguous datetime: '{}'", s));
+            .ok_or_else(|| jdx_err::err!("Invalid or ambiguous datetime: '{}'", s));
     }
 
     // Try time-only format (HH:MM:SS or HH:MM)
@@ -1116,7 +1113,7 @@ fn parse_time_input(s: &str, is_since: bool) -> Result<DateTime<Local>> {
         let mut dt = Local
             .from_local_datetime(&naive_dt)
             .single()
-            .ok_or_else(|| miette::miette!("Invalid or ambiguous datetime: '{}'", s))?;
+            .ok_or_else(|| jdx_err::err!("Invalid or ambiguous datetime: '{}'", s))?;
 
         // If the interpreted time for today is in the future, assume the user meant yesterday
         // BUT only for --since. For --until, a future time today is valid.
@@ -1128,18 +1125,18 @@ fn parse_time_input(s: &str, is_since: bool) -> Result<DateTime<Local>> {
             dt = Local
                 .from_local_datetime(&naive_dt)
                 .single()
-                .ok_or_else(|| miette::miette!("Invalid or ambiguous datetime: '{}'", s))?;
+                .ok_or_else(|| jdx_err::err!("Invalid or ambiguous datetime: '{}'", s))?;
         }
         return Ok(dt);
     }
 
     if let Ok(duration) = humantime::parse_duration(s) {
         let now = Local::now();
-        let target = now - chrono::Duration::from_std(duration).into_diagnostic()?;
+        let target = now - chrono::Duration::from_std(duration)?;
         return Ok(target);
     }
 
-    Err(miette::miette!(
+    Err(jdx_err::err!(
         "Invalid time format: '{}'. Expected formats:\n\
          - Full datetime: \"YYYY-MM-DD HH:MM:SS\" or \"YYYY-MM-DD HH:MM\"\n\
          - Time only: \"HH:MM:SS\" or \"HH:MM\" (uses today's date)\n\
@@ -1157,7 +1154,7 @@ fn parse_time_only(s: &str) -> Result<NaiveTime> {
         return Ok(time);
     }
 
-    Err(miette::miette!("Invalid time format: '{}'", s))
+    Err(jdx_err::err!("Invalid time format: '{}'", s))
 }
 
 /// Prints error log lines in a styled block matching the startup logs format.

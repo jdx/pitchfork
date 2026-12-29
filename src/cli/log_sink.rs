@@ -126,9 +126,8 @@ impl LogSink {
         // returns; wait for it so nothing queued is lost on exit.
         let _ = writer.await;
 
-        read_result.map_err(|e| {
-            miette::miette!("log sink for {id} could not read the daemon's output: {e}")
-        })
+        read_result
+            .map_err(|e| jdx_err::err!("log sink for {id} could not read the daemon's output: {e}"))
     }
 }
 
