@@ -99,11 +99,11 @@ pub fn acquire(
         }
         if matches!(error, Error::TooMany(_)) {
             // The budget is there, so this is no reason to go without.
+            heard = Instant::now();
             if !std::mem::replace(&mut full, true) {
                 waiting(Waiting::Full(&error));
             }
             pause(FULL_PAUSE, &cancelled);
-            heard = Instant::now();
             continue;
         }
         if !error.is_temporary() || heard.elapsed() >= PATIENCE {
@@ -167,7 +167,8 @@ impl MachineLease {
                     Ok(Some(news)) => break news,
                     Ok(None) => {}
                     Err(e) => {
-                        // It was there until now.
+                        // It went away just now, not when it last had
+                        // something to say. A restart gets the whole time.
                         *heard = Instant::now();
                         return Err(e);
                     }
