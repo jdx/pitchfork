@@ -232,9 +232,8 @@ mod tests {
         let mut missing = vec![];
         for (cmd_path, flag_name, _) in FLAG_EFFECTS {
             if !find_command(cmd_path)
-                .flags
-                .iter()
-                .any(|flag| flag.flag.name == *flag_name)
+                .flags()
+                .any(|flag| flag.flag().name() == *flag_name)
             {
                 missing.push(format!("{cmd_path} --{flag_name}"));
             }
