@@ -61,10 +61,16 @@ jobs:
             exit 1
           fi
       - run: cargo nextest run
+      # nextest leaves out the examples in documentation.
+      - run: cargo test --doc --package pitchfork-client
+      - run: cargo build --package pitchfork-client --example reserve
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pitchfork-debug
-          path: target/debug/pitchfork
+          path: |
+            target/debug/pitchfork
+            target/debug/examples/reserve
+          if-no-files-found: error
 
   ci-bats:
     needs: build
@@ -137,8 +143,10 @@ jobs:
           cache-generation: v2
       - run: mise run build:ui
       - run: cargo nextest run budget
-      - run: cargo nextest run --test test_budget
+      - run: cargo nextest run --test test_budget --test test_client
+      - run: cargo nextest run --package pitchfork-client
       - run: cargo build
+      - run: cargo build --package pitchfork-client --example reserve
       - run: test/budget-install.sh
 
   # Windows coverage lives in this workflow (rather than a separate one) so the

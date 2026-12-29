@@ -2916,6 +2916,7 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "once_cell",
+ "pitchfork-client",
  "plist",
  "ratatui",
  "rcgen",
@@ -2954,6 +2955,19 @@ dependencies = [
  "windows-sys 0.101.0",
  "x509-parser",
  "xx",
+]
+
+[[package]]
+name = "pitchfork-client"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "thiserror 2.0.27",
 ]
 
 [[package]]

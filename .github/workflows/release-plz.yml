@@ -34,7 +34,7 @@ jobs:
       # short-lived publish token; see the crates.io auth step below.
       id-token: write
     outputs:
-      tag: ${{ steps.release-plz.outputs.releases && fromJSON(steps.release-plz.outputs.releases)[0].tag || '' }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,9 +52,10 @@ jobs:
           aube install
           aube run build
       # Exchanges this job's OIDC identity for a crates.io token that is valid
-      # for 30 minutes and scoped to this crate. The crate is configured on
-      # crates.io to accept publishes only from this workflow, so there is no
-      # long-lived registry token to leak or rotate.
+      # for 30 minutes and scoped to the crates that are configured on crates.io
+      # to accept publishes from this workflow: pitchfork-cli and
+      # pitchfork-client. So there is no long-lived registry token to leak or
+      # rotate.
       - name: Authenticate to crates.io
         id: crates-io-auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -75,6 +76,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+      # The jobs below build and publish pitchfork. A run can also release the
+      # client library, alone or together with it, and that has no binaries.
+      - name: Find the tag of pitchfork itself
+        id: tag
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          tag=$(jq -r 'map(select(.package_name == "pitchfork-cli"))[0].tag // empty' <<<"${RELEASES:-[]}")
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
 
   upload-assets:
     name: Upload assets

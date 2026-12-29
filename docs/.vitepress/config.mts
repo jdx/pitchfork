@@ -125,6 +125,10 @@ export default defineConfig({
           { text: "File locations", link: "/reference/file-locations" },
           { text: "HTTP API", link: "/reference/http-api" },
           {
+            text: "Shared budget protocol",
+            link: "/reference/budget-protocol",
+          },
+          {
             text: "CLI reference",
             link: "/cli/",
             collapsed: true,

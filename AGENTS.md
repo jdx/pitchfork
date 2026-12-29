@@ -64,6 +64,8 @@ Pitchfork is a daemon supervisor CLI with a **client-server architecture**:
 | `src/state_file.rs` | Persistent state management |
 | `src/daemon.rs` | Daemon struct and state |
 | `src/cli/start.rs` | Main "start daemon" command logic |
+| `src/budget/` | The budget service that a machine's accounts share (`pitchfork budget`), and how `exec` and daemons use it |
+| `crates/pitchfork-client/` | Library for other programs to reserve from that service; published separately |
 
 ### Background Watchers (in `src/supervisor/watchers.rs`)
 
@@ -98,6 +100,19 @@ Configs merge in order (later overrides earlier):
 
 **Partially generated:**
 - `docs/reference/settings.md` — hand-authored prose; the full per-setting reference is the generated `docs/cli/configuration.md` it links to.
+
+### The client library and its protocol
+
+`crates/pitchfork-client` speaks to the budget service over the protocol in
+`docs/reference/budget-protocol.md`, which is public and stable: programs in use were
+built against older versions of it.
+
+- Add fields, operations and values; don't change or remove any. Update the page.
+- `crates/pitchfork-client/tests/conversations/` has what the first clients and service
+  said. Don't edit those files to make a test pass. Add a new one for a new operation.
+- `pitchfork-cli` must not depend on the library, except as a dev-dependency without a
+  version: its release would then depend on the library's.
+- The library is synchronous, has no tokio and prints nothing.
 
 ## Code Patterns
 

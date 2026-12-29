@@ -226,6 +226,34 @@ budget only.
 - If it stays away, commands wait five seconds for it, say so, and run with their
   own account's budget only.
 
+### Use it from your own program
+
+A program that starts heavy work itself, such as a build tool or a CI runner, can
+reserve a share without `pitchfork exec`. In Rust, add the
+[`pitchfork-client`](https://docs.rs/pitchfork-client) library:
+
+```rust
+use pitchfork_client::{Amount, Client, Request, State};
+use std::time::Duration;
+
+let client = Client::connect()?;
+let request = Request::new("nightly build", Amount::new(8.0, 16 << 30));
+let mut lease = client.reserve(&request)?;
+while let State::Waiting(waiting) = lease.wait(Duration::from_secs(60))? {
+    println!("{} ahead", waiting.ahead);
+}
+// Work, then give the share back.
+lease.release()?;
+```
+
+It needs no async runtime, prints nothing and never starts pitchfork. On a machine
+without a shared budget, `connect` returns `Error::NotRunning`, so that the program can
+go its own way. A share ends when it is released or when the process that holds it
+ends, and a program and pitchfork can be updated in any order.
+
+The library uses the shared budget only, not the one of an account's own supervisor.
+For other languages, see the [protocol](/reference/budget-protocol).
+
 ### Install, update and remove
 
 `budget enable` needs root, and either systemd on Linux or macOS. It creates the

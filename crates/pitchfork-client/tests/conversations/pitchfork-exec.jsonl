@@ -1,0 +1,31 @@
+{"connection": 1, "client": {"id": 1, "op": "hello", "pid": 1001, "protocol": 1}}
+{"connection": 1, "service": {"id": 1, "ok": {"features": ["reserve", "claim", "release", "snapshot"], "protocol": 1, "version": "2.41.0"}}}
+{"connection": 1, "client": {"cpu": 4.0, "id": 2, "label": "first", "lease": "5936328018ce4b209a9ec1e6a2090a94", "memory": 1000000000, "op": "reserve", "pid": 1001, "start": 32049437}}
+{"connection": 1, "service": {"id": 2, "ok": {"cpu": 3.0, "lease": "5936328018ce4b209a9ec1e6a2090a94", "memory": 1000000000, "state": "granted"}}}
+{"connection": 2, "client": {"id": 1, "op": "hello", "pid": 1001, "protocol": 1}}
+{"connection": 2, "service": {"id": 1, "ok": {"features": ["reserve", "claim", "release", "snapshot"], "protocol": 1, "version": "2.41.0"}}}
+{"connection": 2, "client": {"id": 2, "lease": "5936328018ce4b209a9ec1e6a2090a94", "op": "claim", "pid": 1002, "start": 32049450}}
+{"connection": 2, "service": {"id": 2, "ok": {"cpu": 3.0, "lease": "5936328018ce4b209a9ec1e6a2090a94", "memory": 1000000000, "state": "granted"}}}
+{"connection": 3, "client": {"id": 1, "op": "hello", "pid": 1003, "protocol": 1}}
+{"connection": 3, "service": {"id": 1, "ok": {"features": ["reserve", "claim", "release", "snapshot"], "protocol": 1, "version": "2.41.0"}}}
+{"connection": 3, "client": {"cpu": 2.0, "id": 2, "label": "second", "lease": "75028cd6d2e64886aa879412418e0c15", "memory": 0, "op": "reserve", "pid": 1003, "start": 32049538}}
+{"connection": 3, "service": {"id": 2, "ok": {"ahead": 0, "cpu": 2.0, "lease": "75028cd6d2e64886aa879412418e0c15", "memory": 0, "reason": "account_limit", "state": "waiting"}}}
+{"connection": 4, "client": {"id": 1, "op": "hello", "pid": 1004, "protocol": 1}}
+{"connection": 4, "service": {"id": 1, "ok": {"features": ["reserve", "claim", "release", "snapshot"], "protocol": 1, "version": "2.41.0"}}}
+{"connection": 4, "client": {"cpu": 2.0, "id": 2, "label": "third", "lease": "b432ae93d94d4539b0900c7a4807c48a", "memory": 0, "op": "reserve", "pid": 1004, "start": 32049588}}
+{"connection": 4, "service": {"id": 2, "ok": {"ahead": 1, "cpu": 2.0, "lease": "b432ae93d94d4539b0900c7a4807c48a", "memory": 0, "reason": "turn", "state": "waiting"}}}
+{"connection": 5, "client": {"id": 1, "op": "hello", "pid": 1005, "protocol": 1}}
+{"connection": 5, "service": {"id": 1, "ok": {"features": ["reserve", "claim", "release", "snapshot"], "protocol": 1, "version": "2.41.0"}}}
+{"connection": 5, "client": {"id": 2, "op": "snapshot"}}
+{"connection": 5, "service": {"id": 2, "ok": {"account_limit": {"cpu": 3.0, "memory": 6000000000}, "budget": {"cpu": 4.0, "memory": 8000000000}, "granted": [{"account": "ci", "cpu": 3.0, "granted_at": 1798513331, "label": "first", "lease": "5936328018ce4b209a9ec1e6a2090a94", "memory": 1000000000, "pid": 1002, "since": 1798513331}], "measured": {"cpu": 24.5, "memory": 19779088384}, "used": {"cpu": 3.0, "memory": 1000000000}, "waiting": [{"account": "ci", "cpu": 2.0, "label": "second", "lease": "75028cd6d2e64886aa879412418e0c15", "memory": 0, "pid": 1003, "since": 1798513332}, {"account": "ci", "cpu": 2.0, "label": "third", "lease": "b432ae93d94d4539b0900c7a4807c48a", "memory": 0, "pid": 1004, "since": 1798513332}]}}}
+{"connection": 3, "client": {"id": 3, "op": "hello", "pid": 1003, "protocol": 1}}
+{"connection": 3, "service": {"id": 3, "ok": {"features": ["reserve", "claim", "release", "snapshot"], "protocol": 1, "version": "2.41.0"}}}
+{"connection": 6, "client": {"id": 1, "op": "hello", "pid": 1001, "protocol": 1}}
+{"connection": 6, "service": {"id": 1, "ok": {"features": ["reserve", "claim", "release", "snapshot"], "protocol": 1, "version": "2.41.0"}}}
+{"connection": 6, "client": {"id": 2, "lease": "5936328018ce4b209a9ec1e6a2090a94", "op": "release"}}
+{"connection": 6, "service": {"id": 2, "ok": {"released": false}}}
+{"connection": 3, "service": {"cpu": 2.0, "event": "lease", "lease": "75028cd6d2e64886aa879412418e0c15", "memory": 0, "state": "granted"}}
+{"connection": 7, "client": {"id": 1, "op": "hello", "pid": 1003, "protocol": 1}}
+{"connection": 7, "service": {"id": 1, "ok": {"features": ["reserve", "claim", "release", "snapshot"], "protocol": 1, "version": "2.41.0"}}}
+{"connection": 7, "client": {"id": 2, "lease": "75028cd6d2e64886aa879412418e0c15", "op": "release"}}
+{"connection": 7, "service": {"id": 2, "ok": {"released": true}}}

@@ -13,3 +13,18 @@ semver_check = false
 # published crate via Cargo.toml's `include` field. Allow dirty publish so
 # cargo publish doesn't fail on the generated files.
 publish_allow_dirty = true
+
+# With a second crate in the workspace release-plz would put the crate's name in
+# front of these. The tags and releases of pitchfork stay as they always were:
+# installers, workflows and links depend on them.
+[[package]]
+name = "pitchfork-cli"
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+
+# The library is published to crates.io only. A GitHub release of its own would
+# have no binaries, and could be taken for the latest version of pitchfork.
+[[package]]
+name = "pitchfork-client"
+git_tag_name = "pitchfork-client-v{{ version }}"
+git_release_enable = false
