@@ -356,6 +356,34 @@ fn processes_that_hold_nothing_are_not_watched() {
     }
 }
 
+/// The lease can be gone, or be another process's, by the time that its
+/// holder would be watched.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_what_holds_a_lease_is_watched() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let pid = service.process.as_ref().unwrap().id();
+    let watches = || {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .filter(|to| to.to_string_lossy().contains("pidfd"))
+            .count()
+    };
+    let mut client = service.client();
+    let mut other = holder();
+    let ask = |pid: u32| json!({"op": "reserve", "lease": "a".repeat(32), "label": "x", "cpu": 1.0, "memory": 0, "pid": pid});
+    client.ask(ask(ME()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(watches(), 1);
+    // Finds the first request, which keeps its holder.
+    assert_eq!(client.ask(ask(other.id()))["ok"]["state"], "granted");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(watches(), 1);
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 /// A place is kept for a client that lost its connection, not for one that
 /// ended: that would hold up the requests behind it.
 #[test]

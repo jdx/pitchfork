@@ -419,6 +419,12 @@ impl Service {
     #[cfg(target_os = "linux")]
     fn watch(self: &Arc<Self>, holder: Holder) {
         use std::os::fd::{FromRawFd, OwnedFd};
+        // Kept until the watch is registered: the lease may have ended by now,
+        // and if it ends later, that finds the watch and stops it.
+        let ledger = lock(&self.ledger);
+        if !ledger.holders().any(|h| h == holder) {
+            return;
+        }
         // Kept until the task is in there, so that it cannot end before.
         let mut watched = lock(&self.watched);
         if watched.contains_key(&holder) || watched.len() >= MAX_WATCHES {
