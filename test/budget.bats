@@ -262,9 +262,11 @@ EOF2
   kill -STOP "$SERVICE_PID"
   # By now it is waiting for the service to show that it is there.
   sleep 2.5
-  began=$(date +%s%N)
+  # Not every `date` has parts of a second.
+  now='import time; print(time.time_ns() // 1000000)'
+  began=$(python3 -c "$now")
   run pitchfork stop heavy
-  took=$((($(date +%s%N) - began) / 1000000))
+  took=$(($(python3 -c "$now") - began))
   kill -CONT "$SERVICE_PID"
   assert_success
   ((took < 1500)) || fail "took $took ms"
