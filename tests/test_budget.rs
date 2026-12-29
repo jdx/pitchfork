@@ -361,6 +361,16 @@ fn processes_that_hold_nothing_are_not_watched() {
 #[cfg(target_os = "linux")]
 #[test]
 fn only_what_holds_a_lease_is_watched() {
+    // SAFETY: takes a process ID and flags, and returns a new descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, ME(), 0) };
+    if fd < 0 {
+        // An old kernel, or a container that forbids it: nothing is watched,
+        // and the service looks every second instead.
+        eprintln!("skipped: no pidfd_open here");
+        return;
+    }
+    // SAFETY: opened above, and nothing else owns it.
+    drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd as i32) });
     let service = Service::start("cpu = 4\naccount_share = 100");
     let pid = service.process.as_ref().unwrap().id();
     let watches = || {
