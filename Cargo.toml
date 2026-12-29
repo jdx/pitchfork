@@ -38,7 +38,7 @@ proxy-tls = ["rcgen", "x509-parser"]
 [dependencies]
 auto-launcher = "1"
 chrono = { version = "0.4", features = ["serde"] }
-usage_rs = { package = "usage-rs", version = "7", features = ["completions", "diagnostics", "config"] }
+usage_rs = { package = "usage-rs", version = "8", features = ["completions", "diagnostics", "config"] }
 # Direct dependency so the "toml" feature (FileLayer's TOML reader) is enabled;
 # usage-rs's "config" feature re-exports this crate as usage_rs::config.
 usage-config = { version = "7", features = ["toml"] }
