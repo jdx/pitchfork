@@ -267,6 +267,31 @@ fn nothing_is_granted_that_cannot_be_written_down() {
     assert_eq!(service.client().held(), 1.0);
 }
 
+/// A client in line takes a service that says nothing for one that hangs.
+#[test]
+fn a_slow_disk_does_not_make_the_service_look_dead() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let (mut a, mut b) = (service.client(), service.client());
+    let held = a.reserve(4.0, ME())["lease"].clone();
+    b.reserve(4.0, ME());
+    // Writing to it takes until someone reads it.
+    let slow = service.path().join("state/leases.new");
+    let made = Command::new("mkfifo").arg(&slow).status().unwrap();
+    assert!(made.success());
+    a.send(&json!({"id": 1, "op": "release", "lease": held}).to_string());
+    std::thread::sleep(Duration::from_millis(300));
+
+    let start = Instant::now();
+    b.send(&json!({"id": 7, "op": "hello", "protocol": 1, "pid": ME()}).to_string());
+    // Not the grant, which is not written down.
+    assert_eq!(b.read().unwrap()["id"], 7);
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    std::fs::read(&slow).unwrap();
+    assert_eq!(b.event()["state"], "granted");
+    assert_eq!(a.read().unwrap()["ok"]["released"], true);
+}
+
 #[test]
 fn a_killed_service_remembers_all_it_confirmed() {
     let mut service = Service::start("cpu = 1000\naccount_share = 100");

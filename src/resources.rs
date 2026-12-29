@@ -799,7 +799,7 @@ async fn join_machine(
         match joined {
             // Wrapped here, so that it is released if nobody takes it.
             Joined::Granted(lease) => {
-                if announced {
+                if announced && !flag.load(Ordering::Acquire) {
                     info!(
                         "daemon {label}: reserved {} of the machine's shared budget, starting",
                         ResourceRequest::from(lease.amount())
@@ -830,7 +830,10 @@ async fn join_machine(
             }
             _ = look.tick() => {
                 if is_cancelling(id) || shutting_down.load(Ordering::Acquire) {
-                    cancelled.store(true, Ordering::Release);
+                    // Not waited for: the service may be slow to answer. The
+                    // thread withdraws the request, and gives back what it
+                    // may be granted before that.
+                    return Err(CalledOff);
                 }
             }
         }

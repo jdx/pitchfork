@@ -245,6 +245,38 @@ EOF2
   other_supervisor pitchfork supervisor stop
 }
 
+@test "a waiting start can be called off at once when the service hangs" {
+  create_pitchfork_toml <<EOF2
+namespace = "app"
+
+[daemons.heavy]
+run = "sleep 60"
+resources = { cpu = 2 }
+EOF2
+  bg other_supervisor pitchfork exec --name first --cpu 4 -- sh -c "$(held)"
+  wait_for_machine "held by ['first']"
+  bg pitchfork start heavy
+  start=$BG_PID
+  wait_for_machine "waiting ['app/heavy']"
+
+  kill -STOP "$SERVICE_PID"
+  # By now it is waiting for the service to show that it is there.
+  sleep 2.5
+  began=$(date +%s%N)
+  run pitchfork stop heavy
+  took=$((($(date +%s%N) - began) / 1000000))
+  kill -CONT "$SERVICE_PID"
+  assert_success
+  ((took < 1500)) || fail "took $took ms"
+  code=0
+  wait "$start" || code=$?
+  assert_not_equal "$code" 0
+  wait_for_machine "held by ['first'] waiting []"
+  touch "$TEST_TEMP_DIR/release"
+  wait_for_machine "0.0 held by [] waiting []"
+  other_supervisor pitchfork supervisor stop
+}
+
 @test "a start called off while the service is away reserves nothing later" {
   create_pitchfork_toml <<EOF2
 namespace = "app"

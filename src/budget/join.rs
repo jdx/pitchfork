@@ -148,8 +148,9 @@ impl MachineLease {
         *asked = true;
         let mut status = client.reserve(&self.id, label, self.amount, pid)?;
         client.stay();
+        let mut poked = *heard;
         loop {
-            *heard = Instant::now();
+            *heard = client.heard();
             match status.state {
                 State::Granted => return Ok(Some(status.amount)),
                 State::Gone => return Err(Error::LeaseLost),
@@ -157,6 +158,8 @@ impl MachineLease {
             }
             status = loop {
                 if cancelled() {
+                    // If that takes longer, it is done in the background.
+                    client.finish_by(Instant::now() + 2 * LOOK);
                     client.release(&self.id)?;
                     return Ok(None);
                 }
@@ -169,9 +172,14 @@ impl MachineLease {
                         return Err(e);
                     }
                 }
-                if heard.elapsed() >= CHECK_INTERVAL {
-                    client.check(*heard + PATIENCE)?;
-                    *heard = Instant::now();
+                *heard = client.heard();
+                if heard.elapsed() >= PATIENCE {
+                    return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
+                }
+                // Once for each time it was heard, and then it is its turn.
+                if heard.elapsed() >= CHECK_INTERVAL && poked <= *heard {
+                    poked = Instant::now();
+                    client.poke()?;
                 }
             };
         }

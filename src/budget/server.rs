@@ -13,7 +13,7 @@ use crate::budget::protocol::{
 };
 use miette::{Context, IntoDiagnostic, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -566,6 +566,13 @@ struct Connection {
     following: HashMap<String, LeaseStatus>,
 }
 
+enum Reply {
+    /// Tells of the ledger, so it must wait for that to be written down.
+    Ledger(Value),
+    /// Tells only that the service is there, which must not wait for a disk.
+    Alive(Value),
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         let following: Vec<String> = self.following.drain().map(|(id, _)| id).collect();
@@ -615,6 +622,8 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
     }
 
     let mut buffer = Vec::new();
+    // Events and the version each is from, until that is written down.
+    let mut unsent: VecDeque<(u64, Value)> = VecDeque::new();
     loop {
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
             if end > MAX_LINE {
@@ -627,8 +636,11 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
             let Some(reply) = connection.answer(&line).await else {
                 return;
             };
-            let version = *connection.service.version.borrow();
-            connection.service.saved(version).await;
+            if let Reply::Ledger(_) = reply {
+                let version = *connection.service.version.borrow();
+                connection.service.saved(version).await;
+            }
+            let (Reply::Ledger(reply) | Reply::Alive(reply)) = reply;
             if send(&mut stream, &reply).await.is_err() {
                 return;
             }
@@ -644,10 +656,11 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
             },
             Ok(()) = written.changed() => {
                 let (events, version) = connection.news();
-                if !events.is_empty() {
-                    connection.service.saved(version).await;
-                }
-                for event in events {
+                unsent.extend(events.into_iter().map(|e| (version, e)));
+                // The rest is sent after a write to come. Waiting for that
+                // here would leave requests unanswered.
+                let done = *written.borrow();
+                while let Some((_, event)) = unsent.pop_front_if(|(v, _)| *v <= done) {
                     if send(&mut stream, &event).await.is_err() {
                         return;
                     }
@@ -665,11 +678,15 @@ async fn send(stream: &mut UnixStream, message: &Value) -> std::io::Result<()> {
 impl Connection {
     /// Answer one line. `None` if it is no request, which ends the
     /// connection: there is nothing to match an answer to.
-    async fn answer(&mut self, line: &[u8]) -> Option<Value> {
+    async fn answer(&mut self, line: &[u8]) -> Option<Reply> {
         let request: Value = serde_json::from_slice(line).ok()?;
         let id = request.get("id")?.clone();
+        let mut ledger = false;
         let result = match serde_json::from_value::<Op>(request.clone()) {
-            Ok(op) => self.perform(op).await,
+            Ok(op) => {
+                ledger = !matches!(op, Op::Hello { .. });
+                self.perform(op).await
+            }
             Err(e) => {
                 let op = request.get("op").and_then(Value::as_str).unwrap_or("");
                 Err(if op == "hello" || FEATURES.contains(&op) {
@@ -679,9 +696,14 @@ impl Connection {
                 })
             }
         };
-        Some(match result {
+        let reply = match result {
             Ok(ok) => json!({"id": id, "ok": ok}),
             Err(error) => json!({"id": id, "error": error}),
+        };
+        Some(if ledger {
+            Reply::Ledger(reply)
+        } else {
+            Reply::Alive(reply)
         })
     }
 

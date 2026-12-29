@@ -67,6 +67,8 @@ pub struct Client {
     events: VecDeque<LeaseStatus>,
     /// When all requests must be answered, besides each having its own time.
     deadline: Option<Instant>,
+    /// When the service last said anything.
+    heard: Instant,
 }
 
 impl Client {
@@ -84,8 +86,9 @@ impl Client {
             next_id: 0,
             events: VecDeque::new(),
             deadline: Some(deadline),
+            heard: Instant::now(),
         };
-        client.hello()?;
+        let _: Hello = client.request(&Self::greeting())?;
         Ok(client)
     }
 
@@ -94,19 +97,30 @@ impl Client {
         self.deadline = None;
     }
 
-    /// Make sure that the service still answers, by `deadline`.
-    pub fn check(&mut self, deadline: Instant) -> Result<()> {
+    /// Have all requests that follow end by `deadline`.
+    pub fn finish_by(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
-        self.hello()?;
-        self.stay();
-        Ok(())
     }
 
-    fn hello(&mut self) -> Result<Hello> {
-        self.request(&Op::Hello {
+    /// When the service last said anything.
+    pub fn heard(&self) -> Instant {
+        self.heard
+    }
+
+    /// Have the service say something, without waiting for it here.
+    pub fn poke(&mut self) -> Result<()> {
+        self.next_id += 1;
+        let mut message = json!(Self::greeting());
+        message["id"] = json!(self.next_id);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        Ok(self.write(format!("{message}\n").as_bytes(), deadline)?)
+    }
+
+    fn greeting() -> Op {
+        Op::Hello {
             protocol: PROTOCOL,
             pid: std::process::id(),
-        })
+        }
     }
 
     /// Ask for `amount`, held by process `pid`, as lease `lease`. Asking
@@ -234,6 +248,7 @@ impl Client {
         loop {
             if let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = self.buffer.drain(..=end).collect();
+                self.heard = Instant::now();
                 let message = serde_json::from_slice(&line).map_err(std::io::Error::from)?;
                 return Ok(Some(message));
             }
@@ -293,8 +308,9 @@ mod tests {
             dir: dir.path().to_path_buf(),
         };
         let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
-        // SAFETY: only makes the queue of an open socket as short as it can be.
-        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        // SAFETY: only makes the queue of an open socket short. Not 0, which
+        // macOS takes for the longest.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
         let start = Instant::now();
         let soon = || Instant::now() + Duration::from_millis(100);
         // The queue takes a few, which then get no answer.
@@ -315,6 +331,7 @@ mod tests {
             next_id: 0,
             events: VecDeque::new(),
             deadline: None,
+            heard: Instant::now(),
         };
         let start = Instant::now();
         // More than the socket takes without anyone reading it.
