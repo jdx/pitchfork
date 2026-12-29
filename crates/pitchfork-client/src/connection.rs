@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 /// there. A lease can wait for hours without news.
 const CHECK_AFTER: Duration = Duration::from_secs(2);
 
-/// How often news is read from the socket at once, so that a service that never
-/// stops sending does not hold up its caller.
+/// How often the socket is read for what has already arrived, so that a service
+/// that never stops sending does not hold up its caller. Together that is more
+/// than a socket usually holds.
 const MAX_READS: usize = 64;
 
 /// The longest message accepted. A snapshot has an entry for each lease.
@@ -189,7 +190,7 @@ impl Connection {
 
     /// The answer to request `id`.
     fn answer<T: DeserializeOwned>(&mut self, id: u64, deadline: Instant) -> Result<T> {
-        let mut late = false;
+        let mut late_reads = 0;
         loop {
             while let Some(mut message) = self.buffered()? {
                 // Without an ID it is about the connection as a whole.
@@ -204,12 +205,14 @@ impl Connection {
                 }
                 return serde_json::from_value(message["ok"].take()).map_err(garbled);
             }
-            // Even if there is more to read, which may never end. What had
-            // arrived in time still gets one look.
-            if late {
-                return Err(Error::TimedOut);
+            // What arrived in time is still read when it is late, as after this
+            // process was held up. More may keep coming, so not without end.
+            if Instant::now() >= deadline {
+                if late_reads == MAX_READS {
+                    return Err(Error::TimedOut);
+                }
+                late_reads += 1;
             }
-            late = Instant::now() >= deadline;
             if !self.read()? && !ready(&self.socket, libc::POLLIN, deadline)? {
                 return Err(Error::TimedOut);
             }
@@ -411,7 +414,18 @@ mod tests {
         assert!(matches!(connection.news(), Err(Error::Disconnected)));
     }
 
-    /// An answer that was there in time counts, whatever is before it.
+    /// An answer that was there in time counts, however long it is.
+    #[test]
+    fn an_answer_that_takes_several_reads_is_found_at_the_deadline() {
+        let (mut connection, mut service) = pair();
+        // As much as fits into a socket everywhere.
+        let long = "x".repeat(6000);
+        writeln!(service, "{{\"id\":1,\"ok\":\"{long}\"}}").unwrap();
+        let answer: String = connection.answer(1, Instant::now()).unwrap();
+        assert_eq!(answer, long);
+    }
+
+    /// And whatever is before it.
     #[test]
     fn an_answer_behind_other_messages_is_found_at_the_deadline() {
         let said = b"{\"event\":\"other\"}\n{\"id\":1,\"ok\":1}\n{\"id\":2,\"ok\":7}\n";
