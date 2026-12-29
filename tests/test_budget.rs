@@ -267,6 +267,43 @@ fn nothing_is_granted_that_cannot_be_written_down() {
     assert_eq!(service.client().held(), 1.0);
 }
 
+#[test]
+fn a_killed_service_remembers_all_it_confirmed() {
+    let mut service = Service::start("cpu = 1000\naccount_share = 100");
+    let clients: Vec<_> = (0..8)
+        .map(|_| {
+            let mut client = service.client();
+            std::thread::spawn(move || {
+                let mut confirmed = vec![];
+                for id in 1.. {
+                    let request =
+                        json!({"id": id, "op": "reserve", "label": "x", "cpu": 1, "pid": ME()});
+                    if writeln!(client.reader.get_mut(), "{request}").is_err() {
+                        break;
+                    }
+                    let Some(answer) = client.read() else { break };
+                    // Slowed down after 200, and killed before.
+                    confirmed.push(answer["ok"]["lease"].clone());
+                }
+                confirmed
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(100));
+    service.kill();
+    let confirmed: Vec<Value> = clients
+        .into_iter()
+        .flat_map(|c| c.join().unwrap())
+        .collect();
+    assert!(!confirmed.is_empty());
+    service.run();
+    let mut client = service.client();
+    for lease in confirmed {
+        let claim = json!({"op": "claim", "lease": lease});
+        assert_eq!(client.ask(claim)["ok"]["state"], "granted", "{lease}");
+    }
+}
+
 /// Each watched process takes a file descriptor.
 #[cfg(target_os = "linux")]
 #[test]

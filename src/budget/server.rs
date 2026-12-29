@@ -82,7 +82,8 @@ pub async fn serve(paths: Paths) -> Result<()> {
     };
     let service = Arc::new(Service {
         ledger: Mutex::new(ledger),
-        changed: watch::Sender::new(0),
+        version: watch::Sender::new(0),
+        written: watch::Sender::new(0),
         state_file,
         boot,
         accounts: Mutex::default(),
@@ -93,8 +94,9 @@ pub async fn serve(paths: Paths) -> Result<()> {
     });
     // Drops what ended while the service was away, and grants what fits now,
     // which may be more if the budget was raised.
-    service.reap();
+    service.reap().await;
     service.watch_holders();
+    tokio::spawn(write_changes(service.clone()));
     tokio::spawn(check(service.clone()));
 
     say(&format!(
@@ -319,8 +321,11 @@ struct Activity {
 
 struct Service {
     ledger: Mutex<Ledger>,
-    /// Bumped when leases may have changed, for connections that follow some.
-    changed: watch::Sender<u64>,
+    /// Counts the changes to `ledger`, and only moves while that is locked.
+    version: watch::Sender<u64>,
+    /// The version that is written down. Nobody may hear of a later one: told
+    /// of it, they would rely on what a next run does not know.
+    written: watch::Sender<u64>,
     state_file: PathBuf,
     boot: String,
     accounts: Mutex<HashMap<u32, Activity>>,
@@ -336,8 +341,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Service {
-    /// Change the ledger, grant what fits then, and write it down before
-    /// anyone is told.
+    /// Change the ledger and grant what fits then. Wait for [`Self::saved`]
+    /// before telling anyone.
     fn change<R>(&self, f: impl FnOnce(&mut Ledger) -> (bool, R)) -> R {
         let mut ledger = lock(&self.ledger);
         let (changed, result) = f(&mut ledger);
@@ -345,38 +350,42 @@ impl Service {
         if ledger.admit(unix_now(), Instant::now()) || changed {
             #[cfg(target_os = "linux")]
             self.stop_watching_others(&ledger);
-            if let Err(e) = self.write(&ledger) {
-                // Nobody has heard of the change. Told of it, they would rely
-                // on what the next run does not know. To clients the service
-                // is not running now, and they come back to the next run.
-                say(&format!(
-                    "stopping, cannot write {}: {e}",
-                    self.state_file.display()
-                ));
-                std::process::exit(1);
-            }
-            drop(ledger);
-            self.changed.send_modify(|n| *n = n.wrapping_add(1));
+            self.version.send_modify(|n| *n += 1);
         }
         result
     }
 
-    /// Replace the file in one step, so that a service killed at any point
-    /// leaves a complete one.
-    fn write(&self, ledger: &Ledger) -> std::io::Result<()> {
-        let new = self.state_file.with_extension("new");
-        std::fs::write(&new, serde_json::to_vec(&ledger.save(&self.boot))?)?;
-        std::fs::rename(&new, &self.state_file)
+    /// Wait until all changes up to `version` are written down.
+    async fn saved(&self, version: u64) {
+        // Fails only without a sender, and that is in `self`.
+        let _ = self.written.subscribe().wait_for(|n| *n >= version).await;
     }
 
-    fn reap(&self) {
+    /// Write the ledger down, and return which version it was. Replaces the
+    /// file in one step, so that a service killed at any point leaves a
+    /// complete one.
+    fn write(&self) -> std::io::Result<u64> {
+        let (saved, version) = {
+            let ledger = lock(&self.ledger);
+            (ledger.save(&self.boot), *self.version.borrow())
+        };
+        let new = self.state_file.with_extension("new");
+        std::fs::write(&new, serde_json::to_vec(&saved)?)?;
+        std::fs::rename(&new, &self.state_file)?;
+        Ok(version)
+    }
+
+    async fn reap(&self) {
         // A holder can have several leases: look each one up once. Done
         // without holding up requests, which cannot bring a process back.
         let holders: HashSet<Holder> = lock(&self.ledger).holders().collect();
-        let ended: HashSet<Holder> = holders
-            .into_iter()
-            .filter(|h| !process::is_running(h.pid, h.start))
-            .collect();
+        let ended = blocking(move || {
+            holders
+                .into_iter()
+                .filter(|h| !process::is_running(h.pid, h.start))
+                .collect::<HashSet<Holder>>()
+        })
+        .await;
         self.change(|l| (l.reap(|h| !ended.contains(&h), Instant::now()), ()));
     }
 
@@ -424,14 +433,14 @@ impl Service {
                 // SAFETY: as above.
                 let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
                 // Opened for whichever process has the ID now.
-                if process::is_running(holder.pid, holder.start) {
+                if blocking(move || process::is_running(holder.pid, holder.start)).await {
                     // SAFETY: the descriptor is owned by what is registered,
                     // so it stays open and the same for as long.
                     if let Ok(fd) = unsafe { tokio::io::unix::AsyncFd::register(fd) } {
                         let _ = fd.readable().await;
                     }
                 }
-                service.reap();
+                service.reap().await;
             }
             // Without a descriptor (an older kernel) the check finds it.
             // Another watch may have taken the place of this one by now.
@@ -470,6 +479,38 @@ impl Service {
     }
 }
 
+/// Run `f`, which uses files, where that holds up no other task.
+async fn blocking<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
+/// Write changes down as they come. Those made during one write share the
+/// next, so a slow disk does not add up.
+async fn write_changes(service: Arc<Service>) {
+    let mut version = service.version.subscribe();
+    let mut written = 0;
+    // Fails only without a sender, and that is in `service`.
+    while version.wait_for(|n| *n > written).await.is_ok() {
+        let writer = service.clone();
+        match blocking(move || writer.write()).await {
+            Ok(version) => written = version,
+            Err(e) => {
+                // To clients the service is not running now, and they come
+                // back to the next run, which knows all they have heard of.
+                say(&format!(
+                    "stopping, cannot write {}: {e}",
+                    service.state_file.display()
+                ));
+                std::process::exit(1);
+            }
+        }
+        service.written.send_replace(written);
+    }
+}
+
 fn is_lease_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -490,24 +531,27 @@ async fn check(service: Arc<Service>) {
     let mut readings = 0u64;
     loop {
         interval.tick().await;
-        service.reap();
-        if let Some(system) = &mut system {
-            if readings % 2 == 0 {
-                system.refresh_cpu_usage();
-                system.refresh_memory();
-                if readings > 0 {
-                    let cpu = f64::from(system.global_cpu_usage()) / 100.0;
-                    let cores = cpu * system.cpus().len() as f64;
-                    *lock(&service.measured) = Some(Amount {
-                        cpu: (cores * 10.0).round() / 10.0,
-                        memory: system
-                            .total_memory()
-                            .saturating_sub(system.available_memory()),
-                    });
-                }
+        service.reap().await;
+        let Some(mut now) = system.take() else {
+            continue;
+        };
+        if readings % 2 == 0 {
+            now = blocking(move || {
+                now.refresh_cpu_usage();
+                now.refresh_memory();
+                now
+            })
+            .await;
+            if readings > 0 {
+                let cores = f64::from(now.global_cpu_usage()) / 100.0 * now.cpus().len() as f64;
+                *lock(&service.measured) = Some(Amount {
+                    cpu: (cores * 10.0).round() / 10.0,
+                    memory: now.total_memory().saturating_sub(now.available_memory()),
+                });
             }
-            readings += 1;
         }
+        system = Some(now);
+        readings += 1;
     }
 }
 
@@ -556,7 +600,7 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
         activity.connections += 1;
         activity.connections > MAX_CONNECTIONS
     };
-    let mut changed = service.changed.subscribe();
+    let mut written = service.written.subscribe();
     let mut connection = Connection {
         service,
         uid,
@@ -580,9 +624,11 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
             if connection.service.too_fast(uid) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            let Some(reply) = connection.answer(&line) else {
+            let Some(reply) = connection.answer(&line).await else {
                 return;
             };
+            let version = *connection.service.version.borrow();
+            connection.service.saved(version).await;
             if send(&mut stream, &reply).await.is_err() {
                 return;
             }
@@ -596,8 +642,12 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             },
-            Ok(()) = changed.changed() => {
-                for event in connection.news() {
+            Ok(()) = written.changed() => {
+                let (events, version) = connection.news();
+                if !events.is_empty() {
+                    connection.service.saved(version).await;
+                }
+                for event in events {
                     if send(&mut stream, &event).await.is_err() {
                         return;
                     }
@@ -615,11 +665,11 @@ async fn send(stream: &mut UnixStream, message: &Value) -> std::io::Result<()> {
 impl Connection {
     /// Answer one line. `None` if it is no request, which ends the
     /// connection: there is nothing to match an answer to.
-    fn answer(&mut self, line: &[u8]) -> Option<Value> {
+    async fn answer(&mut self, line: &[u8]) -> Option<Value> {
         let request: Value = serde_json::from_slice(line).ok()?;
         let id = request.get("id")?.clone();
         let result = match serde_json::from_value::<Op>(request.clone()) {
-            Ok(op) => self.perform(op),
+            Ok(op) => self.perform(op).await,
             Err(e) => {
                 let op = request.get("op").and_then(Value::as_str).unwrap_or("");
                 Err(if op == "hello" || FEATURES.contains(&op) {
@@ -635,7 +685,7 @@ impl Connection {
         })
     }
 
-    fn perform(&mut self, op: Op) -> Result<Value, Failure> {
+    async fn perform(&mut self, op: Op) -> Result<Value, Failure> {
         if !self.greeted && !matches!(op, Op::Hello { .. }) {
             return Err(Failure::new(code::INVALID, "hello must come first"));
         }
@@ -669,7 +719,7 @@ impl Connection {
                 pid,
                 start,
             } => {
-                let holder = self.holder(pid, start)?;
+                let holder = self.holder(pid, start).await?;
                 let id = match lease {
                     Some(id) if is_lease_id(&id) => id,
                     Some(_) => {
@@ -701,7 +751,10 @@ impl Connection {
                 Ok(self.follow(status, holder))
             }
             Op::Claim { lease, pid, start } => {
-                let holder = pid.map(|pid| self.holder(pid, start)).transpose()?;
+                let holder = match pid {
+                    Some(pid) => Some(self.holder(pid, start).await?),
+                    None => None,
+                };
                 let again = self.following.contains_key(&lease);
                 let status = self.service.change(|l| {
                     let found = l.claim(&lease, uid, holder);
@@ -751,9 +804,9 @@ impl Connection {
     }
 
     /// The process a lease is to belong to: a running one of this account.
-    fn holder(&self, pid: u32, start: Option<u64>) -> Result<Holder, Failure> {
+    async fn holder(&self, pid: u32, start: Option<u64>) -> Result<Holder, Failure> {
         let refuse = |why: String| Err(Failure::new(code::HOLDER, why));
-        match process::lookup(pid) {
+        match blocking(move || process::lookup(pid)).await {
             Ok(Some(p)) if p.exited || start.is_some_and(|start| start != p.start) => {
                 refuse(format!("process {pid} has ended"))
             }
@@ -769,8 +822,9 @@ impl Connection {
         }
     }
 
-    /// Events for what changed about the leases followed here.
-    fn news(&mut self) -> Vec<Value> {
+    /// Events for what changed about the leases followed here, and the version
+    /// they are from.
+    fn news(&mut self) -> (Vec<Value>, u64) {
         let ledger = lock(&self.service.ledger);
         let mut events = Vec::new();
         self.following.retain(|id, last| {
@@ -783,6 +837,6 @@ impl Connection {
             }
             last.state != State::Gone
         });
-        events
+        (events, *self.service.version.borrow())
     }
 }
