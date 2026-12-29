@@ -3,7 +3,10 @@
 # for it. Creates accounts and a system service and removes them again, so it
 # runs only where that is wanted: CI, or a throwaway container.
 #
-#   PITCHFORK_TEST_INSTALL=1 test/budget-install.sh [path to pitchfork]
+#   PITCHFORK_TEST_INSTALL=1 test/budget-install.sh [directory with pitchfork]
+#
+# The directory is where cargo puts what it builds. It also needs the example of
+# the client library: cargo build --package pitchfork-client --example reserve
 set -euo pipefail
 
 if [[ "${CI:-}" != true && "${PITCHFORK_TEST_INSTALL:-}" != 1 ]]; then
@@ -17,8 +20,10 @@ B=pftestb
 WORK="$(mktemp -d /tmp/pf-install-XXXXXX)"
 chmod 755 "$WORK"
 PF="$WORK/pitchfork"
-cp "${1:-target/debug/pitchfork}" "$PF"
-chmod 755 "$PF"
+BUILT="${1:-target/debug}"
+cp "$BUILT/pitchfork" "$PF"
+cp "$BUILT/examples/reserve" "$WORK/reserve"
+chmod 755 "$PF" "$WORK/reserve"
 [[ "$(uname -s)" == Darwin ]] && MAC=1 || MAC=
 RUN_DIR=$([[ -n "$MAC" ]] && echo /var/run/pitchfork || echo /run/pitchfork)
 
@@ -180,12 +185,34 @@ grep -q "^second ran" "$WORK/b.out" || fail "the second command did not run"
 wait_for "$HOLDING" "[]"
 ok "a killed holder's share goes to the next"
 
+# A program that uses the client library, against pitchfork in another account.
+as $A "reserve 2 0 sleep 300" >"$WORK/e.out" 2>&1 &
+wait_for "$HOLDING" "['$A:sleep']"
+as $B "pitchfork exec --name third --cpu 1 -- echo third ran" >"$WORK/f.out" 2>&1 &
+third=$!
+wait_for "$WAITING" "['$B:third']"
+as $B "reserve 100 0 echo fourth ran" >"$WORK/g.out" 2>&1 &
+fourth=$!
+wait_for "$WAITING" "['$B:third', '$B:echo']"
+$SUDO pkill -9 -u "$A" -x reserve
+wait "$third" || fail "the third command failed"
+wait "$fourth" || fail "the program with the library failed"
+grep -q "^third ran" "$WORK/f.out" || fail "the third command did not run"
+grep -q "^waiting: 1 ahead" "$WORK/g.out" || fail "the library does not say that it waits: $(cat "$WORK/g.out")"
+grep -q "^reserved 2 cores" "$WORK/g.out" || fail "more than the budget was not reduced: $(cat "$WORK/g.out")"
+grep -q "^fourth ran" "$WORK/g.out" || fail "the program with the library did not run"
+wait_for "$HOLDING" "[]"
+ok "programs with the client library take part"
+
 group=$(id -gn "$A")
 if [[ "$group" != "$(id -gn "$B")" ]]; then
   $SUDO "$PF" budget enable --group "$group"
   [[ "$(raw $A '{"op": "release", "lease": "x"}')" == '{"released": false}' ]] || fail "a member cannot connect"
   if raw $B '{"op": "release", "lease": "x"}' >/dev/null 2>&1; then
     fail "an account outside the group can connect"
+  fi
+  if as $B "reserve 1 0 true" >"$WORK/h.out" 2>&1 || ! grep -q NotPermitted "$WORK/h.out"; then
+    fail "the library does not say that it may not connect: $(cat "$WORK/h.out")"
   fi
   as $B "pitchfork exec --cpu 1 -- echo ran" >"$WORK/c.out" 2>&1
   grep -q "^ran" "$WORK/c.out" || fail "an account outside the group cannot work"
@@ -197,6 +224,8 @@ for who in $A $B; do
 done
 $SUDO "$PF" budget disable
 [[ ! -e /etc/pitchfork/budget.toml && ! -e "$RUN_DIR" ]] || fail "disable left files behind"
+as $A "reserve 1 0 true" >"$WORK/i.out" 2>&1 || fail "the program with the library failed without a budget"
+grep -q "no shared budget here" "$WORK/i.out" || fail "the library finds a budget that is gone: $(cat "$WORK/i.out")"
 as $A "pitchfork exec --cpu 1 -- echo ran" >"$WORK/d.out" 2>&1
 [[ "$(grep -v '^pitchfork Starting\|^$' "$WORK/d.out" | tail -1)" == ran ]] || fail "work does not go on"
 if grep -q "shared budget" "$WORK/d.out"; then

@@ -1,62 +1,22 @@
-//! The budget service, run as it is installed except for its directory and
-//! that it stays in the account of the tests.
+//! The budget service, spoken to message by message.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod budget_service;
+
+use budget_service::Service;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-struct Service {
-    dir: tempfile::TempDir,
-    process: Option<Child>,
+/// Speaks to the service directly, message by message.
+trait Clients {
+    fn client(&self) -> Client;
+    fn stranger(&self) -> Client;
 }
 
-impl Service {
-    fn start(config: &str) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("pf")
-            .tempdir_in("/tmp")
-            .unwrap();
-        std::fs::write(dir.path().join("budget.toml"), config).unwrap();
-        let mut service = Self { dir, process: None };
-        service.run();
-        service
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pitchfork"));
-        command
-            .args(["budget", "serve"])
-            .env("PITCHFORK_BUDGET_DIR", self.dir.path())
-            .stderr(Stdio::piped());
-        command
-    }
-
-    fn run(&mut self) {
-        let mut process = self.command().spawn().unwrap();
-        let mut line = String::new();
-        let mut log = BufReader::new(process.stderr.take().unwrap());
-        while !line.contains("listening") {
-            line.clear();
-            assert_ne!(log.read_line(&mut line).unwrap(), 0, "it did not start");
-        }
-        std::thread::spawn(move || for _ in log.lines() {});
-        self.process = Some(process);
-    }
-
-    fn kill(&mut self) {
-        let mut process = self.process.take().unwrap();
-        process.kill().unwrap();
-        process.wait().unwrap();
-    }
-
-    fn path(&self) -> &Path {
-        self.dir.path()
-    }
-
+impl Clients for Service {
     fn client(&self) -> Client {
         let mut client = self.stranger();
         let hello = client.ask(json!({"op": "hello", "protocol": 1, "pid": std::process::id()}));
@@ -72,14 +32,6 @@ impl Service {
             .unwrap();
         Client {
             reader: BufReader::new(stream),
-        }
-    }
-}
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        if self.process.is_some() {
-            self.kill();
         }
     }
 }

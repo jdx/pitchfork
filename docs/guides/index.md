@@ -30,6 +30,7 @@ the behavior your workflow needs.
 | Manage services from the terminal | [TUI dashboard](/guides/tui) |
 | Use a browser dashboard | [Web UI](/guides/web-ui) |
 | Make HTTP requests to the supervisor | [HTTP API](/reference/http-api) |
+| Reserve CPU and memory from a program | [Use it from your own program](/guides/resource-reservations#use-it-from-your-own-program) |
 | Diagnose a failure | [Troubleshooting](/troubleshooting) |
 
 ## Automate and integrate
