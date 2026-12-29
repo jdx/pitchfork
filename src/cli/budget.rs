@@ -85,19 +85,26 @@ pub struct Serve {}
 impl Budget {
     pub async fn run(&self) -> Result<()> {
         use crate::budget::{config::Paths, install, server};
+        use miette::IntoDiagnostic;
         match &self.command {
             BudgetCommands::Enable(enable) => {
-                install::enable(&install::Changes {
+                let changes = install::Changes {
                     cpu: enable.cpu,
                     memory: enable.memory.clone(),
                     account_share: enable.account_share,
                     group: enable.group.clone(),
-                })?;
+                };
+                tokio::task::spawn_blocking(move || install::enable(&changes))
+                    .await
+                    .into_diagnostic()??;
                 println!("The machine's budget service is running.");
                 println!("It applies to pitchfork in every account that may use it.");
             }
             BudgetCommands::Disable(_) => {
-                if install::disable()? {
+                let removed = tokio::task::spawn_blocking(install::disable)
+                    .await
+                    .into_diagnostic()??;
+                if removed {
                     println!("Removed the machine's budget service and its settings.");
                 } else {
                     println!("The machine's budget service is not installed.");

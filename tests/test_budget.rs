@@ -217,12 +217,54 @@ fn a_request_nobody_came_back_for_is_not_granted() {
     let left = b.reserve(4.0, ME())["lease"].clone();
     c.reserve(3.0, ME());
     drop(b);
+    // Until the service has noticed.
+    std::thread::sleep(Duration::from_millis(500));
     // The holder of what was left lives on.
     a.ask(json!({"op": "release", "lease": held}));
     while c.event()["state"] != "granted" {}
     assert_eq!(a.held(), 3.0);
     let claim = json!({"op": "claim", "lease": left});
     assert_eq!(a.ask(claim)["ok"]["state"], "waiting");
+}
+
+/// Any request can be the one that lets others go ahead of a client that left.
+#[test]
+fn a_grant_is_announced_whatever_led_to_it() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let (mut a, mut b, mut c) = (service.client(), service.client(), service.client());
+    let held = a.reserve(4.0, ME())["lease"].clone();
+    b.reserve(4.0, ME());
+    c.reserve(3.0, ME());
+    drop(b);
+    std::thread::sleep(Duration::from_millis(500));
+    a.ask(json!({"op": "release", "lease": held}));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        let lost = json!({"op": "claim", "lease": "none"});
+        assert_eq!(a.ask(lost)["error"]["code"], "lease_lost");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(a.held(), 3.0);
+    while c.event()["state"] != "granted" {}
+}
+
+/// Told of a grant that is not written down, a client would rely on something
+/// that the next run gives to someone else.
+#[test]
+fn nothing_is_granted_that_cannot_be_written_down() {
+    let mut service = Service::start("cpu = 4\naccount_share = 100");
+    let mut a = service.client();
+    a.reserve(1.0, ME());
+    // In the way of the file, for root as well.
+    let blocked = service.path().join("state/leases.new");
+    std::fs::create_dir(&blocked).unwrap();
+    a.send(&json!({"id": 1, "op": "reserve", "label": "x", "cpu": 2, "pid": ME()}).to_string());
+    assert!(a.read().is_none());
+    assert!(!service.process.take().unwrap().wait().unwrap().success());
+
+    std::fs::remove_dir(&blocked).unwrap();
+    service.run();
+    assert_eq!(service.client().held(), 1.0);
 }
 
 /// Each watched process takes a file descriptor.
@@ -395,6 +437,12 @@ fn unusual_requests_do_no_harm() {
     assert!(client.read().is_none());
     let mut long = service.client();
     let _ = long.reader.get_mut().write_all(&vec![b'x'; 200 * 1024]);
+    assert!(long.read().is_none());
+    // As long, but a complete request.
+    let mut long = service.client();
+    let label = "x".repeat(65 * 1024);
+    let request = json!({"id": 1, "op": "reserve", "label": label, "cpu": 1, "pid": ME()});
+    let _ = writeln!(long.reader.get_mut(), "{request}");
     assert!(long.read().is_none());
     assert_eq!(service.client().held(), 0.0);
 }

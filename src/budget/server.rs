@@ -346,8 +346,14 @@ impl Service {
             #[cfg(target_os = "linux")]
             self.stop_watching_others(&ledger);
             if let Err(e) = self.write(&ledger) {
-                // Still valid until the service restarts.
-                say(&format!("cannot write {}: {e}", self.state_file.display()));
+                // Nobody has heard of the change. Told of it, they would rely
+                // on what the next run does not know. To clients the service
+                // is not running now, and they come back to the next run.
+                say(&format!(
+                    "stopping, cannot write {}: {e}",
+                    self.state_file.display()
+                ));
+                std::process::exit(1);
             }
             drop(ledger);
             self.changed.send_modify(|n| *n = n.wrapping_add(1));
@@ -428,7 +434,11 @@ impl Service {
                 service.reap();
             }
             // Without a descriptor (an older kernel) the check finds it.
-            lock(&service.watched).remove(&holder);
+            // Another watch may have taken the place of this one by now.
+            let mut watched = lock(&service.watched);
+            if watched.get(&holder).map(|task| task.id()) == tokio::task::try_id() {
+                watched.remove(&holder);
+            }
         });
         watched.insert(holder, task.abort_handle());
     }
@@ -563,6 +573,9 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
     let mut buffer = Vec::new();
     loop {
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+            if end > MAX_LINE {
+                return;
+            }
             let line: Vec<u8> = buffer.drain(..=end).collect();
             if connection.service.too_fast(uid) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -680,8 +693,10 @@ impl Connection {
                     }
                     let result = l.reserve(id.clone(), uid, &label, holder, asked, unix_now());
                     // Granted here, so that the answer says so.
-                    l.admit(unix_now(), Instant::now());
-                    (result.is_ok(), result.map(|()| l.status(&id, uid)))
+                    // What this grants to others counts as well.
+                    let granted = l.admit(unix_now(), Instant::now());
+                    let changed = granted || result.is_ok();
+                    (changed, result.map(|()| l.status(&id, uid)))
                 })?;
                 Ok(self.follow(status, holder))
             }
@@ -694,8 +709,8 @@ impl Connection {
                         // Counted already.
                         l.unfollow(&lease, uid, Instant::now());
                     }
-                    l.admit(unix_now(), Instant::now());
-                    (found, found.then(|| l.status(&lease, uid)))
+                    let granted = l.admit(unix_now(), Instant::now());
+                    (found || granted, found.then(|| l.status(&lease, uid)))
                 });
                 let status = status.ok_or_else(|| {
                     Failure::new(code::LEASE_LOST, "there is no such reservation any more")

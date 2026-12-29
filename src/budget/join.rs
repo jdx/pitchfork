@@ -1,6 +1,6 @@
 //! How `pitchfork exec` and daemons take part in the machine's budget.
 
-use crate::budget::client::{self, Client, Error};
+use crate::budget::client::{self, Client, Error, REQUEST_TIMEOUT};
 use crate::budget::config::Paths;
 use crate::budget::protocol::{Amount, LeaseStatus, Snapshot, State};
 use std::time::{Duration, Instant};
@@ -70,15 +70,27 @@ pub fn acquire(
     let mut away_since: Option<Instant> = None;
     let mut full = false;
     let outcome = loop {
-        let error = match lease.attempt(label, pid, &mut asked, &cancelled, &mut |status| {
-            away_since = None;
-            full = false;
-            waiting(Waiting::InLine(status));
-        }) {
+        let started = *away_since.get_or_insert_with(Instant::now);
+        let answer_by = started + PATIENCE;
+        let error = match lease.attempt(
+            label,
+            pid,
+            answer_by,
+            &mut asked,
+            &cancelled,
+            &mut |status| {
+                away_since = None;
+                full = false;
+                waiting(Waiting::InLine(status));
+            },
+        ) {
             Ok(Some(amount)) => return Joined::Granted(MachineLease { amount, ..lease }),
             Ok(None) => return Joined::Cancelled,
             // The service forgot it: ask again, from the back.
-            Err(Error::LeaseLost) => continue,
+            Err(Error::LeaseLost) => {
+                away_since = None;
+                continue;
+            }
             Err(e) => e,
         };
         if cancelled() {
@@ -125,13 +137,15 @@ impl MachineLease {
         &self,
         label: &str,
         pid: u32,
+        answer_by: Instant,
         asked: &mut bool,
         cancelled: &impl Fn() -> bool,
         waiting: &mut impl FnMut(&LeaseStatus),
     ) -> Result<Option<Amount>, Error> {
-        let mut client = Client::connect(&self.paths)?;
+        let mut client = Client::connect(&self.paths, answer_by)?;
         *asked = true;
         let mut status = client.reserve(&self.id, label, self.amount, pid)?;
+        client.stay();
         loop {
             match status.state {
                 State::Granted => return Ok(Some(status.amount)),
@@ -158,10 +172,14 @@ impl MachineLease {
         self.persist(move |client, id| client.hand_over(id, pid, start).map(drop));
     }
 
+    fn connect(&self) -> Result<Client, Error> {
+        Client::connect(&self.paths, Instant::now() + REQUEST_TIMEOUT)
+    }
+
     /// Give this share back. Blocks for a moment. If the service cannot be
     /// reached, the share ends with its holder.
     pub fn release(&self) {
-        let released = Client::connect(&self.paths).and_then(|mut c| c.release(&self.id));
+        let released = self.connect().and_then(|mut c| c.release(&self.id));
         if let Err(e) = released {
             debug!("failed to release a share of the machine's budget: {e}");
         }
@@ -179,7 +197,7 @@ impl MachineLease {
         std::thread::spawn(move || {
             let mut wait = LOOK;
             loop {
-                match Client::connect(&lease.paths).and_then(|mut c| what(&mut c, &lease.id)) {
+                match lease.connect().and_then(|mut c| what(&mut c, &lease.id)) {
                     // Ended meanwhile, which settles it as well.
                     Ok(()) | Err(Error::LeaseLost) => return,
                     Err(e) if !lease.paths.installed() || !e.may_pass() => {
@@ -199,7 +217,7 @@ pub fn snapshot() -> Option<Result<Snapshot, Error>> {
     let paths = Paths::locate();
     paths
         .installed()
-        .then(|| Client::connect(&paths)?.snapshot())
+        .then(|| Client::connect(&paths, Instant::now() + REQUEST_TIMEOUT)?.snapshot())
 }
 
 #[cfg(test)]

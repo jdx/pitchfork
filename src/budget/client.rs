@@ -10,10 +10,11 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long the service may take to answer.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -64,27 +65,36 @@ pub struct Client {
     buffer: Vec<u8>,
     next_id: u64,
     events: VecDeque<LeaseStatus>,
+    /// When all requests must be answered, besides each having its own time.
+    deadline: Option<Instant>,
 }
 
 impl Client {
-    pub fn connect(paths: &Paths) -> Result<Self> {
-        let stream = UnixStream::connect(paths.socket()).map_err(|e| match e.kind() {
+    /// Connect, and have this and all requests that follow end by `deadline`.
+    pub fn connect(paths: &Paths, deadline: Instant) -> Result<Self> {
+        let stream = connect_by(&paths.socket(), deadline).map_err(|e| match e.kind() {
             ErrorKind::NotFound | ErrorKind::ConnectionRefused => Error::NotRunning,
             ErrorKind::PermissionDenied => Error::NotPermitted,
+            ErrorKind::WouldBlock => Error::Io(ErrorKind::TimedOut.into()),
             _ => Error::Io(e),
         })?;
-        stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
         let mut client = Self {
             stream,
             buffer: Vec::new(),
             next_id: 0,
             events: VecDeque::new(),
+            deadline: Some(deadline),
         };
         let _: Hello = client.request(&Op::Hello {
             protocol: PROTOCOL,
             pid: std::process::id(),
         })?;
         Ok(client)
+    }
+
+    /// Keep the connection for longer than its deadline.
+    pub fn stay(&mut self) {
+        self.deadline = None;
     }
 
     /// Ask for `amount`, held by process `pid`, as lease `lease`. Asking
@@ -154,9 +164,12 @@ impl Client {
         let id = self.next_id;
         let mut message = json!(op);
         message["id"] = json!(id);
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let deadline = self.deadline.map_or(deadline, |d| d.min(deadline));
+        self.stream.set_write_timeout(Some(time_until(deadline)))?;
         if let Err(e) = self.stream.write_all(format!("{message}\n").as_bytes()) {
             // The service may have said why it hung up.
-            let last = self.read(Instant::now() + REQUEST_TIMEOUT);
+            let last = self.read(deadline);
             return match last.ok().flatten().map(|mut m| m["error"].take()) {
                 Some(error) => {
                     Err(serde_json::from_value::<Failure>(error).map_or(Error::Io(e), Error::from))
@@ -164,7 +177,6 @@ impl Client {
                 None => Err(e.into()),
             };
         }
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
         loop {
             let Some(mut message) = self.read(deadline)? else {
                 return Err(Error::Io(ErrorKind::TimedOut.into()));
@@ -217,7 +229,51 @@ impl Client {
     }
 }
 
+/// What is left until `deadline`, as a timeout, which must not be zero.
+fn time_until(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1))
+}
+
+/// Connect to `path`. Unlike with `UnixStream::connect`, a service that hangs
+/// and no longer accepts connections cannot make this wait forever.
+fn connect_by(path: &Path, deadline: Instant) -> std::io::Result<UnixStream> {
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    // Linux applies this to connecting as well. macOS never waits there.
+    socket.set_write_timeout(Some(time_until(deadline)))?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    Ok(std::os::fd::OwnedFd::from(socket).into())
+}
+
 /// When process `pid` started, if it can be told.
 pub fn start_of(pid: u32) -> Option<u64> {
     process::lookup(pid).ok().flatten().map(|p| p.start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn a_service_that_accepts_nothing_cannot_hold_up_a_client() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = Paths {
+            config: dir.path().join("budget.toml"),
+            dir: dir.path().to_path_buf(),
+        };
+        let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
+        // SAFETY: only makes the queue of an open socket as short as it can be.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let start = Instant::now();
+        let soon = || Instant::now() + Duration::from_millis(100);
+        // The queue takes a few, which then get no answer.
+        let waiting: Vec<_> = (0..5)
+            .map_while(|_| connect_by(&paths.socket(), soon()).ok())
+            .collect();
+        assert!(waiting.len() < 5);
+        assert!(Client::connect(&paths, soon()).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
 }

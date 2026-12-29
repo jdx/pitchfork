@@ -6,8 +6,9 @@ use crate::budget::client::Client;
 use crate::budget::config::{Config, Paths};
 use crate::budget::server::SERVICE_ACCOUNT;
 use miette::{Context, IntoDiagnostic, bail};
+use std::ffi::OsString;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -174,7 +175,7 @@ pub fn enable(changes: &Changes) -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match Client::connect(&paths).and_then(|mut c| c.snapshot()) {
+        match Client::connect(&paths, deadline).and_then(|mut c| c.snapshot()) {
             Ok(_) => return Ok(()),
             Err(e) if Instant::now() >= deadline => {
                 bail!("the service was installed and does not answer: {e}\n{LOG_HINT}");
@@ -232,21 +233,71 @@ fn machine_paths(action: &str) -> Result<Paths> {
     Ok(Paths::locate())
 }
 
+/// Make sure that `dir` exists, and that every directory on the way to it is
+/// `trusted`, those that lead to and from symlinks included: `dir` is used by
+/// this name later, so nobody else may be able to make it lead elsewhere.
+fn make_trusted_dir(dir: &Path, trusted: impl Fn(&std::fs::Metadata) -> bool) -> Result<()> {
+    fn names(path: &Path) -> impl Iterator<Item = OsString> + '_ {
+        path.components().rev().filter_map(|c| match c {
+            Component::Normal(_) | Component::ParentDir => Some(c.as_os_str().to_owned()),
+            _ => None,
+        })
+    }
+    let mut at = PathBuf::from("/");
+    let mut left: Vec<OsString> = names(dir).collect();
+    let mut links = 0;
+    loop {
+        let meta = std::fs::symlink_metadata(&at).into_diagnostic()?;
+        if !meta.is_dir() {
+            bail!("{} is not a directory", at.display());
+        }
+        if !trusted(&meta) {
+            bail!("accounts other than root can change {}", at.display());
+        }
+        // The next directory, found from this one that nobody else can change.
+        loop {
+            let Some(name) = left.pop() else {
+                return Ok(());
+            };
+            if name == ".." {
+                at.pop();
+                break;
+            }
+            let next = at.join(name);
+            match std::fs::symlink_metadata(&next) {
+                Ok(meta) if meta.is_symlink() => {
+                    links += 1;
+                    if links > 40 {
+                        bail!("too many symlinks on the way to {}", dir.display());
+                    }
+                    let target = std::fs::read_link(&next).into_diagnostic()?;
+                    left.extend(names(&target));
+                    if target.is_absolute() {
+                        at = PathBuf::from("/");
+                    }
+                }
+                Ok(_) => {
+                    at = next;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&next).into_diagnostic()?;
+                    std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755))
+                        .into_diagnostic()?;
+                    at = next;
+                    break;
+                }
+                Err(e) => return Err(e).into_diagnostic(),
+            }
+        }
+    }
+}
+
 /// Write `path` in one step, in a directory only root can change.
 fn install_file(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     let result: Result<()> = (|| {
-        let dir = path.parent().expect("an absolute path");
-        if !dir.exists() {
-            std::fs::create_dir_all(dir).into_diagnostic()?;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-                .into_diagnostic()?;
-        }
-        for dir in dir.canonicalize().into_diagnostic()?.ancestors() {
-            let meta = std::fs::metadata(dir).into_diagnostic()?;
-            if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-                bail!("accounts other than root can change {}", dir.display());
-            }
-        }
+        let only_root = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & 0o022 == 0;
+        make_trusted_dir(path.parent().expect("an absolute path"), only_root)?;
         let new = path.with_extension("new");
         let _ = std::fs::remove_file(&new);
         std::fs::write(&new, content).into_diagnostic()?;
@@ -399,6 +450,43 @@ mod tests {
         assert_eq!(config.memory.as_deref(), Some("32GB"));
         assert_eq!((config.group, config.account_share), (None, 60));
         assert_eq!(config.accounts["ci"].share, 90);
+    }
+
+    #[test]
+    fn a_directory_others_can_redirect_is_not_trusted() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        // Everything but directories anyone may change, except for /tmp.
+        let trusted = |m: &std::fs::Metadata| m.mode() & 0o002 == 0 || m.mode() & 0o1000 != 0;
+        let dir = |name: &str, mode| {
+            std::fs::create_dir(base.join(name)).unwrap();
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(base.join(name), mode).unwrap();
+        };
+        dir("opt", 0o755);
+        dir("ours", 0o755);
+        dir("theirs", 0o777);
+        let link = |to: &Path, name: &str| std::os::unix::fs::symlink(to, base.join(name)).unwrap();
+        link(Path::new("../opt"), "ours/relative");
+        link(&base.join("opt"), "ours/absolute");
+        link(&base.join("opt"), "theirs/link");
+        link(&base.join("theirs/link"), "ours/through");
+        link(Path::new("loop"), "ours/loop");
+
+        for (at, name) in ["ours/relative/a/b", "ours/absolute/c", "ours/d"]
+            .into_iter()
+            .enumerate()
+        {
+            make_trusted_dir(&base.join(name), trusted).unwrap();
+            assert!(base.join(name).is_dir(), "{at}: {name}");
+        }
+        assert!(base.join("opt/a/b").is_dir());
+        // Each leads to a directory that is fine by itself.
+        for name in ["theirs/link/x", "ours/through/x", "theirs/x", "ours/loop/x"] {
+            let result = make_trusted_dir(&base.join(name), trusted);
+            assert!(result.is_err(), "{name}");
+        }
+        assert!(!base.join("opt/x").exists());
     }
 
     #[test]

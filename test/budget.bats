@@ -166,6 +166,20 @@ other_supervisor() {
   assert_line "3.0 held by ['first'] waiting []"
 }
 
+@test "a service that hangs holds up a command for five seconds only" {
+  kill -STOP "$SERVICE_PID"
+  start=$SECONDS
+  run pitchfork exec --cpu 1 -- echo ran
+  took=$((SECONDS - start))
+  kill -CONT "$SERVICE_PID"
+  assert_success
+  assert_line "ran"
+  assert_output --partial "using only this account's budget"
+  # Releasing what may have been reserved is not waited for.
+  ((took >= 4 && took <= 8)) || fail "took $took seconds"
+  wait_for_machine "0.0 held by [] waiting []"
+}
+
 @test "a waiting command stays in line when the service restarts" {
   bg pitchfork exec --name first --cpu 4 -- sh -c "$(held)"
   wait_for_machine "held by ['first']"

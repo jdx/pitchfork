@@ -193,7 +193,7 @@ impl Ledger {
                 format!("{MAX_WAITING} requests of this account are already waiting"),
             ));
         }
-        if self.granted.values().filter(|l| l.uid == uid).count() >= MAX_GRANTED {
+        if self.holds_too_many(uid) {
             return Err(Failure::new(
                 code::TOO_MANY,
                 format!("this account already holds {MAX_GRANTED} reservations"),
@@ -289,8 +289,15 @@ impl Ledger {
             .fold(Amount::default(), |sum, a| sum + a)
     }
 
+    fn holds_too_many(&self, uid: u32) -> bool {
+        self.granted.values().filter(|l| l.uid == uid).count() >= MAX_GRANTED
+    }
+
     /// Whether account `uid` may hold `more` beside what it holds.
     fn account_has_room(&self, uid: u32, more: Amount) -> bool {
+        if self.holds_too_many(uid) {
+            return false;
+        }
         let used = self.used(|l| l.uid == uid);
         fits(&self.rules.account_limit(uid), used, more)
     }
@@ -609,6 +616,27 @@ mod tests {
         let refused = l.reserve("more".into(), ALICE, "x", holder(1), cores(1.0), 0);
         assert_eq!(refused.unwrap_err().code, code::TOO_MANY);
         assert_eq!(ask(&mut l, "b", BOB, 1.0).ahead, Some(1));
+    }
+
+    #[test]
+    fn held_reservations_are_limited_per_account() {
+        let mut l = ledger(2048.0, 100);
+        for i in 0..MAX_GRANTED - 1 {
+            ask(&mut l, &format!("a{i}"), ALICE, 1.0);
+        }
+        ask(&mut l, "all", CAROL, 1025.0);
+        // Accepted, since the account may hold one more.
+        ask(&mut l, "last", ALICE, 1.0);
+        ask(&mut l, "over", ALICE, 1.0);
+        ask(&mut l, "b", BOB, 1.0);
+        l.release("all", CAROL);
+        l.admit(0, Instant::now());
+        assert_eq!(l.status("last", ALICE).state, State::Granted);
+        assert_eq!(l.status("over", ALICE).reason, Some(Reason::AccountLimit));
+        assert_eq!(l.status("b", BOB).state, State::Granted);
+        l.release("a0", ALICE);
+        l.admit(0, Instant::now());
+        assert_eq!(l.status("over", ALICE).state, State::Granted);
     }
 
     #[test]
