@@ -1,6 +1,7 @@
 //! One connection to the budget service. The socket never blocks: whatever
 //! waits for it does so in `ready`, with a deadline.
 
+use crate::client::after;
 use crate::types::Server;
 use crate::wire::{Failure, Hello, Op, PROTOCOL, Status};
 use crate::{Error, Result};
@@ -52,8 +53,7 @@ pub fn default_socket() -> PathBuf {
 
 impl Connection {
     /// Connect to the service at `path` and learn what it is.
-    pub fn open(path: &Path, timeout: Duration) -> Result<Self> {
-        let deadline = after(timeout);
+    pub fn open(path: &Path, deadline: Instant) -> Result<Self> {
         let mut connection = Self {
             socket: connect(path, deadline)?,
             buffer: Vec::new(),
@@ -89,14 +89,13 @@ impl Connection {
 
     /// Ask for something and wait for the answer. An operation that the
     /// service lacks is not sent.
-    pub fn request<T: DeserializeOwned>(&mut self, op: &Op, timeout: Duration) -> Result<T> {
+    pub fn request<T: DeserializeOwned>(&mut self, op: &Op, deadline: Instant) -> Result<T> {
         if let Some(feature) = op.feature().filter(|f| !self.server.supports(f)) {
             return Err(Error::Unsupported(format!(
                 "pitchfork {} cannot do {feature:?}",
                 self.server.version
             )));
         }
-        let deadline = after(timeout);
         let id = self.send(op, deadline)?;
         self.answer(id, deadline)
     }
@@ -317,11 +316,4 @@ fn hung_up(e: &std::io::Error) -> bool {
 
 fn garbled(e: serde_json::Error) -> Error {
     Error::Incompatible(format!("cannot understand its answer: {e}"))
-}
-
-/// Far away rather than overflowing for a time that means forever.
-fn after(time: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(time)
-        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60))
 }

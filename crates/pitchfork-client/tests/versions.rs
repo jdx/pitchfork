@@ -279,6 +279,28 @@ fn a_short_wait_stays_short_while_the_service_is_stuck() {
     }
 }
 
+/// Connecting and asking take no longer than the timeout together.
+#[test]
+fn a_slow_service_gets_one_timeout_per_call() {
+    let mut greeted = 0;
+    let service = Fake::new(move |r| {
+        if r["op"] == "hello" {
+            greeted += 1;
+            // Slow from the second connection on.
+            if greeted > 1 {
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+            return hello(r, ALL).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        vec![json!({"ok": {}})]
+    });
+    let client = Client::builder().socket(service.dir.path().join("budget.sock"));
+    let client = client.timeout(Duration::from_secs(2)).connect().unwrap();
+    // Each of the two answers would be in time by itself.
+    assert!(matches!(client.snapshot(), Err(Error::TimedOut)));
+}
+
 /// Only Linux waits there. Elsewhere a full queue is refused.
 #[test]
 #[cfg(target_os = "linux")]

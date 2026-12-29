@@ -4,7 +4,7 @@ use crate::types::Server;
 use crate::wire::{Op, Status};
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Never exists.
 #[derive(Debug)]
@@ -15,7 +15,7 @@ pub fn default_socket() -> PathBuf {
 }
 
 impl Connection {
-    pub fn open(_: &Path, _: Duration) -> Result<Self> {
+    pub fn open(_: &Path, _: Instant) -> Result<Self> {
         Err(Error::Unsupported("there is none for this platform".into()))
     }
 
@@ -23,7 +23,7 @@ impl Connection {
         match *self {}
     }
 
-    pub fn request<T>(&mut self, _: &Op, _: Duration) -> Result<T> {
+    pub fn request<T>(&mut self, _: &Op, _: Instant) -> Result<T> {
         match *self {}
     }
 

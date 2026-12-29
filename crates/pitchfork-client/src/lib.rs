@@ -54,8 +54,9 @@
 //!
 //! # Platforms
 //!
-//! Linux and macOS. Elsewhere the library compiles, and connecting fails with
-//! [`Error::Unsupported`].
+//! Linux and macOS. On other Unix systems the library compiles and looks for
+//! the service too, and normally finds none: [`Error::NotRunning`]. Elsewhere,
+//! as on Windows, it compiles and connecting fails with [`Error::Unsupported`].
 //!
 //! [pitchfork]: https://pitchfork.jdx.dev
 //! [documented protocol]: https://pitchfork.jdx.dev/reference/budget-protocol

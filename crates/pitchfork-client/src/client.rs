@@ -27,8 +27,8 @@ impl ClientBuilder {
         self
     }
 
-    /// How long the service may take to accept a connection and to answer a
-    /// request. 5 seconds unless set.
+    /// How long a call may take to connect and get its answer. 5 seconds
+    /// unless set.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -37,7 +37,7 @@ impl ClientBuilder {
     /// See [`Client::connect`].
     pub fn connect(self) -> Result<Client> {
         let socket = self.socket.unwrap_or_else(default_socket);
-        let connection = Connection::open(&socket, self.timeout)?;
+        let connection = Connection::open(&socket, after(self.timeout))?;
         Ok(Client {
             socket,
             timeout: self.timeout,
@@ -50,8 +50,7 @@ impl ClientBuilder {
 ///
 /// It keeps no connection open, so it stays usable when the service restarts,
 /// and it can be cloned and shared between threads. Each call takes no longer
-/// than the [timeout](ClientBuilder::timeout) to connect and again to get an
-/// answer.
+/// than the [timeout](ClientBuilder::timeout).
 #[derive(Debug, Clone)]
 pub struct Client {
     socket: PathBuf,
@@ -102,6 +101,7 @@ impl Client {
                 pid: request.holder.pid,
                 start: request.holder.start,
             },
+            after(self.timeout),
         )
     }
 
@@ -109,27 +109,36 @@ impl Client {
     /// another process of this account. Fails with [`Error::LeaseLost`] if
     /// there is none.
     pub fn claim(&self, id: &LeaseId) -> Result<Lease> {
-        self.follow(id, &Op::Claim { lease: id.as_str() })
+        self.claim_by(id, after(self.timeout))
+    }
+
+    fn claim_by(&self, id: &LeaseId, deadline: Instant) -> Result<Lease> {
+        self.follow(id, &Op::Claim { lease: id.as_str() }, deadline)
     }
 
     /// End a lease by its ID, whether it waits or is granted. It is no error
     /// if there is none.
     pub fn release(&self, id: &LeaseId) -> Result<()> {
-        release(&mut self.open()?, id, self.timeout)
+        self.release_by(id, after(self.timeout))
+    }
+
+    fn release_by(&self, id: &LeaseId, deadline: Instant) -> Result<()> {
+        release(&mut self.open(deadline)?, id, deadline)
     }
 
     /// The budget, who holds it and who waits.
     pub fn snapshot(&self) -> Result<Snapshot> {
-        self.open()?.request(&Op::Snapshot, self.timeout)
+        let deadline = after(self.timeout);
+        self.open(deadline)?.request(&Op::Snapshot, deadline)
     }
 
-    fn open(&self) -> Result<Connection> {
-        Connection::open(&self.socket, self.timeout)
+    fn open(&self, deadline: Instant) -> Result<Connection> {
+        Connection::open(&self.socket, deadline)
     }
 
-    fn follow(&self, id: &LeaseId, op: &Op) -> Result<Lease> {
-        let mut connection = self.open()?;
-        let status: Status = connection.request(op, self.timeout)?;
+    fn follow(&self, id: &LeaseId, op: &Op, deadline: Instant) -> Result<Lease> {
+        let mut connection = self.open(deadline)?;
+        let status: Status = connection.request(op, deadline)?;
         let mut lease = Lease {
             client: self.clone(),
             id: id.clone(),
@@ -143,9 +152,17 @@ impl Client {
     }
 }
 
-fn release(connection: &mut Connection, id: &LeaseId, timeout: Duration) -> Result<()> {
+fn release(connection: &mut Connection, id: &LeaseId, deadline: Instant) -> Result<()> {
     let op = Op::Release { lease: id.as_str() };
-    connection.request::<IgnoredAny>(&op, timeout).map(drop)
+    connection.request::<IgnoredAny>(&op, deadline).map(drop)
+}
+
+/// The end of `time` from now. Far away rather than overflowing for a time that
+/// means forever.
+pub fn after(time: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(time)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60))
 }
 
 /// A share of the budget, or a place in line for one.
@@ -257,11 +274,7 @@ impl Lease {
             return Err(Error::LeaseLost);
         }
         self.connection = None;
-        let client = Client {
-            timeout,
-            ..self.client.clone()
-        };
-        match client.claim(&self.id) {
+        match self.client.claim_by(&self.id, after(timeout)) {
             Ok(mut found) => {
                 self.state = found.state;
                 self.connection = found.connection.take();
@@ -284,14 +297,15 @@ impl Lease {
         if self.over {
             return Ok(());
         }
+        let deadline = after(self.client.timeout);
         let open = match &mut self.connection {
-            Some(connection) => release(connection, &self.id, self.client.timeout),
+            Some(connection) => release(connection, &self.id, deadline),
             None => Err(Error::Disconnected),
         };
         match open {
             Err(Error::Disconnected) => {
                 self.connection = None;
-                self.client.release(&self.id)?;
+                self.client.release_by(&self.id, deadline)?;
             }
             other => other?,
         }
