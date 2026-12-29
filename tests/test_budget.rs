@@ -292,6 +292,53 @@ fn a_slow_disk_does_not_make_the_service_look_dead() {
     assert_eq!(a.read().unwrap()["ok"]["released"], true);
 }
 
+/// What a client reads last is what is true, also if it asks while there is
+/// news on its way.
+#[test]
+fn no_news_arrives_after_a_newer_answer() {
+    let service = Service::start("cpu = 4\naccount_share = 100");
+    let mut a = service.client();
+    a.reserve(4.0, ME());
+    let others: Vec<Value> = (0..40)
+        .map(|_| a.reserve(4.0, ME())["lease"].clone())
+        .collect();
+    let mut b = service.client();
+    let mine = b.reserve(4.0, ME());
+    let mut ahead = mine["ahead"].as_u64().unwrap();
+    assert_eq!(ahead, 40);
+    // Each of these moves it up by one, many while the one before is
+    // being written down.
+    let releases: Vec<_> = others
+        .chunks(5)
+        .map(|leases| {
+            let (mut c, leases) = (service.client(), leases.to_vec());
+            std::thread::spawn(move || {
+                for lease in leases {
+                    c.ask(json!({"op": "release", "lease": lease}));
+                }
+            })
+        })
+        .collect();
+    let claim = json!({"id": 1, "op": "claim", "lease": mine["lease"]}).to_string();
+    b.send(&claim);
+    loop {
+        let message = b.read().unwrap();
+        let answer = message.get("ok");
+        let now = answer.unwrap_or(&message)["ahead"].as_u64().unwrap();
+        assert!(now <= ahead, "{now} ahead after {ahead}: {message}");
+        ahead = now;
+        if answer.is_some() {
+            if ahead == 0 {
+                break;
+            }
+            b.send(&claim);
+        }
+    }
+    for release in releases {
+        release.join().unwrap();
+    }
+}
+
 #[test]
 fn a_killed_service_remembers_all_it_confirmed() {
     let mut service = Service::start("cpu = 1000\naccount_share = 100");

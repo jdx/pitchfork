@@ -146,6 +146,8 @@ impl MachineLease {
     ) -> Result<Option<Amount>, Error> {
         let mut client = Client::connect(&self.paths, *heard + PATIENCE)?;
         *asked = true;
+        // `heard` stays if this fails, though the service has greeted: one
+        // that greets and never answers this would be waited for forever.
         let mut status = client.reserve(&self.id, label, self.amount, pid)?;
         client.stay();
         let mut poked = *heard;

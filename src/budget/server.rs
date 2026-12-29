@@ -645,6 +645,13 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
             if let Reply::Ledger(_) = reply {
                 let version = *connection.service.version.borrow();
                 connection.service.saved(version).await;
+                // News from before it, which must not arrive after it.
+                if send_events(&mut stream, &mut unsent, version)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
             let (Reply::Ledger(reply) | Reply::Alive(reply)) = reply;
             if send(&mut stream, &reply).await.is_err() {
@@ -666,14 +673,24 @@ async fn serve_connection(service: Arc<Service>, mut stream: UnixStream) {
                 // The rest is sent after a write to come. Waiting for that
                 // here would leave requests unanswered.
                 let done = *written.borrow();
-                while let Some((_, event)) = unsent.pop_front_if(|(v, _)| *v <= done) {
-                    if send(&mut stream, &event).await.is_err() {
-                        return;
-                    }
+                if send_events(&mut stream, &mut unsent, done).await.is_err() {
+                    return;
                 }
             }
         }
     }
+}
+
+/// Send the events that are from `version` or before.
+async fn send_events(
+    stream: &mut UnixStream,
+    unsent: &mut VecDeque<(u64, Value)>,
+    version: u64,
+) -> std::io::Result<()> {
+    while let Some((_, event)) = unsent.pop_front_if(|(v, _)| *v <= version) {
+        send(stream, &event).await?;
+    }
+    Ok(())
 }
 
 async fn send(stream: &mut UnixStream, message: &Value) -> std::io::Result<()> {
