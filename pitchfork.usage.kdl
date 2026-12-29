@@ -146,6 +146,67 @@ enabled in Task Manager.
         flag "-h --help" help="Print help" action=help builtin=#true
     }
 }
+cmd budget help="Share one CPU and memory budget between all accounts on this machine" effect=read subcommand_required=#true {
+    long_help #"""
+Share one CPU and memory budget between all accounts on this machine
+
+`settings.supervisor.resources` is the budget of one account. This one belongs
+to the machine: a small service keeps the reservations of every account, and
+`pitchfork exec` and daemons with `resources` wait until their share of it is
+free, whichever account they run in.
+
+An administrator installs the service once. Until then nothing changes, and
+if it stops, work goes on with each account's own budget. Linux with systemd
+and macOS are supported.
+
+`pitchfork resources` shows the budget and who holds it.
+
+Examples:
+
+    sudo pitchfork budget enable --cpu 48 --memory 200GB
+                                  Install the service, or change its budget
+    sudo pitchfork budget enable  Update the service after upgrading pitchfork
+    sudo pitchfork budget disable Remove the service and its settings
+"""#
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd enable help="Install the machine's budget service, or update it" effect=write {
+        long_help #"""
+Install the machine's budget service, or update it
+
+Creates the account `_pitchfork` for the service, installs a copy of this
+pitchfork that only root can replace, writes `/etc/pitchfork/budget.toml`, and
+starts the service with systemd or launchd now and at every boot.
+
+Running it again changes only the settings given and installs this version of
+pitchfork. Reservations are kept.
+
+Examples:
+
+    sudo pitchfork budget enable --cpu 48 --memory 200GB
+    sudo pitchfork budget enable --group builders
+                                  Let only members of one group take part
+"""#
+        flag --cpu help="CPU cores to share (e.g. 48)" {
+            arg <CPU>
+        }
+        flag --memory help="Memory to share (e.g. 200GB)" {
+            arg <MEMORY>
+        }
+        flag --account-share help="Percent of each resource that one account may hold (default: 75)" {
+            arg <ACCOUNT_SHARE>
+        }
+        flag --group help="Let only members of this group take part; \"\" lets every account" {
+            arg <GROUP>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd disable help="Remove the machine's budget service and its settings" effect=destructive {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd serve help="Run the machine's budget service" hide=#true effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+}
 cmd cd hide=#true effect=read {
     flag --shell-pid required=#true {
         arg <SHELL_PID>
@@ -977,6 +1038,9 @@ Lists the supervisor's budget (`settings.supervisor.resources`), what is
 reserved from it, the daemons and `pitchfork exec` commands holding
 reservations, and those waiting in the order they will be admitted.
 Times are how long each reservation has been held or waiting.
+
+If this machine has a budget shared by all accounts (`pitchfork budget`), it
+is shown as well. Other accounts' reservations appear without their names.
 
 Example:
 

@@ -2072,6 +2072,9 @@ impl Supervisor {
         // on its way to recording it kills it (see `force_exit`).
         let monitored_guard =
             spawned_pid.map(|pid| super::adopt::MonitoredGuard::register(id.clone(), pid));
+        if let (Some(lease), Some(pid)) = (&resource_lease, spawned_pid) {
+            lease.hand_over(pid);
+        }
         // A process now exists, which is exactly what `last_cron_run` records.
         // Written here rather than from the watcher's view of the response
         // because that view cannot tell a start that failed before spawning

@@ -2,6 +2,7 @@
 extern crate log;
 
 pub mod boot_manager;
+pub mod budget;
 pub mod cli;
 pub mod config_types;
 #[cfg(windows)]

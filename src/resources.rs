@@ -14,6 +14,8 @@
 //! A reservation decides only when work may start. Nothing here measures or
 //! limits what the work then uses; `cpu_limit` and `memory_limit` do that.
 
+use crate::budget::join::{Joined, MachineLease, Waiting};
+use crate::budget::protocol::Amount;
 use crate::config_types::Resources;
 use crate::daemon_id::DaemonId;
 use std::collections::{BTreeMap, VecDeque};
@@ -35,6 +37,24 @@ impl From<Resources> for ResourceRequest {
         Self {
             cpu: r.cpu.map(|c| c.0).unwrap_or(0.0),
             memory: r.memory.map(|m| m.0).unwrap_or(0),
+        }
+    }
+}
+
+impl From<ResourceRequest> for Amount {
+    fn from(r: ResourceRequest) -> Self {
+        Self {
+            cpu: r.cpu,
+            memory: r.memory,
+        }
+    }
+}
+
+impl From<Amount> for ResourceRequest {
+    fn from(a: Amount) -> Self {
+        Self {
+            cpu: a.cpu,
+            memory: a.memory,
         }
     }
 }
@@ -573,7 +593,7 @@ fn with_ledger<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
 /// granted by a previous supervisor, and the daemon still runs.
 fn restore_for_daemon(id: &DaemonId, resources: Resources) -> Lease {
     let request = ResourceRequest::from(resources);
-    Lease(with_ledger(|l| {
+    Lease::new(with_ledger(|l| {
         l.insert_granted(Holder::Daemon(id.clone()), request)
     }))
 }
@@ -674,16 +694,153 @@ pub fn snapshot() -> ResourceSnapshot {
         .snapshot(&budget)
 }
 
-/// A reservation held in the supervisor's ledger; released on drop.
+/// A reservation held in the supervisor's ledger, and the daemon's share of
+/// the machine's budget where there is one; both released on drop.
 #[derive(Debug)]
-pub struct Lease(u64);
+pub struct Lease {
+    id: u64,
+    machine: Option<MachineShare>,
+}
+
+impl Lease {
+    fn new(id: u64) -> Self {
+        Self { id, machine: None }
+    }
+
+    /// Pass the share of the machine's budget to the daemon's process, now
+    /// that it has one. Should this supervisor die, the share then stays with
+    /// the daemon for as long as it runs. Does not block.
+    pub fn hand_over(&self, pid: u32) {
+        if let Some(MachineShare(share)) = &self.machine {
+            share.hand_over(pid);
+        }
+    }
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let lease = self.0;
+        let lease = self.id;
         with_ledger(|l| l.release(lease));
     }
 }
+
+/// A daemon's share of the machine's budget; released on drop.
+#[derive(Debug)]
+struct MachineShare(MachineLease);
+
+impl Drop for MachineShare {
+    fn drop(&mut self) {
+        // Until it works: before the daemon has a process, this supervisor is
+        // the holder, and it lives on.
+        self.0.release_in_background();
+    }
+}
+
+/// Daemons whose start waits for a share of the machine's budget. They hold
+/// their reservation here meanwhile, so the queue does not show them.
+static WAITING_FOR_MACHINE: LazyLock<Mutex<std::collections::HashSet<DaemonId>>> =
+    LazyLock::new(Default::default);
+
+fn waiting_for_machine() -> std::sync::MutexGuard<'static, std::collections::HashSet<DaemonId>> {
+    WAITING_FOR_MACHINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reserve `request` for daemon `id` from the machine's budget, waiting until
+/// it fits. `Ok(None)` if the start goes ahead without, and an error if it
+/// was called off.
+async fn join_machine(
+    id: &DaemonId,
+    request: ResourceRequest,
+    shutting_down: &AtomicBool,
+) -> Result<Option<MachineShare>, CalledOff> {
+    if !crate::budget::join::installed() {
+        return Ok(None);
+    }
+    /// Ends the wait below however this function ends.
+    struct EndWait<'a>(&'a DaemonId, std::sync::Arc<AtomicBool>);
+    impl Drop for EndWait<'_> {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Release);
+            waiting_for_machine().remove(self.0);
+        }
+    }
+    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+    waiting_for_machine().insert(id.clone());
+    let _end_wait = EndWait(id, cancelled.clone());
+
+    let (label, flag) = (id.to_string(), cancelled.clone());
+    let mut wait = tokio::task::spawn_blocking(move || {
+        let mut announced = false;
+        let joined = crate::budget::join::acquire(
+            &label,
+            request.into(),
+            // The daemon has no process yet.
+            std::process::id(),
+            || flag.load(Ordering::Acquire),
+            |on| {
+                let status = match on {
+                    Waiting::InLine(status) => status,
+                    Waiting::Full(why) => {
+                        warn!("daemon {label}: waiting to join the machine's shared budget: {why}");
+                        return;
+                    }
+                };
+                if !std::mem::replace(&mut announced, true) {
+                    info!(
+                        "daemon {label}: waiting for {} of the machine's shared budget ({} ahead)",
+                        ResourceRequest::from(status.amount),
+                        status.ahead.unwrap_or(0)
+                    );
+                }
+            },
+        );
+        match joined {
+            // Wrapped here, so that it is released if nobody takes it.
+            Joined::Granted(lease) => {
+                if announced && !flag.load(Ordering::Acquire) {
+                    info!(
+                        "daemon {label}: reserved {} of the machine's shared budget, starting",
+                        ResourceRequest::from(lease.amount())
+                    );
+                }
+                Ok(Some(MachineShare(lease)))
+            }
+            Joined::Cancelled => Err(CalledOff),
+            Joined::Without(e) => {
+                warn!("daemon {label}: starting without a share of it: {e}");
+                Ok(None)
+            }
+        }
+    });
+    let mut look = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            result = &mut wait => {
+                let share = result.unwrap_or_else(|e| {
+                    error!("daemon {id}: waiting for the machine's shared budget failed: {e}");
+                    Ok(None)
+                })?;
+                // Granted just as the start was called off.
+                if is_cancelling(id) || shutting_down.load(Ordering::Acquire) {
+                    return Err(CalledOff);
+                }
+                return Ok(share);
+            }
+            _ = look.tick() => {
+                if is_cancelling(id) || shutting_down.load(Ordering::Acquire) {
+                    // Not waited for: the service may be slow to answer. The
+                    // thread withdraws the request, and gives back what it
+                    // may be granted before that.
+                    return Err(CalledOff);
+                }
+            }
+        }
+    }
+}
+
+struct CalledOff;
 
 /// Reserve `resources` for daemon `id`, waiting until they fit.
 ///
@@ -697,7 +854,7 @@ pub async fn acquire_for_daemon(
 ) -> Option<Lease> {
     let request = ResourceRequest::from(resources);
     let mut changed = CHANGED.subscribe();
-    let lease = Lease(with_ledger(|l| {
+    let mut lease = Lease::new(with_ledger(|l| {
         l.enqueue(Holder::Daemon(id.clone()), request)
     }));
     let mut announced = false;
@@ -711,7 +868,7 @@ pub async fn acquire_for_daemon(
         }
         // Re-admitted each time round: the budget may have been raised by a
         // settings reload, which nothing else wakes the queue for.
-        match with_ledger(|l| l.state(lease.0)) {
+        match with_ledger(|l| l.state(lease.id)) {
             LeaseState::Granted => {
                 // Granted just now, perhaps by the reaping above, after the
                 // shutdown check below last ran: nothing may start now.
@@ -720,6 +877,15 @@ pub async fn acquire_for_daemon(
                 }
                 if announced {
                     info!("daemon {id}: reserved {request}, starting");
+                }
+                // Always second: with one order everywhere, no two starts can
+                // each hold what the other waits for.
+                match join_machine(id, request, shutting_down).await {
+                    Ok(share) => lease.machine = share,
+                    Err(CalledOff) => {
+                        info!("daemon {id}: start called off while waiting for resources");
+                        return None;
+                    }
                 }
                 return Some(lease);
             }
@@ -776,7 +942,8 @@ pub fn cancel_daemon(id: &DaemonId) -> CancelGuard {
         .entry(id.clone())
         .or_default() += 1;
     let cancelled =
-        with_ledger(|l| l.cancel_waiting(|h| matches!(h, Holder::Daemon(d) if d == id)));
+        with_ledger(|l| l.cancel_waiting(|h| matches!(h, Holder::Daemon(d) if d == id)))
+            + usize::from(waiting_for_machine().contains(id));
     CancelGuard {
         id: id.clone(),
         cancelled,
@@ -816,8 +983,15 @@ pub fn wake_all() {
 /// Answer to an `exec` process asking for, or about, its reservation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecAnswer {
-    Granted { lease: u64 },
-    Queued { lease: u64, ahead: usize },
+    /// The amount is not one that can be reserved.
+    Invalid,
+    Granted {
+        lease: u64,
+    },
+    Queued {
+        lease: u64,
+        ahead: usize,
+    },
     Gone,
 }
 
@@ -833,6 +1007,10 @@ pub async fn acquire_for_exec(
     request: ResourceRequest,
     wait: Duration,
 ) -> ExecAnswer {
+    // A negative one would free what others reserved.
+    if !request.cpu.is_finite() || request.cpu < 0.0 {
+        return ExecAnswer::Invalid;
+    }
     let mut changed = CHANGED.subscribe();
     let start_time = match lease {
         Some(_) => None,
@@ -934,6 +1112,17 @@ mod tests {
         Budget {
             cpu: Some(cpu),
             memory: Some(memory),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_amount_that_would_free_others_is_refused() {
+        for cpu in [-3.0, f64::NAN, f64::INFINITY] {
+            let request = ResourceRequest { cpu, memory: 0 };
+            let pid = std::process::id();
+            let answer =
+                acquire_for_exec(None, pid, "x".into(), None, request, Duration::ZERO).await;
+            assert_eq!(answer, ExecAnswer::Invalid, "{cpu}");
         }
     }
 

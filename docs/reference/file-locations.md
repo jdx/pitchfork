@@ -12,6 +12,7 @@ state directories.
 | Path | Purpose |
 | --- | --- |
 | `/etc/pitchfork/config.toml` | System-wide defaults and global daemons |
+| `/etc/pitchfork/budget.toml` | The [budget shared by all accounts](/guides/resource-reservations#share-one-budget-between-accounts), if installed |
 | `~/.config/pitchfork/config.toml` | User settings, global daemons, slugs |
 | `~/.config/pitchfork/registry.toml` | [Namespace registry](/reference/configuration#namespace-registry) written by pitchfork |
 | `.config/pitchfork.toml` | Project configuration in a `.config` directory |

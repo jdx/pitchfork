@@ -7,6 +7,7 @@ use usage_rs::Cli;
 mod activate;
 mod api_schema;
 mod boot;
+mod budget;
 mod cd;
 mod clean;
 mod command_effects;
@@ -63,6 +64,7 @@ enum Commands {
     #[usage(hide)]
     ApiSchema(api_schema::ApiSchema),
     Boot(boot::Boot),
+    Budget(budget::Budget),
     #[usage(hide)]
     Cd(cd::Cd),
     #[usage(alias = "c")]
@@ -198,6 +200,7 @@ async fn dispatch(command: Commands) -> Result<()> {
     match command {
         Commands::Activate(activate) => activate.run().await,
         Commands::Boot(boot) => boot.run().await,
+        Commands::Budget(budget) => budget.run().await,
         Commands::Cd(cd) => cd.run().await,
         Commands::Clean(clean) => clean.run().await,
         Commands::Daemons(daemons) => daemons.run().await,

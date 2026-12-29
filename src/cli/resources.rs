@@ -1,9 +1,13 @@
 use crate::Result;
+use crate::budget::join;
+use crate::budget::protocol::{Amount, Limit, Snapshot};
 use crate::cli::json_output::print_json;
 use crate::ipc::client::IpcClient;
 use crate::resources::{
-    ReservationInfo, ResourceSnapshot, budget_display, capacity_display, elapsed_display, unix_now,
+    ReservationInfo, ResourceRequest, ResourceSnapshot, budget_display, capacity_display,
+    elapsed_display, unix_now,
 };
+use miette::IntoDiagnostic;
 
 /// Show the resource budget and who holds or waits for it
 #[derive(Debug, usage_rs::Args)]
@@ -16,6 +20,9 @@ Lists the supervisor's budget (`settings.supervisor.resources`), what is
 reserved from it, the daemons and `pitchfork exec` commands holding
 reservations, and those waiting in the order they will be admitted.
 Times are how long each reservation has been held or waiting.
+
+If this machine has a budget shared by all accounts (`pitchfork budget`), it
+is shown as well. Other accounts' reservations appear without their names.
 
 Example:
 
@@ -43,12 +50,105 @@ impl Resources {
     pub async fn run(&self) -> Result<()> {
         let ipc = IpcClient::connect(true).await?;
         let snapshot = ipc.get_resources().await?;
+        let machine = tokio::task::spawn_blocking(join::snapshot)
+            .await
+            .into_diagnostic()?;
         if self.json {
-            return print_json(&snapshot);
+            let (machine, machine_error) = match machine {
+                Some(Ok(machine)) => (Some(machine), None),
+                Some(Err(e)) => (None, Some(e.to_string())),
+                None => (None, None),
+            };
+            return print_json(&Both {
+                snapshot,
+                machine,
+                machine_error,
+            });
         }
         print!("{}", render(&snapshot, unix_now()));
+        match machine {
+            Some(Ok(machine)) => print!("\n{}", render_machine(&machine, unix_now())),
+            Some(Err(e)) => println!("\nMachine budget: {e}"),
+            None => {}
+        }
         Ok(())
     }
+}
+
+/// `--json`: the account's own budget, and next to it the machine's.
+#[derive(serde::Serialize)]
+struct Both {
+    #[serde(flatten)]
+    snapshot: ResourceSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<Snapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_error: Option<String>,
+}
+
+fn render_machine(s: &Snapshot, now: u64) -> String {
+    let budget = |l: Limit| {
+        budget_display(&crate::resources::Budget {
+            cpu: l.cpu,
+            memory: l.memory,
+        })
+    };
+    let amount = |a: Amount| ResourceRequest::from(a).to_string();
+    let mut out = format!(
+        "Machine budget, shared by all accounts: {}\n",
+        budget(s.budget)
+    );
+    out.push_str(&format!("In use: {}\n", amount(s.used)));
+    if let Some(measured) = s.measured {
+        out.push_str(&format!(
+            "Measured, reserved or not: {}\n",
+            amount(measured)
+        ));
+    }
+    out.push_str(&format!(
+        "One account may hold: {}\n",
+        budget(s.account_limit)
+    ));
+    for (title, entries, numbered) in [
+        ("Holding", &s.granted, false),
+        ("Waiting", &s.waiting, true),
+    ] {
+        if entries.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{title}:\n"));
+        let rows: Vec<[String; 3]> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let number = if numbered {
+                    format!("{}. ", i + 1)
+                } else {
+                    String::new()
+                };
+                let what = match (&e.label, e.pid) {
+                    (Some(label), Some(pid)) => format!(": {label} (pid {pid})"),
+                    _ => String::new(),
+                };
+                [
+                    format!("{number}{}{what}", e.account),
+                    amount(e.amount),
+                    elapsed_display(e.granted_at.unwrap_or(e.since), now),
+                ]
+            })
+            .collect();
+        let width = |column: usize| {
+            rows.iter()
+                .map(|r| r[column].chars().count())
+                .max()
+                .unwrap_or(0)
+        };
+        let (who, what) = (width(0), width(1));
+        for [name, want, time] in &rows {
+            out.push_str(&format!("  {name:<who$}  {want:<what$}  {time}\n"));
+        }
+    }
+    out
 }
 
 fn render(s: &ResourceSnapshot, now: u64) -> String {
