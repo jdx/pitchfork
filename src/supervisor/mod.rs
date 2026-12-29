@@ -36,7 +36,6 @@ use crate::state_file::StateFile;
 use crate::{Result, env};
 #[cfg(unix)]
 use duct::cmd;
-#[cfg(unix)]
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::collections::HashSet;
