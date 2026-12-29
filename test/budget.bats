@@ -180,6 +180,30 @@ other_supervisor() {
   wait_for_machine "0.0 held by [] waiting []"
 }
 
+@test "a command in line goes ahead when the service hangs" {
+  bg pitchfork exec --name first --cpu 4 -- sh -c "$(held)"
+  wait_for_machine "held by ['first']"
+  bg pitchfork exec --name second --cpu 4 -- echo ran >"$TEST_TEMP_DIR/second.out" 2>&1
+  second=$BG_PID
+  wait_for_machine "waiting ['second']"
+  # A service that is fine has nothing to say for long, and that is no reason.
+  sleep 6
+  run cat "$TEST_TEMP_DIR/second.out"
+  refute_line "ran"
+
+  kill -STOP "$SERVICE_PID"
+  start=$SECONDS
+  wait "$second"
+  took=$((SECONDS - start))
+  kill -CONT "$SERVICE_PID"
+  ((took >= 2 && took <= 8)) || fail "took $took seconds"
+  run cat "$TEST_TEMP_DIR/second.out"
+  assert_line "ran"
+  assert_output --partial "using only this account's budget"
+  # It is not in line any more, nor given a share later.
+  wait_for_machine "held by ['first'] waiting []"
+}
+
 @test "a waiting command stays in line when the service restarts" {
   bg pitchfork exec --name first --cpu 4 -- sh -c "$(held)"
   wait_for_machine "held by ['first']"
@@ -276,10 +300,15 @@ EOF2
 
   bg pitchfork exec --name late --cpu 1 -- echo ran >"$TEST_TEMP_DIR/late.out" 2>&1
   late=$BG_PID
+  why="waiting to join this machine's shared budget: 64 requests of this account are already waiting"
+  for _ in $(seq 1 100); do
+    grep -qF "$why" "$TEST_TEMP_DIR/late.out" && break
+    sleep 0.1
+  done
   # Longer than it would wait for a service that is away.
   sleep 6
   run cat "$TEST_TEMP_DIR/late.out"
-  assert_output --partial "waiting to join this machine's shared budget: 64 requests of this account are already waiting"
+  assert_output --partial "$why"
   refute_line "ran"
 
   kill -9 "$fill"

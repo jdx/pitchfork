@@ -85,16 +85,28 @@ impl Client {
             events: VecDeque::new(),
             deadline: Some(deadline),
         };
-        let _: Hello = client.request(&Op::Hello {
-            protocol: PROTOCOL,
-            pid: std::process::id(),
-        })?;
+        client.hello()?;
         Ok(client)
     }
 
     /// Keep the connection for longer than its deadline.
     pub fn stay(&mut self) {
         self.deadline = None;
+    }
+
+    /// Make sure that the service still answers, by `deadline`.
+    pub fn check(&mut self, deadline: Instant) -> Result<()> {
+        self.deadline = Some(deadline);
+        self.hello()?;
+        self.stay();
+        Ok(())
+    }
+
+    fn hello(&mut self) -> Result<Hello> {
+        self.request(&Op::Hello {
+            protocol: PROTOCOL,
+            pid: std::process::id(),
+        })
     }
 
     /// Ask for `amount`, held by process `pid`, as lease `lease`. Asking
@@ -166,8 +178,7 @@ impl Client {
         message["id"] = json!(id);
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let deadline = self.deadline.map_or(deadline, |d| d.min(deadline));
-        self.stream.set_write_timeout(Some(time_until(deadline)))?;
-        if let Err(e) = self.stream.write_all(format!("{message}\n").as_bytes()) {
+        if let Err(e) = self.write(format!("{message}\n").as_bytes(), deadline) {
             // The service may have said why it hung up.
             let last = self.read(deadline);
             return match last.ok().flatten().map(|mut m| m["error"].take()) {
@@ -198,6 +209,24 @@ impl Client {
                 None => serde_json::from_value(message["ok"].take()).map_err(invalid),
             };
         }
+    }
+
+    /// Like `write_all`, with one deadline for all of it.
+    fn write(&mut self, mut bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.stream.set_write_timeout(Some(time_until(deadline)))?;
+            match self.stream.write(bytes) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// The next message, or `None` once `deadline` has passed.
@@ -275,5 +304,23 @@ mod tests {
         assert!(waiting.len() < 5);
         assert!(Client::connect(&paths, soon()).is_err());
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_service_that_reads_nothing_cannot_hold_up_a_client() {
+        let (stream, _service) = UnixStream::pair().unwrap();
+        let mut client = Client {
+            stream,
+            buffer: Vec::new(),
+            next_id: 0,
+            events: VecDeque::new(),
+            deadline: None,
+        };
+        let start = Instant::now();
+        // More than the socket takes without anyone reading it.
+        let long = vec![b'x'; 16 << 20];
+        let result = client.write(&long, start + Duration::from_millis(200));
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

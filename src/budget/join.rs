@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 /// before going on without it.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How often a waiting client makes sure that the service still answers. It
+/// can be long before there is news, and a service that hangs has none.
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
 /// How often a wait looks at whether it was called off.
 const LOOK: Duration = Duration::from_millis(200);
 
@@ -67,19 +71,16 @@ pub fn acquire(
         amount,
     };
     let mut asked = false;
-    let mut away_since: Option<Instant> = None;
+    let mut heard = Instant::now();
     let mut full = false;
     let outcome = loop {
-        let started = *away_since.get_or_insert_with(Instant::now);
-        let answer_by = started + PATIENCE;
         let error = match lease.attempt(
             label,
             pid,
-            answer_by,
+            &mut heard,
             &mut asked,
             &cancelled,
             &mut |status| {
-                away_since = None;
                 full = false;
                 waiting(Waiting::InLine(status));
             },
@@ -88,7 +89,7 @@ pub fn acquire(
             Ok(None) => return Joined::Cancelled,
             // The service forgot it: ask again, from the back.
             Err(Error::LeaseLost) => {
-                away_since = None;
+                heard = Instant::now();
                 continue;
             }
             Err(e) => e,
@@ -98,15 +99,14 @@ pub fn acquire(
         }
         if matches!(error, Error::TooMany(_)) {
             // The budget is there, so this is no reason to go without.
-            away_since = None;
             if !std::mem::replace(&mut full, true) {
                 waiting(Waiting::Full(&error));
             }
             pause(FULL_PAUSE, &cancelled);
+            heard = Instant::now();
             continue;
         }
-        let since = *away_since.get_or_insert_with(Instant::now);
-        if !error.is_temporary() || since.elapsed() >= PATIENCE {
+        if !error.is_temporary() || heard.elapsed() >= PATIENCE {
             break Joined::Without(error);
         }
         std::thread::sleep(LOOK);
@@ -133,20 +133,23 @@ impl MachineLease {
 
     /// Ask for this lease and wait on one connection. Returns the amount
     /// granted, or `None` if the wait was called off and the request ended.
+    /// `heard` is when the service was last known to be there, and it fails
+    /// once that is [`PATIENCE`] ago.
     fn attempt(
         &self,
         label: &str,
         pid: u32,
-        answer_by: Instant,
+        heard: &mut Instant,
         asked: &mut bool,
         cancelled: &impl Fn() -> bool,
         waiting: &mut impl FnMut(&LeaseStatus),
     ) -> Result<Option<Amount>, Error> {
-        let mut client = Client::connect(&self.paths, answer_by)?;
+        let mut client = Client::connect(&self.paths, *heard + PATIENCE)?;
         *asked = true;
         let mut status = client.reserve(&self.id, label, self.amount, pid)?;
         client.stay();
         loop {
+            *heard = Instant::now();
             match status.state {
                 State::Granted => return Ok(Some(status.amount)),
                 State::Gone => return Err(Error::LeaseLost),
@@ -157,8 +160,18 @@ impl MachineLease {
                     client.release(&self.id)?;
                     return Ok(None);
                 }
-                if let Some(news) = client.next_event(LOOK)? {
-                    break news;
+                match client.next_event(LOOK) {
+                    Ok(Some(news)) => break news,
+                    Ok(None) => {}
+                    Err(e) => {
+                        // It was there until now.
+                        *heard = Instant::now();
+                        return Err(e);
+                    }
+                }
+                if heard.elapsed() >= CHECK_INTERVAL {
+                    client.check(*heard + PATIENCE)?;
+                    *heard = Instant::now();
                 }
             };
         }
@@ -169,7 +182,11 @@ impl MachineLease {
     pub fn hand_over(&self, pid: u32) {
         // Read now: later the ID may belong to another process.
         let start = client::start_of(pid);
-        self.persist(move |client, id| client.hand_over(id, pid, start).map(drop));
+        self.persist(
+            move |client, id| client.hand_over(id, pid, start).map(drop),
+            // Often the process has ended by then.
+            move |e| debug!("failed to pass a share of the machine's budget to pid {pid}: {e}"),
+        );
     }
 
     fn connect(&self) -> Result<Client, Error> {
@@ -188,11 +205,19 @@ impl MachineLease {
     /// Give this share back, or withdraw the request for it, once the service
     /// can be reached. For a holder that lives on, which would keep it.
     pub fn release_in_background(&self) {
-        self.persist(|client, id| client.release(id));
+        self.persist(|client, id| client.release(id), |e| {
+            // It is kept for as long as its holder runs.
+            warn!("a share of the machine's budget that is no longer needed could not be given back: {e}");
+        });
     }
 
     /// Do `what` on a thread, again and again until the service answers.
-    fn persist(&self, what: impl Fn(&mut Client, &str) -> Result<(), Error> + Send + 'static) {
+    /// `refused` hears why if it never will.
+    fn persist(
+        &self,
+        what: impl Fn(&mut Client, &str) -> Result<(), Error> + Send + 'static,
+        refused: impl Fn(Error) + Send + 'static,
+    ) {
         let lease = self.clone();
         std::thread::spawn(move || {
             let mut wait = LOOK;
@@ -200,10 +225,9 @@ impl MachineLease {
                 match lease.connect().and_then(|mut c| what(&mut c, &lease.id)) {
                     // Ended meanwhile, which settles it as well.
                     Ok(()) | Err(Error::LeaseLost) => return,
-                    Err(e) if !lease.paths.installed() || !e.may_pass() => {
-                        debug!("failed to update a share of the machine's budget: {e}");
-                        return;
-                    }
+                    // Removed, and all shares with it.
+                    Err(_) if !lease.paths.installed() => return,
+                    Err(e) if !e.may_pass() => return refused(e),
                     Err(_) => std::thread::sleep(wait),
                 }
                 wait = (wait * 2).min(LONGEST_PAUSE);

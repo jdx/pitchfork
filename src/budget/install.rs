@@ -203,6 +203,8 @@ pub fn disable() -> Result<bool> {
         paths.config.clone(),
         paths.socket(),
         paths.state_dir().join("leases.json"),
+        // Left by a service that was stopped while writing.
+        paths.state_dir().join("leases.new"),
         paths.state_dir().join("lock"),
     ] {
         match std::fs::remove_file(&file) {
