@@ -540,7 +540,9 @@ worktree_label = "{{ worktree.parent }}"
 the daemon `api` gets `api.abc1.my-app.<tld>` in one worktree and
 `api.def2.my-app.<tld>` in the other. The template is rendered from the
 worktree's path alone, so every checkout and the supervisor agree on the
-label. If the template fails to render, that worktree gets no hostname and a
+label. Templates can use [filters](configuration-templates.md#filters) such as
+`hash` and `slugify` to shorten or clean up a path. If the template fails to
+render, that worktree gets no hostname and a
 warning is logged.
 
 ### Project Discovery
