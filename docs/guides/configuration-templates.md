@@ -243,6 +243,40 @@ is configured for. If port bumping moves it, `$PORT` in the command has the port
 it actually got.
 :::
 
+## Filters
+
+[Tera's built-in filters](https://keats.github.io/tera/#built-in-filters) work in
+every template, and so do these filters from
+[mise](https://mise.jdx.dev/templates.html#filters), with the same names and
+arguments:
+
+| Filter | Result |
+|--------|--------|
+| `hash([algorithm], [len])` | Hex digest of a string, `sha256` (default) or `blake3`; `len` keeps the first characters |
+| `format(spec)` | The value in Rust's format syntax: <code v-pre>{{ 7 \| format(spec="03") }}</code> gives `007` |
+| `regex_replace(pattern, rep)` | Replaces regular expression matches |
+| `slugify`, `slug` | A URL-friendly slug: `Fix Login!` becomes `fix-login` |
+| `kebabcase`, `snakecase`, `lowercamelcase`, `uppercamelcase`, `shoutysnakecase`, `shoutykebabcase` | Converts case |
+| `urlencode`, `urlencode_strict` | Percent-encodes a string; `urlencode_strict` also encodes `/` and other punctuation |
+| `b64_encode([url_safe], [padded])`, `b64_decode([url_safe])` | Encodes or decodes base64 |
+| `json_encode([pretty])` | The value as JSON |
+| `dirname`, `basename`, `extname`, `file_stem` | One part of a path; `extname` has no leading dot |
+| `join_path` | Joins a list of path parts |
+
+The result of each depends only on its input. mise's filters that read files, the
+clock, or a random source are not available, and neither are `quote` and
+`worktree_slot`.
+
+For example, this gives each linked worktree a short, stable
+[hostname label](port-management.md#hostnames) such as `w042`:
+
+```toml
+worktree_label = "w{{ ((worktree.path | hash(len=8) | int(base=16)) % 1000) | format(spec='03') }}"
+```
+
+Two worktrees can get the same number. Use a larger modulus, or
+<code v-pre>{{ worktree.path | hash(len=8) }}</code>, to make that less likely.
+
 ## Resolution Order
 
 Templates are rendered level-by-level following the dependency graph:

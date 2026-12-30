@@ -777,7 +777,92 @@ fn new_tera() -> tera::Tera {
             }
         },
     );
+    register_mise_filters(&mut tera);
     tera
+}
+
+/// Register the mise template filters whose result depends only on their input.
+///
+/// Names, arguments and results match mise's, so an expression can move between
+/// `mise.toml` and `pitchfork.toml`. Filters that read files, the clock, the
+/// environment or a random source are left out: a `worktree_label` must render
+/// the same in every process. So is `quote`, whose result depends on the shell.
+fn register_mise_filters(tera: &mut tera::Tera) {
+    use heck::{
+        ToKebabCase, ToLowerCamelCase, ToShoutyKebabCase, ToShoutySnakeCase, ToSnakeCase,
+        ToUpperCamelCase,
+    };
+    use std::path::Path;
+    use tera::{Kwargs, State, TeraResult, Value};
+
+    tera.register_filter(
+        "hash",
+        |s: &str, kwargs: Kwargs, _: &State| -> TeraResult<String> {
+            let mut hash = match kwargs.get::<&str>("algorithm")?.unwrap_or("sha256") {
+                "sha256" => xx::hash::sha256(s.as_bytes()),
+                "blake3" => xx::hash::blake3(s.as_bytes()),
+                other => {
+                    return Err(tera::Error::message(format!(
+                        "unknown hash algorithm: {other}"
+                    )));
+                }
+            };
+            if let Some(len) = kwargs.get::<usize>("len")? {
+                // The digest is hex, so every byte is a character.
+                hash.truncate(len);
+            }
+            Ok(hash)
+        },
+    );
+
+    tera.register_filter("format", tera_contrib::format::format);
+    tera.register_filter("json_encode", tera_contrib::json::json_encode);
+    tera.register_filter(
+        "regex_replace",
+        tera_contrib::regex::RegexReplace::default(),
+    );
+    tera.register_filter("slug", tera_contrib::slug::slug);
+    tera.register_filter("slugify", tera_contrib::slug::slug);
+    tera.register_filter("urlencode", tera_contrib::urlencode::urlencode);
+    tera.register_filter(
+        "urlencode_strict",
+        tera_contrib::urlencode::urlencode_strict,
+    );
+    tera.register_filter("b64_encode", tera_contrib::base64::b64_encode);
+    tera.register_filter("b64_decode", tera_contrib::base64::b64_decode);
+
+    let mut string_filter = |name: &'static str, f: fn(&str) -> String| {
+        tera.register_filter(name, move |s: &str, _: Kwargs, _: &State| f(s));
+    };
+    string_filter("kebabcase", |s| s.to_kebab_case());
+    string_filter("lowercamelcase", |s| s.to_lower_camel_case());
+    string_filter("uppercamelcase", |s| s.to_upper_camel_case());
+    string_filter("snakecase", |s| s.to_snake_case());
+    string_filter("shoutysnakecase", |s| s.to_shouty_snake_case());
+    string_filter("shoutykebabcase", |s| s.to_shouty_kebab_case());
+
+    // A path without the requested part gives an empty string.
+    fn lossy(part: Option<&std::ffi::OsStr>) -> String {
+        part.map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    string_filter("dirname", |s| {
+        lossy(Path::new(s).parent().map(Path::as_os_str))
+    });
+    string_filter("basename", |s| lossy(Path::new(s).file_name()));
+    string_filter("extname", |s| lossy(Path::new(s).extension()));
+    string_filter("file_stem", |s| lossy(Path::new(s).file_stem()));
+    tera.register_filter(
+        "join_path",
+        |parts: &[Value], _: Kwargs, _: &State| -> TeraResult<String> {
+            parts
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<PathBuf>>()
+                .map(|p| p.to_string_lossy().into_owned())
+                .ok_or_else(|| tera::Error::message("join_path input must be an array of strings"))
+        },
+    );
 }
 
 struct TemplateRenderer {
@@ -1328,6 +1413,65 @@ mod tests {
             render_template("redis://localhost:{{ daemons.redis.port }}/0", &ctx).unwrap(),
             "redis://localhost:6379/0"
         );
+    }
+
+    #[test]
+    fn test_mise_filters() {
+        let ctx = make_context_with_daemon("redis", vec![6379]);
+        for (template, expected) in [
+            ("{{ 'foo' | hash(len=8) }}", "2c26b46b"),
+            (
+                "{{ 'foo' | hash }}",
+                "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+            ),
+            ("{{ 'foo' | hash(algorithm='blake3', len=8) }}", "04e0bb39"),
+            ("{{ 7 | format(spec='03') }}", "007"),
+            (
+                "{{ 'feat/x-12' | regex_replace(pattern='[^0-9]+', rep='') }}",
+                "12",
+            ),
+            ("{{ 'Fix Login!' | slugify }}", "fix-login"),
+            ("{{ 'Fix Login!' | slug }}", "fix-login"),
+            ("{{ 'a b/c' | urlencode }}", "a%20b/c"),
+            ("{{ 'a b/c' | urlencode_strict }}", "a%20b%2Fc"),
+            ("{{ 'foo' | b64_encode }}", "Zm9v"),
+            ("{{ 'Zm9v' | b64_decode }}", "foo"),
+            ("{{ ['a', 1] | json_encode }}", "[\"a\",1]"),
+            ("{{ 'fooBar baz' | kebabcase }}", "foo-bar-baz"),
+            ("{{ 'foo-bar' | lowercamelcase }}", "fooBar"),
+            ("{{ 'foo-bar' | uppercamelcase }}", "FooBar"),
+            ("{{ 'fooBar' | snakecase }}", "foo_bar"),
+            ("{{ 'fooBar' | shoutysnakecase }}", "FOO_BAR"),
+            ("{{ 'fooBar' | shoutykebabcase }}", "FOO-BAR"),
+            ("{{ '/a/b/c.txt' | dirname }}", "/a/b"),
+            ("{{ '/a/b/c.txt' | basename }}", "c.txt"),
+            ("{{ '/a/b/c.txt' | extname }}", "txt"),
+            ("{{ '/a/b/c.txt' | file_stem }}", "c"),
+            ("{{ '' | dirname }}", ""),
+        ] {
+            assert_eq!(
+                render_template(template, &ctx).unwrap(),
+                expected,
+                "{template}"
+            );
+        }
+        let joined = std::path::Path::new("a").join("b");
+        assert_eq!(
+            render_template("{{ ['a', 'b'] | join_path }}", &ctx).unwrap(),
+            joined.to_string_lossy()
+        );
+        assert!(render_template("{{ 'foo' | hash(algorithm='md4') }}", &ctx).is_err());
+    }
+
+    #[test]
+    fn test_worktree_label_can_hash_the_path() {
+        // sha256("/src/app-wt") starts with b090ebb3.
+        let label = render_worktree_label(
+            "w{{ ((worktree.path | hash(len=8) | int(base=16)) % 1000) | format(spec='03') }}",
+            std::path::Path::new("/src/app-wt"),
+        )
+        .unwrap();
+        assert_eq!(label, "w539");
     }
 
     #[test]
