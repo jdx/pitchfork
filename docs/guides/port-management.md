@@ -266,6 +266,34 @@ Use `proxy.port = 8443` with HTTPS, or `proxy.port = 8088` with HTTP, then run
 to the listener, so you can omit the port in URLs. The supervisor remains
 unprivileged.
 
+### Leave the Port Out of Displayed URLs {#advertised-port}
+
+Pitchfork does not detect the redirect, so the URLs it shows keep `:8443` by
+default. Once the redirect works, set `proxy.advertised_port` to leave the port
+out:
+
+```toml
+# ~/.config/pitchfork/config.toml
+[settings.proxy]
+enable = true
+port = 8443
+advertised_port = 443
+```
+
+`pitchfork list`, `pitchfork proxy status`, the web UI, templates, and
+`PITCHFORK_URL` then use `https://api.myproject.localhost`. The proxy still
+listens on 8443, and URLs with `:8443` keep working. To give
+daemons the new `PITCHFORK_URL`, restart the supervisor and then the daemons.
+With `pitchfork settings set`, the supervisor reloads its settings by itself. If an OAuth callback or CORS
+allowlist names the old URL, update it too.
+
+`pitchfork proxy doctor` checks that the advertised port reaches the proxy, and
+fails when it does not, for example after a reboot dropped the redirect. With
+PAC this is only a warning: browsers connect to `proxy.port` either way.
+LAN mode ignores the setting.
+
+### Bind the Standard Port Directly
+
 On Linux, you can instead keep the default `proxy.port = 443`; setup grants the
 binary permission to bind privileged ports. On macOS, choose an unprivileged
 port and use the redirect. PAC connects directly to the configured listener and
