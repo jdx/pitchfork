@@ -1289,6 +1289,50 @@ EOF
   assert_output --partial 'return "DIRECT";'
 }
 
+@test "proxy.advertised_port replaces the listener port in URLs" {
+  local daemon_port proxy_port
+  daemon_port=$(free_port)
+  proxy_port=$(free_port)
+
+  create_pitchfork_toml <<EOF
+[daemons.web]
+run = 'echo "url=\$PITCHFORK_URL" > url.txt; sleep 60'
+port = $daemon_port
+EOF
+
+  export PITCHFORK_PROXY_ENABLE=true PITCHFORK_PROXY_TLD=localhost \
+    PITCHFORK_PROXY_PORT=$proxy_port PITCHFORK_PROXY_ADVERTISED_PORT=443
+  # The supervisor reads the settings PITCHFORK_URL is built from.
+  pitchfork supervisor start --force >/dev/null 2>&1
+
+  run pitchfork proxy add web
+  assert_success
+  assert_line --regexp "URL: +https://web.localhost$"
+
+  run pitchfork start web --delay 1
+  assert_success
+  assert_output --partial "https://web.localhost"
+  refute_output --partial "web.localhost:"
+  wait_for_file url.txt 10
+  assert_equal "$(cat url.txt)" "url=https://web.localhost"
+
+  run bash -c "pitchfork list --json 2>/dev/null | jq -r '.[].url'"
+  assert_success
+  assert_output "https://web.localhost"
+
+  run pitchfork proxy status
+  assert_success
+  assert_line --regexp "Port: +$proxy_port"
+  assert_line --regexp "Advertised port: 443"
+
+  # Unset, the listener's port comes back.
+  run bash -c "PITCHFORK_PROXY_ADVERTISED_PORT=0 pitchfork list --json 2>/dev/null | jq -r '.[].url'"
+  assert_success
+  assert_output "https://web.localhost:$proxy_port"
+
+  run pitchfork stop web
+}
+
 @test "proxy doctor reports the resolver and the listener" {
   local proxy_port dns_port
   proxy_port=$(free_port)

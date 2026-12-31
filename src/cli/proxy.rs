@@ -256,6 +256,14 @@ impl Setup {
             // Only once everything came back cleanly; a partial undo still has
             // something left to reverse on a later run.
             setup::clear_record();
+            if crate::proxy::url_port(&s).is_some_and(|p| i64::from(p) != s.proxy.port) {
+                println!();
+                println!(
+                    "proxy.advertised_port is still {}. If nothing else forwards that port \
+                     to the proxy, set it to 0 so URLs show proxy.port again.",
+                    s.proxy.advertised_port
+                );
+            }
         } else {
             // The supervisor binds its port once, at startup, so a redirect
             // repointed at a new `proxy.port` reaches nothing until it restarts.
@@ -269,6 +277,11 @@ impl Setup {
                     ctx.proxy_port
                 );
                 println!("  pitchfork supervisor start --force");
+            }
+            if let Some(port) = ctx.suggested_advertised_port(s.proxy.advertised_port) {
+                println!();
+                println!("To leave the port out of the URLs pitchfork shows:");
+                println!("  pitchfork settings set proxy.advertised_port {port} --global");
             }
             println!();
             println!("Check the result with: pitchfork proxy doctor");
@@ -475,6 +488,7 @@ impl ProxyStatus {
                     scheme: None,
                     tld: None,
                     port: None,
+                    advertised_port: None,
                     lan: None,
                     tls_cert: None,
                     trusted: None,
@@ -498,6 +512,7 @@ impl ProxyStatus {
                     scheme: None,
                     tld: None,
                     port: None,
+                    advertised_port: None,
                     lan: None,
                     tls_cert: None,
                     trusted: None,
@@ -558,7 +573,6 @@ impl ProxyStatus {
         let config = PitchforkToml::all_merged_all_namespaces().await.ok();
         let state_file =
             crate::state_file::StateFile::read(&*crate::env::PITCHFORK_STATE_FILE).ok();
-        let standard_port = if s.proxy.https { 443u16 } else { 80u16 };
 
         let slug_entries: Vec<JsonSlugEntry> = slugs
             .iter()
@@ -567,13 +581,9 @@ impl ProxyStatus {
                 // Listed rather than hidden: this command is how a user finds
                 // out why a registered slug stopped resolving.
                 let ambiguous = PitchforkToml::slug_is_ambiguous(slug, &slugs);
-                let url = (!ambiguous).then(|| {
-                    if effective_port == standard_port {
-                        format!("{scheme}://{slug}.{tld}")
-                    } else {
-                        format!("{scheme}://{slug}.{tld}:{effective_port}")
-                    }
-                });
+                let url = (!ambiguous)
+                    .then(|| crate::proxy::build_proxy_url(Some(slug), &s))
+                    .flatten();
                 let expected_ns = entry.resolve_dir().and_then(|dir| {
                     crate::pitchfork_toml::PitchforkToml::namespace_for_dir(&dir).ok()
                 });
@@ -638,8 +648,9 @@ impl ProxyStatus {
             })
             .collect();
 
-        let (projects, conflicts) =
-            collect_projects(scheme, tld, effective_port, standard_port, &state_file);
+        let (projects, conflicts) = collect_projects(&s, &state_file);
+        // Only worth a mention when URLs carry a port other than the listener's.
+        let advertised_port = crate::proxy::url_port(&s).filter(|&p| p != effective_port);
 
         if self.json {
             return print_json(&JsonProxyStatus {
@@ -647,6 +658,7 @@ impl ProxyStatus {
                 scheme: Some(scheme.to_string()),
                 tld: Some(tld.to_string()),
                 port: Some(effective_port),
+                advertised_port,
                 lan: lan_info,
                 tls_cert,
                 trusted,
@@ -660,6 +672,9 @@ impl ProxyStatus {
         println!("  Scheme:  {scheme}");
         println!("  TLD:     {tld}");
         println!("  Port:    {effective_port}");
+        if let Some(port) = advertised_port {
+            println!("  Advertised port: {port}");
+        }
         if let Some(ref lan) = lan_info {
             println!("  LAN:     enabled (IP: {})", lan.ip);
         }
@@ -792,20 +807,12 @@ fn display_dirs(dirs: &[std::path::PathBuf]) -> Vec<String> {
 /// Build the hostname listing from the proxy's own hostname registry, so the
 /// output matches exactly what the proxy will route.
 fn collect_projects(
-    scheme: &str,
-    tld: &str,
-    effective_port: u16,
-    standard_port: u16,
+    s: &crate::settings::Settings,
     state_file: &Option<crate::state_file::StateFile>,
 ) -> (Vec<JsonProxyProject>, Vec<String>) {
-    let url = |host: &str| {
-        let (host, path) = crate::proxy::hostname::split_route(host);
-        if effective_port == standard_port {
-            format!("{scheme}://{host}.{tld}{path}")
-        } else {
-            format!("{scheme}://{host}.{tld}:{effective_port}{path}")
-        }
-    };
+    // Only called once the proxy is known to be enabled on a usable port, which
+    // are the cases with no URL.
+    let url = |host: &str| crate::proxy::build_proxy_url(Some(host), s).unwrap_or_default();
     let hosts = |registry: &crate::proxy::hostname::HostRegistry,
                  checkout: &crate::proxy::hostname::CheckoutHosts,
                  project: &crate::proxy::hostname::ProjectHosts,
@@ -1086,19 +1093,8 @@ impl Add {
         }
 
         let s = crate::settings::settings();
-        if s.proxy.enable {
-            let scheme = if s.proxy.https { "https" } else { "http" };
-            let lan_enabled = s.proxy.lan || !s.proxy.lan_ip.is_empty();
-            let tld = if lan_enabled { "local" } else { &s.proxy.tld };
-            let standard_port = if s.proxy.https { 443u16 } else { 80u16 };
-            if let Some(effective_port) = u16::try_from(s.proxy.port).ok().filter(|&p| p > 0) {
-                let url = if effective_port == standard_port {
-                    format!("{scheme}://{slug}.{tld}")
-                } else {
-                    format!("{scheme}://{slug}.{tld}:{effective_port}")
-                };
-                println!("  URL:    {url}");
-            }
+        if let Some(url) = crate::proxy::build_proxy_url(Some(slug), &s) {
+            println!("  URL:    {url}");
         }
 
         Ok(())

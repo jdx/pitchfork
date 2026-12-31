@@ -1628,6 +1628,14 @@
       "description": "Partial mirror of [`SettingsProxy`].",
       "type": "object",
       "properties": {
+        "advertised_port": {
+          "description": "Port shown in proxy URLs, when it differs from `proxy.port`",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
         "auto_start": {
           "description": "Automatically start daemons when accessed via proxy URL",
           "type": [

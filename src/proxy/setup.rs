@@ -150,6 +150,15 @@ impl SetupContext {
         self.proxy_port >= 1024 && self.proxy_port != self.standard_port()
     }
 
+    /// The `proxy.advertised_port` to suggest once setup has run, given the
+    /// `current` one. `None` when it is already set, or when this setup leaves
+    /// no redirect that every URL could rely on: PAC installs none, and in LAN
+    /// mode the redirect does not reach other devices.
+    pub fn suggested_advertised_port(&self, current: i64) -> Option<u16> {
+        (current == 0 && self.needs_port_redirect() && !self.uses_pac() && !self.lan)
+            .then(|| self.standard_port())
+    }
+
     /// macOS resolver file for the configured TLD.
     fn resolver_file(&self) -> PathBuf {
         self.resolver_dir.join(&self.tld)
@@ -3329,6 +3338,29 @@ mod tests {
         let lines = plan(&c).describe();
         assert!(lines.iter().any(|l| l.contains("cap_net_bind_service")));
         assert!(!lines.iter().any(|l| l.contains("iptables")));
+    }
+
+    #[test]
+    fn an_advertised_port_is_suggested_only_with_a_redirect() {
+        let redirected = ctx(Platform::MacOs);
+        assert_eq!(redirected.suggested_advertised_port(0), Some(443));
+        assert_eq!(redirected.suggested_advertised_port(443), None);
+
+        let mut http = ctx(Platform::Linux);
+        http.https = false;
+        assert_eq!(http.suggested_advertised_port(0), Some(80));
+
+        let mut direct = ctx(Platform::Linux);
+        direct.proxy_port = 443;
+        assert_eq!(direct.suggested_advertised_port(0), None);
+
+        let mut pac = ctx(Platform::MacOs);
+        pac.pac = true;
+        assert_eq!(pac.suggested_advertised_port(0), None);
+
+        let mut lan = ctx(Platform::MacOs);
+        lan.lan = true;
+        assert_eq!(lan.suggested_advertised_port(0), None);
     }
 
     #[test]

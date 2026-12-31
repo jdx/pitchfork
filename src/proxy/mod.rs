@@ -134,6 +134,35 @@ pub fn effective_tld(s: &crate::settings::Settings) -> &str {
     }
 }
 
+/// The port the proxy listens on, or `None` when `proxy.port` is unusable.
+fn listen_port(s: &crate::settings::Settings) -> Option<u16> {
+    u16::try_from(s.proxy.port).ok().filter(|&p| p > 0)
+}
+
+/// The port proxy URLs carry: `proxy.advertised_port` when it is set, otherwise
+/// the one the proxy listens on.
+///
+/// LAN mode always uses the listener. Its URLs are for other devices, which a
+/// redirect on this machine's loopback interface does nothing for.
+///
+/// An `advertised_port` outside 1..=65535 is ignored rather than hiding every
+/// URL, since the listener still works; `proxy doctor` reports it.
+///
+/// Returns `None` if `proxy.port` is invalid: nothing is listening then, so no
+/// port leads to the proxy.
+pub fn url_port(s: &crate::settings::Settings) -> Option<u16> {
+    let listen = listen_port(s)?;
+    if s.proxy.lan || !s.proxy.lan_ip.is_empty() {
+        return Some(listen);
+    }
+    Some(
+        u16::try_from(s.proxy.advertised_port)
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(listen),
+    )
+}
+
 /// Build the URL for a proxy hostname: a legacy slug, or an automatic
 /// `<daemon>.<worktree>.<project>` host, with the daemon's `proxy_path` after it
 /// when it has one.
@@ -156,15 +185,15 @@ pub fn build_proxy_url(host: Option<&str>, s: &crate::settings::Settings) -> Opt
     let tld = effective_tld(s);
     let standard_port = if s.proxy.https { 443u16 } else { 80u16 };
 
-    let effective_port = u16::try_from(s.proxy.port).ok().filter(|&p| p > 0)?;
+    let port = url_port(s)?;
 
     let (host, path) = hostname::split_route(host);
     let authority = format!("{host}.{tld}");
 
-    Some(if effective_port == standard_port {
+    Some(if port == standard_port {
         format!("{scheme}://{authority}{path}")
     } else {
-        format!("{scheme}://{authority}:{effective_port}{path}")
+        format!("{scheme}://{authority}:{port}{path}")
     })
 }
 
@@ -266,6 +295,59 @@ mod tests {
             build_proxy_url(Some("api.myproj"), &s).as_deref(),
             Some("http://api.myproj.localhost")
         );
+    }
+
+    /// `proxy.advertised_port` replaces the listener's port in URLs, and is
+    /// omitted when it is the scheme's standard one.
+    #[test]
+    fn test_build_proxy_url_uses_the_advertised_port() {
+        let mut s = proxy_settings();
+        let url = |s: &crate::settings::Settings| build_proxy_url(Some("web.myproj/api"), s);
+        s.proxy.port = 8443;
+        s.proxy.advertised_port = 443;
+        assert_eq!(url(&s).as_deref(), Some("https://web.myproj.localhost/api"));
+        s.proxy.advertised_port = 9443;
+        assert_eq!(
+            url(&s).as_deref(),
+            Some("https://web.myproj.localhost:9443/api")
+        );
+        // 443 is not the standard port for plain HTTP.
+        s.proxy.https = false;
+        s.proxy.advertised_port = 443;
+        assert_eq!(
+            url(&s).as_deref(),
+            Some("http://web.myproj.localhost:443/api")
+        );
+        s.proxy.advertised_port = 80;
+        assert_eq!(url(&s).as_deref(), Some("http://web.myproj.localhost/api"));
+    }
+
+    /// An unset or unusable advertised port leaves the listener's in place, and
+    /// it cannot stand in for a listener that will never start.
+    #[test]
+    fn test_url_port_falls_back_to_the_listener() {
+        let mut s = proxy_settings();
+        s.proxy.port = 8443;
+        for unset in [0, -1, 70000] {
+            s.proxy.advertised_port = unset;
+            assert_eq!(url_port(&s), Some(8443), "advertised_port = {unset}");
+        }
+        s.proxy.advertised_port = 443;
+        s.proxy.port = 0;
+        assert_eq!(url_port(&s), None);
+    }
+
+    /// Other devices cannot use a redirect on this machine's loopback.
+    #[test]
+    fn test_url_port_ignores_the_advertised_port_in_lan_mode() {
+        let mut s = proxy_settings();
+        s.proxy.port = 8443;
+        s.proxy.advertised_port = 443;
+        s.proxy.lan = true;
+        assert_eq!(url_port(&s), Some(8443));
+        s.proxy.lan = false;
+        s.proxy.lan_ip = "192.168.1.42".to_string();
+        assert_eq!(url_port(&s), Some(8443));
     }
 
     /// Nothing advertises a URL while the proxy is off, and an unrouted daemon

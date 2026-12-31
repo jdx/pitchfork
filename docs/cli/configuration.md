@@ -405,6 +405,20 @@ Examples: - `%m-%d %H:%M:%S` — `07-10 10:30:00` (default) - `%Y-%m-%d %H:%M:%S
 
 Only affects the text display output, not `--json` or `--raw` modes.
 
+## `proxy.advertised_port`
+
+- **Type:** `int`
+- **Default:** `0`
+- **Set with:** `PITCHFORK_PROXY_ADVERTISED_PORT`
+
+Port shown in proxy URLs, when it differs from `proxy.port`
+
+Set this when something forwards another port to the proxy, such as the redirect from port 443 that `pitchfork proxy setup` installs for an unprivileged `proxy.port`. With `port = 8443` and `advertised_port = 443`, URLs read `https://api.myproject.localhost` instead of `https://api.myproject.localhost:8443`. The port is left out of URLs when it is the standard one: 443 for HTTPS, 80 for HTTP.
+
+This changes the URLs pitchfork prints, `PITCHFORK_URL`, and the URLs in templates. It does not change where the proxy listens or create the redirect; `pitchfork proxy doctor` checks that the port reaches the proxy. Restart daemons to give them the new `PITCHFORK_URL`.
+
+The default, `0`, shows `proxy.port`. LAN mode ignores this setting, because other devices have to connect to `proxy.port`.
+
 ## `proxy.auto_start`
 
 - **Type:** `bool`

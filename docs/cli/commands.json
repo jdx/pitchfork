@@ -6853,6 +6853,38 @@
         "default_list": [],
         "extensions": []
       },
+      "proxy.advertised_port": {
+        "default": 0,
+        "default_note": null,
+        "data_type": "integer",
+        "value_type": {
+          "kind": "base",
+          "of": "int"
+        },
+        "env": "PITCHFORK_PROXY_ADVERTISED_PORT",
+        "envs": [
+          "PITCHFORK_PROXY_ADVERTISED_PORT"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Port shown in proxy URLs, when it differs from `proxy.port`",
+        "long_help": "Port shown in proxy URLs, when it differs from `proxy.port`\n\nSet this when something forwards another port to the proxy, such as the redirect from port 443 that `pitchfork proxy setup` installs for an unprivileged `proxy.port`. With `port = 8443` and `advertised_port = 443`, URLs read `https://api.myproject.localhost` instead of `https://api.myproject.localhost:8443`. The port is left out of URLs when it is the standard one: 443 for HTTPS, 80 for HTTP.\n\nThis changes the URLs pitchfork prints, `PITCHFORK_URL`, and the URLs in templates. It does not change where the proxy listens or create the redirect; `pitchfork proxy doctor` checks that the port reaches the proxy. Restart daemons to give them the new `PITCHFORK_URL`.\n\nThe default, `0`, shows `proxy.port`. LAN mode ignores this setting, because other devices have to connect to `proxy.port`.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
       "proxy.auto_start": {
         "default": true,
         "default_note": null,

@@ -231,6 +231,54 @@ async fn probe_port(ip: std::net::IpAddr, port: u16) -> PortProbe {
     }
 }
 
+/// Whether `proxy.advertised_port` leads to the proxy.
+///
+/// A port that does not is a failure, because every URL pitchfork prints is
+/// then broken. Under PAC it is only a warning: the browser connects to
+/// `proxy.port` whatever the URL says, so just the clients that ignore PAC are
+/// affected. An unknown PAC state (`None`) is read the same way.
+fn advertised_port_check(
+    probe: PortProbe,
+    advertised: u16,
+    proxy_port: u16,
+    pac_ready: Option<bool>,
+) -> Check {
+    let broken = if pac_ready == Some(false) {
+        Status::Fail
+    } else {
+        Status::Warn
+    };
+    let (status, detail) = match probe {
+        PortProbe::Pitchfork => (
+            Status::Pass,
+            format!("port {advertised} reaches the proxy on {proxy_port}"),
+        ),
+        PortProbe::Foreign => (
+            broken,
+            format!(
+                "port {advertised} is held by something other than pitchfork, \
+                 so proxy URLs reach it instead"
+            ),
+        ),
+        PortProbe::Silent => (
+            Status::Warn,
+            format!(
+                "something holds port {advertised} but did not answer in \
+                 time, so it could not be identified"
+            ),
+        ),
+        PortProbe::Closed => (
+            broken,
+            format!(
+                "URLs use port {advertised}, but nothing forwards it to {proxy_port} — run \
+                 `pitchfork proxy setup` to redirect the standard port, or set \
+                 proxy.advertised_port = 0"
+            ),
+        ),
+    };
+    Check::new("advertised port", status, detail)
+}
+
 /// Check that a configured `tls_cert` / `tls_key` pair loads.
 ///
 /// Mirrors what the TLS listener does at startup, so a failure here is the same
@@ -994,6 +1042,31 @@ pub async fn run(s: &crate::settings::Settings) -> Vec<Check> {
 
     // 6. Reaching the proxy on the port the URL implies.
     //
+    // An advertised port is what every printed URL uses, so it is checked in
+    // place of the standard one: whether 443 answers does not matter when no
+    // URL relies on it.
+    if u16::try_from(s.proxy.advertised_port).is_err() {
+        checks.push(Check::new(
+            "advertised port",
+            Status::Fail,
+            format!(
+                "proxy.advertised_port is {}, which is not a usable port, so URLs \
+                 show {proxy_port} — set it between 1 and 65535, or to 0 to unset it",
+                s.proxy.advertised_port
+            ),
+        ));
+    }
+    let url_port = super::url_port(s).unwrap_or(proxy_port);
+    if url_port != proxy_port {
+        checks.push(advertised_port_check(
+            probe_port(proxy_ip, url_port).await,
+            url_port,
+            proxy_port,
+            pac_ready,
+        ));
+        return checks;
+    }
+
     // Not under PAC: the browser is told to connect to `proxy.port` directly,
     // so setup installs no redirect and reporting a missing one would send the
     // user to fix a configuration that works.
@@ -1326,6 +1399,17 @@ mod tests {
         let b = probe_name("test");
         assert!(a.ends_with(".test"));
         assert_ne!(a, b, "each run must use a name nothing could have cached");
+    }
+
+    #[test]
+    fn a_dead_advertised_port_fails_unless_pac_may_route_around_it() {
+        let status = |probe, pac| advertised_port_check(probe, 443, 8443, pac).status;
+        assert_eq!(status(PortProbe::Pitchfork, Some(false)), Status::Pass);
+        assert_eq!(status(PortProbe::Closed, Some(false)), Status::Fail);
+        assert_eq!(status(PortProbe::Foreign, Some(false)), Status::Fail);
+        assert_eq!(status(PortProbe::Silent, Some(false)), Status::Warn);
+        assert_eq!(status(PortProbe::Closed, Some(true)), Status::Warn);
+        assert_eq!(status(PortProbe::Closed, None), Status::Warn);
     }
 
     #[test]

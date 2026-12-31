@@ -132,6 +132,9 @@ pub struct JsonProxyStatus {
     pub tld: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// The port URLs carry, when it is not the one the proxy listens on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advertised_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lan: Option<JsonLanInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]

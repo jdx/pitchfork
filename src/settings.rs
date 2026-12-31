@@ -681,6 +681,25 @@ pub struct SettingsProxy {
     #[usage(env = "PITCHFORK_PROXY_PORT", default = 443)]
     pub port: i64,
 
+    /// Port shown in proxy URLs, when it differs from `proxy.port`
+    ///
+    /// Set this when something forwards another port to the proxy, such as the
+    /// redirect from port 443 that `pitchfork proxy setup` installs for an
+    /// unprivileged `proxy.port`. With `port = 8443` and
+    /// `advertised_port = 443`, URLs read `https://api.myproject.localhost`
+    /// instead of `https://api.myproject.localhost:8443`. The port is left out
+    /// of URLs when it is the standard one: 443 for HTTPS, 80 for HTTP.
+    ///
+    /// This changes the URLs pitchfork prints, `PITCHFORK_URL`, and the URLs in
+    /// templates. It does not change where the proxy listens or create the
+    /// redirect; `pitchfork proxy doctor` checks that the port reaches the
+    /// proxy. Restart daemons to give them the new `PITCHFORK_URL`.
+    ///
+    /// The default, `0`, shows `proxy.port`. LAN mode ignores this setting,
+    /// because other devices have to connect to `proxy.port`.
+    #[usage(env = "PITCHFORK_PROXY_ADVERTISED_PORT", default = 0)]
+    pub advertised_port: i64,
+
     /// Automatically sync slug hostnames to /etc/hosts (deprecated)
     ///
     /// Deprecated and scheduled for removal after one release. Run
@@ -2157,6 +2176,8 @@ settings_partial! {
         lan_ip: String,
         /// Port the reverse proxy server listens on
         port: i64,
+        /// Port shown in proxy URLs, when it differs from `proxy.port`
+        advertised_port: i64,
         /// Automatically sync slug hostnames to /etc/hosts (deprecated)
         sync_hosts: bool,
         /// Top-level domain used for proxy URLs
@@ -2612,10 +2633,10 @@ mod tests {
             .map(|meta| meta.key)
             .collect();
         // 75 before either change, plus `supervisor.oneshot_timeout` from main,
-        // `proxy.dns` / `proxy.dns_port`, `proxy.idle_timeout`, `boot.executable`, `tui.theme`, `tui.light_theme`, `tui.dark_theme`,
+        // `proxy.dns` / `proxy.dns_port`, `proxy.idle_timeout`, `proxy.advertised_port`, `boot.executable`, `tui.theme`, `tui.light_theme`, `tui.dark_theme`,
         // `web.tls_cert` / `web.tls_key`, `web.allowed_hosts`, `tui.compact`, and
         // `supervisor.resources.cpu` / `supervisor.resources.memory`.
-        assert_eq!(keys.len(), 89, "{keys:?}");
+        assert_eq!(keys.len(), 90, "{keys:?}");
         assert!(keys.contains(&"supervisor.resources.cpu"));
         assert!(keys.contains(&"supervisor.resources.memory"));
         assert!(keys.contains(&"web.allowed_hosts"));
@@ -2630,6 +2651,7 @@ mod tests {
         assert!(keys.contains(&"proxy.dns"));
         assert!(keys.contains(&"proxy.dns_port"));
         assert!(keys.contains(&"proxy.idle_timeout"));
+        assert!(keys.contains(&"proxy.advertised_port"));
 
         let registry = Settings::SETTINGS_REGISTRY;
         let interval = registry.get(registry.lookup("general.interval").unwrap().id);
