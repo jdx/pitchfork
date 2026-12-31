@@ -152,11 +152,14 @@ impl SetupContext {
 
     /// The `proxy.advertised_port` to suggest once setup has run, given the
     /// `current` one. `None` when it is already set, or when this setup leaves
-    /// no redirect that every URL could rely on: PAC installs none, and in LAN
-    /// mode the redirect does not reach other devices.
+    /// no redirect that every URL could rely on: PAC installs none, other
+    /// platforms only get a note, and in LAN mode the redirect does not reach
+    /// other devices.
     pub fn suggested_advertised_port(&self, current: i64) -> Option<u16> {
-        (current == 0 && self.needs_port_redirect() && !self.uses_pac() && !self.lan)
-            .then(|| self.standard_port())
+        let redirected = matches!(self.platform, Platform::MacOs | Platform::Linux)
+            && self.needs_port_redirect()
+            && !self.uses_pac();
+        (current == 0 && redirected && !self.lan).then(|| self.standard_port())
     }
 
     /// macOS resolver file for the configured TLD.
@@ -3357,6 +3360,9 @@ mod tests {
         let mut pac = ctx(Platform::MacOs);
         pac.pac = true;
         assert_eq!(pac.suggested_advertised_port(0), None);
+
+        // Setup only prints a note there, so nothing forwards the port.
+        assert_eq!(ctx(Platform::Other).suggested_advertised_port(0), None);
 
         let mut lan = ctx(Platform::MacOs);
         lan.lan = true;

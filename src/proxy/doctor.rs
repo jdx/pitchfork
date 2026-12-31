@@ -231,6 +231,26 @@ async fn probe_port(ip: std::net::IpAddr, port: u16) -> PortProbe {
     }
 }
 
+/// The failure for a `proxy.advertised_port` that is no port at all.
+///
+/// `None` in LAN mode, which ignores the setting: a value nothing reads must
+/// not fail a working setup.
+fn unusable_advertised_port(s: &crate::settings::Settings) -> Option<Check> {
+    let lan = s.proxy.lan || !s.proxy.lan_ip.is_empty();
+    if lan || u16::try_from(s.proxy.advertised_port).is_ok() {
+        return None;
+    }
+    Some(Check::new(
+        "advertised port",
+        Status::Fail,
+        format!(
+            "proxy.advertised_port is {}, which is not a usable port, so URLs \
+             show {} — set it between 1 and 65535, or to 0 to unset it",
+            s.proxy.advertised_port, s.proxy.port
+        ),
+    ))
+}
+
 /// Whether `proxy.advertised_port` leads to the proxy.
 ///
 /// A port that does not is a failure, because every URL pitchfork prints is
@@ -241,6 +261,7 @@ fn advertised_port_check(
     probe: PortProbe,
     advertised: u16,
     proxy_port: u16,
+    standard_port: u16,
     pac_ready: Option<bool>,
 ) -> Check {
     let broken = if pac_ready == Some(false) {
@@ -267,14 +288,21 @@ fn advertised_port_check(
                  time, so it could not be identified"
             ),
         ),
-        PortProbe::Closed => (
-            broken,
-            format!(
-                "URLs use port {advertised}, but nothing forwards it to {proxy_port} — run \
-                 `pitchfork proxy setup` to redirect the standard port, or set \
-                 proxy.advertised_port = 0"
-            ),
-        ),
+        PortProbe::Closed => {
+            // Setup redirects the standard port and no other.
+            let fix = if advertised == standard_port {
+                "run `pitchfork proxy setup`"
+            } else {
+                "forward it yourself"
+            };
+            (
+                broken,
+                format!(
+                    "URLs use port {advertised}, but nothing forwards it to {proxy_port} — \
+                     {fix}, or set proxy.advertised_port = 0"
+                ),
+            )
+        }
     };
     Check::new("advertised port", status, detail)
 }
@@ -1045,23 +1073,14 @@ pub async fn run(s: &crate::settings::Settings) -> Vec<Check> {
     // An advertised port is what every printed URL uses, so it is checked in
     // place of the standard one: whether 443 answers does not matter when no
     // URL relies on it.
-    if u16::try_from(s.proxy.advertised_port).is_err() {
-        checks.push(Check::new(
-            "advertised port",
-            Status::Fail,
-            format!(
-                "proxy.advertised_port is {}, which is not a usable port, so URLs \
-                 show {proxy_port} — set it between 1 and 65535, or to 0 to unset it",
-                s.proxy.advertised_port
-            ),
-        ));
-    }
+    checks.extend(unusable_advertised_port(s));
     let url_port = super::url_port(s).unwrap_or(proxy_port);
     if url_port != proxy_port {
         checks.push(advertised_port_check(
             probe_port(proxy_ip, url_port).await,
             url_port,
             proxy_port,
+            standard_port,
             pac_ready,
         ));
         return checks;
@@ -1403,13 +1422,35 @@ mod tests {
 
     #[test]
     fn a_dead_advertised_port_fails_unless_pac_may_route_around_it() {
-        let status = |probe, pac| advertised_port_check(probe, 443, 8443, pac).status;
+        let status = |probe, pac| advertised_port_check(probe, 443, 8443, 443, pac).status;
         assert_eq!(status(PortProbe::Pitchfork, Some(false)), Status::Pass);
         assert_eq!(status(PortProbe::Closed, Some(false)), Status::Fail);
         assert_eq!(status(PortProbe::Foreign, Some(false)), Status::Fail);
         assert_eq!(status(PortProbe::Silent, Some(false)), Status::Warn);
         assert_eq!(status(PortProbe::Closed, Some(true)), Status::Warn);
         assert_eq!(status(PortProbe::Closed, None), Status::Warn);
+    }
+
+    #[test]
+    fn setup_is_suggested_only_for_the_port_it_redirects() {
+        let detail =
+            |port| advertised_port_check(PortProbe::Closed, port, 8443, 443, Some(false)).line();
+        assert!(detail(443).contains("pitchfork proxy setup"));
+        assert!(!detail(9443).contains("pitchfork proxy setup"));
+        assert!(detail(9443).contains("forward it yourself"));
+    }
+
+    #[test]
+    fn an_unusable_advertised_port_fails_except_in_lan_mode() {
+        let mut s = crate::settings::Settings::default();
+        assert!(unusable_advertised_port(&s).is_none());
+        s.proxy.advertised_port = 70000;
+        assert_eq!(unusable_advertised_port(&s).unwrap().status, Status::Fail);
+        s.proxy.lan = true;
+        assert!(unusable_advertised_port(&s).is_none());
+        s.proxy.lan = false;
+        s.proxy.lan_ip = "192.168.1.42".to_string();
+        assert!(unusable_advertised_port(&s).is_none());
     }
 
     #[test]

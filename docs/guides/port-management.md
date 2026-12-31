@@ -282,8 +282,9 @@ advertised_port = 443
 
 `pitchfork list`, `pitchfork proxy status`, the web UI, templates, and
 `PITCHFORK_URL` then use `https://api.myproject.localhost`. The proxy still
-listens on 8443, and URLs with `:8443` keep working. Restart the supervisor and
-your daemons to give them the new `PITCHFORK_URL`. If an OAuth callback or CORS
+listens on 8443, and URLs with `:8443` keep working. To give
+daemons the new `PITCHFORK_URL`, restart the supervisor and then the daemons.
+With `pitchfork settings set`, the supervisor reloads its settings by itself. If an OAuth callback or CORS
 allowlist names the old URL, update it too.
 
 `pitchfork proxy doctor` checks that the advertised port reaches the proxy, and

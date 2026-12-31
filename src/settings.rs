@@ -693,7 +693,11 @@ pub struct SettingsProxy {
     /// This changes the URLs pitchfork prints, `PITCHFORK_URL`, and the URLs in
     /// templates. It does not change where the proxy listens or create the
     /// redirect; `pitchfork proxy doctor` checks that the port reaches the
-    /// proxy. Restart daemons to give them the new `PITCHFORK_URL`.
+    /// proxy.
+    ///
+    /// To give daemons the new `PITCHFORK_URL`, restart them. After editing a
+    /// config file by hand, restart the supervisor first, because it keeps the
+    /// settings it has loaded; `pitchfork settings set` reloads them for you.
     ///
     /// The default, `0`, shows `proxy.port`. LAN mode ignores this setting,
     /// because other devices have to connect to `proxy.port`.
