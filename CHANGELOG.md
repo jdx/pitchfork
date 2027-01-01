@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.43.0](https://github.com/jdx/pitchfork/compare/v2.42.0...v2.43.0) - 2027-01-01
+
+### Added
+
+- *(proxy)* add advertised_port to leave the redirected port out of URLs ([#1335](https://github.com/jdx/pitchfork/pull/1335))
+- *(config)* support mise's hash, format and other pure filters in templates ([#1330](https://github.com/jdx/pitchfork/pull/1330))
+
+### Fixed
+
+- *(deps)* update rust crate clx to v4 ([#1339](https://github.com/jdx/pitchfork/pull/1339))
+
+### Other
+
+- *(deps)* update rust crate demand to v2.4.5 ([#1338](https://github.com/jdx/pitchfork/pull/1338))
+- remove Entire's Brain from the agent setup ([#1337](https://github.com/jdx/pitchfork/pull/1337))
+- update facteur to v0.1.0 ([#1336](https://github.com/jdx/pitchfork/pull/1336))
+- mail when a docs deploy fails ([#1334](https://github.com/jdx/pitchfork/pull/1334))
+- *(agents)* make .claude/skills a link to .agents/skills ([#1332](https://github.com/jdx/pitchfork/pull/1332))
+- *(release)* sign in to Claude without a stored API key ([#1331](https://github.com/jdx/pitchfork/pull/1331))
+- *(deps)* update usage to v8 ([#1327](https://github.com/jdx/pitchfork/pull/1327))
+- *(deps)* update xx to v3 ([#1325](https://github.com/jdx/pitchfork/pull/1325))
+- migrate from miette to jdx-err ([#1323](https://github.com/jdx/pitchfork/pull/1323))
+
 ## [2.42.0](https://github.com/jdx/pitchfork/compare/v2.41.0...v2.42.0) - 2026-12-29
 
 ### Added
