@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Sets the versions of the next release. `communique release start` runs this as
+release.version_command in communique.toml, in a temporary checkout of the commit that
+the release is made from, and commits everything that it changes.
+
+Two crates, each with a version of its own:
+
+  pitchfork-cli     The version of the release. Any commit since the last release that
+                    changes something in the crate calls for a new one.
+  pitchfork-client  Gets a new version only if its own files changed since its tag
+                    pitchfork-client-v<version>. It always goes out together with a
+                    release of pitchfork, which then is a patch if nothing else changed.
+
+A breaking change raises the major version and a `feat` the minor one. Below 1.0.0
+it's the minor version for a breaking change and the patch version for all others.
+
+Nothing is compiled, so no build script of a dependency runs next to the token that
+pushes the release.
+
+Environment:
+  COMMUNIQUE               the communique to use (default: the one on PATH)
+  COMMUNIQUE_VERSION_FILE  gets the new version
+  COMMUNIQUE_NOTES_FILE    gets the text for the pull request
+"""
+
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+REPO = "https://github.com/jdx/pitchfork"
+CLIENT = "crates/pitchfork-client"
+CLIENT_CHANGELOG = f"{CLIENT}/CHANGELOG.md"
+
+# What the crates contain: paths, or folders with a slash at the end. `check_paths`
+# compares them with what cargo packs.
+CLI_PATHS = [
+    "Cargo.lock",
+    "Cargo.toml",
+    "README.md",
+    "assets/",
+    "build.rs",
+    "pitchfork-extras.usage.kdl",
+    "src/",
+    # Packed as ui/dist, which is built from these and isn't in git.
+    "ui/",
+]
+CLI_IGNORED = ["ui/playwright.config.ts", "ui/tests/"]
+CLIENT_PATHS = [f"{CLIENT}/"]
+# A correction there is no reason for a release.
+CLIENT_IGNORED = [CLIENT_CHANGELOG]
+
+TITLE = re.compile(r"^(\w+)(?:\(([^)]*)\))?(!)?: (.+)$")
+BREAKING = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
+FIX, FEATURE, BREAKS = range(3)
+
+
+def fail(message):
+    sys.exit(f"prepare-release: {message}")
+
+
+def run(*args):
+    result = subprocess.run(args, stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        fail(f"`{' '.join(args)}` failed")
+    return result.stdout
+
+
+def matches(file, paths):
+    return any(file.startswith(p) if p.endswith("/") else file == p for p in paths)
+
+
+def check_paths(package, folder, paths):
+    """A file that no path covers could change without a release."""
+    made_by_cargo = {".cargo_vcs_info.json", "Cargo.toml.orig", "Cargo.lock"}
+    listed = run("cargo", "package", "--list", "--allow-dirty", "--package", package)
+    for file in listed.splitlines():
+        if file not in made_by_cargo and not matches(folder + file, paths):
+            fail(f"{package} contains {file}, which is missing in the paths of this script")
+
+
+def version_of(manifest):
+    return tomllib.loads(Path(manifest).read_text())["package"]["version"]
+
+
+def commits_since(tag, paths, ignored):
+    """The messages of the commits that change one of the paths, oldest first."""
+    if subprocess.run(["git", "merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD"]).returncode:
+        fail(f"{tag} isn't a release in the history of this commit")
+    found = []
+    # A merge only brings in commits that are listed on their own.
+    for sha in run("git", "rev-list", "--reverse", "--no-merges", f"refs/tags/{tag}..HEAD").split():
+        files = run("git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", sha).split("\0")
+        if any(matches(f, paths) and not matches(f, ignored) for f in files if f):
+            found.append(run("git", "show", "--no-patch", "--format=%B", sha).strip())
+    return found
+
+
+def size_of(message):
+    title = TITLE.match(message.splitlines()[0])
+    kind, scope, mark = title.group(1, 2, 3) if title else ("", "", None)
+    # Dependency updates quote release notes of others, which can have that footer.
+    if mark or (scope != "deps" and BREAKING.search(message)):
+        return BREAKS
+    return FEATURE if kind == "feat" else FIX
+
+
+def after(version, size):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        fail(f"can't tell what comes after {version}")
+    major, minor, patch = map(int, version.split("."))
+    if major == 0:
+        return f"0.{minor + 1}.0" if size == BREAKS else f"0.{minor}.{patch + 1}"
+    if size == BREAKS:
+        return f"{major + 1}.0.0"
+    return f"{major}.{minor + 1}.0" if size == FEATURE else f"{major}.{minor}.{patch + 1}"
+
+
+def replace_line(file, start, end, old, new):
+    """Replaces the version in the only line that is exactly start + old + end."""
+    lines = Path(file).read_text().splitlines(keepends=True)
+    places = [i for i, line in enumerate(lines) if line.rstrip("\n") == start + old + end]
+    if len(places) != 1:
+        fail(f"expected one line with the version {old} in {file}, found {len(places)}")
+    lines[places[0]] = lines[places[0]].replace(old, new)
+    Path(file).write_text("".join(lines))
+
+
+def write_client_changelog(version, messages):
+    titles = [TITLE.match(m.splitlines()[0]) for m in messages]
+    entries = []
+    for message, title in zip(messages, titles):
+        text = title.group(4) if title else message.splitlines()[0]
+        text = re.sub(r"\(#(\d+)\)$", rf"([#\1]({REPO}/pull/\1))", text)
+        breaks = "**Breaking:** " if size_of(message) == BREAKS else ""
+        entries.append(f"- {breaks}{text[0].upper()}{text[1:]}\n")
+    path = Path(CLIENT_CHANGELOG)
+    text = path.read_text()
+    if f"\n## {version}\n" in text:
+        fail(f"{CLIENT_CHANGELOG} has {version} already")
+    head, mark, rest = text.partition("\n## ")
+    if not mark:
+        fail(f"{CLIENT_CHANGELOG} has no release yet")
+    path.write_text(f"{head}\n## {version}\n\n{''.join(entries)}{mark}{rest}")
+    return "".join(entries)
+
+
+def main():
+    check_paths("pitchfork-cli", "", CLI_PATHS)
+    check_paths("pitchfork-client", f"{CLIENT}/", CLIENT_PATHS)
+
+    cli = version_of("Cargo.toml")
+    client = version_of(f"{CLIENT}/Cargo.toml")
+    cli_commits = commits_since(f"v{cli}", CLI_PATHS, CLI_IGNORED)
+    client_commits = commits_since(f"pitchfork-client-v{client}", CLIENT_PATHS, CLIENT_IGNORED)
+    if not cli_commits and not client_commits:
+        print(f"Nothing to release since v{cli} and pitchfork-client-v{client}")
+        return
+
+    new = after(cli, max(map(size_of, cli_commits), default=FIX))
+    replace_line("Cargo.toml", 'version = "', '"', cli, new)
+    # The files that `mise run render` makes from the program. Rendering them would
+    # compile it. CI fails if they aren't what `mise run render` makes.
+    replace_line("pitchfork.usage.kdl", 'version "', '"', cli, new)
+    replace_line("docs/cli/commands.json", '  "version": "', '",', cli, new)
+    replace_line("docs/cli/index.md", "**Version:** ", "", cli, new)
+    notes = run(
+        os.environ.get("COMMUNIQUE", "communique"),
+        *("changelog", "write", f"v{new}", "--from", f"v{cli}"),
+    )
+
+    if client_commits:
+        new_client = after(client, max(map(size_of, client_commits)))
+        replace_line(f"{CLIENT}/Cargo.toml", 'version = "', '"', client, new_client)
+        entries = write_client_changelog(new_client, client_commits)
+        notes += f"\n## pitchfork-client {new_client}\n\n{entries}"
+
+    # Only the versions of these two crates, upgrades nothing.
+    run("cargo", "update", "--workspace", "--quiet")
+    Path(os.environ["COMMUNIQUE_NOTES_FILE"]).write_text(notes)
+    Path(os.environ["COMMUNIQUE_VERSION_FILE"]).write_text(f"{new}\n")
+
+
+if __name__ == "__main__":
+    main()
