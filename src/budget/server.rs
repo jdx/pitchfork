@@ -535,7 +535,7 @@ async fn check(service: Arc<Service>) {
         let Some(mut now) = system.take() else {
             continue;
         };
-        if readings % 2 == 0 {
+        if readings.is_multiple_of(2) {
             now = blocking(move || {
                 now.refresh_cpu_usage();
                 now.refresh_memory();
