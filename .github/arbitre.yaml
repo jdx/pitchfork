@@ -10,3 +10,9 @@ paths:
       # file names, and $tests is deliberately word-split into bats arguments
       - 'shellcheck reported issue in this script: SC2012:.+'
       - 'shellcheck reported issue in this script: SC2086:.+'
+
+rules:
+  unpinned-uses:
+    policies:
+      # Our own shared workflows follow `v1`, which moves with each release.
+      jdx/workflows: ref-pin
