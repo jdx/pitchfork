@@ -103,3 +103,12 @@ Explain the problem, the resulting behavior, and how you verified the change.
 Use `fix` for application bugs and `chore` or `ci` for infrastructure changes.
 See [AGENTS.md](https://github.com/jdx/pitchfork/blob/main/AGENTS.md) for repository
 conventions, including disclosure for AI-assisted GitHub content.
+
+## Releases
+
+Releases are made by the maintainer, so a pull request never changes a version or
+`CHANGELOG.md`. A release is cut from a tested commit of `main` on a branch called
+`release/<version>`, and nothing is published before the maintainer has confirmed
+it. Its pull request is merged back with a merge commit afterwards; please don't
+merge or rebase it. `mise run test:bats` also covers the scripts behind it, in
+`test/release_scripts.bats`. AGENTS.md describes the steps.

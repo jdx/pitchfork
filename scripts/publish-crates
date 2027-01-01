@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Packs the crates of a release in a job without credentials, and publishes exactly
+# those later.
+#
+#   publish-crates pack       compile the crates, print their checksums and cargo's version
+#   publish-crates toolchain  install the Rust that packed them
+#   publish-crates publish    publish those that crates.io doesn't have yet
+#   publish-crates tag        tag pitchfork-client, if this release has a new one
+#
+# communique's own action packs only what is in git, and pitchfork-cli also has the web
+# UI in ui/dist. `mise run build:ui` makes it before `pack`, and the same files have to
+# be there for `publish`.
+#
+# Only `pack` compiles anything: build scripts of dependencies could read the token.
+#
+# Environment, for all but `pack`:
+#   CRATES                what `pack` printed
+#   CARGO_REGISTRY_TOKEN  for `publish`
+#   GH_TOKEN              for `publish` and `tag`, with write access to contents
+#   GITHUB_REPOSITORY     as the runner sets it
+set -euo pipefail
+
+target=$(mktemp -d)
+trap 'rm -rf "$target"' EXIT
+
+fail() {
+	echo "::error::$*" >&2
+	exit 1
+}
+
+version_of() {
+	local manifest=Cargo.toml
+	[[ $1 == pitchfork-cli ]] || manifest=crates/$1/Cargo.toml
+	sed -n '/^\[package\]/,/^\[/s/^version *= *"\(.*\)"$/\1/p' "$manifest"
+}
+
+# Packs the named crates into $target/package.
+pack() {
+	local flags=() args=()
+	if [[ $1 == --no-verify ]]; then
+		flags+=("$1")
+		shift
+	fi
+	if [[ ! -s ui/dist/index.html ]] || grep -q pitchfork-web-ui-placeholder ui/dist/index.html; then
+		fail "the web UI isn't in ui/dist. \`mise run build:ui\` makes it"
+	fi
+	# cargo takes ui/dist for an uncommitted change, so it can't look for others.
+	if [[ -n $(git status --porcelain) ]]; then
+		git status --short >&2
+		fail "there are uncommitted changes"
+	fi
+	for name in "$@"; do args+=("--package=$name"); done
+	cargo package --locked --allow-dirty --registry crates-io --target-dir "$target" \
+		${flags[@]+"${flags[@]}"} "${args[@]}" >&2
+}
+
+if [[ $1 == pack ]]; then
+	crates=(pitchfork-cli)
+	# The library keeps its version in most releases. Its tag says whether it is out.
+	tag=pitchfork-client-v$(version_of pitchfork-client)
+	tagged=$(git ls-remote --tags origin "refs/tags/$tag")
+	[[ -n $tagged ]] || crates+=(pitchfork-client)
+	pack "${crates[@]}"
+	cargo --version | sed -E 's/^cargo ([0-9]+\.[0-9]+\.[0-9]+).*/# cargo \1/'
+	for name in "${crates[@]}"; do
+		file=$name-$(version_of "$name").crate
+		(cd "$target/package" && sha256sum -- "$file")
+	done
+	exit
+fi
+
+# The names of the crates in $CRATES, and the checksum of each.
+names=()
+declare -A sums=()
+rust=
+while read -r sum file; do
+	if [[ $sum == "#" && $file =~ ^cargo\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+		rust=${BASH_REMATCH[1]}
+		continue
+	fi
+	for name in pitchfork-cli pitchfork-client; do
+		[[ $file == "$name-$(version_of "$name").crate" ]] && break
+		name=
+	done
+	[[ -n $name && $sum =~ ^[0-9a-f]{64}$ ]] || fail "CRATES has a line that fits no crate here: $sum $file"
+	names+=("$name")
+	sums[$name]=$sum
+done <<<"${CRATES:?}"
+[[ -n $rust && -n ${sums[pitchfork-cli]:-} ]] ||
+	fail "CRATES doesn't name pitchfork-cli and a version of cargo"
+
+# The checksum on crates.io, or nothing if it doesn't have this version.
+published() {
+	local status
+	# Into a file: on stdout, a retry would leave the failed answer in front.
+	status=$(curl -sS --retry 3 -o "$target/answer" -w '%{http_code}' -A "jdx/pitchfork release" \
+		"https://crates.io/api/v1/crates/$1/$(version_of "$1")")
+	case $status in
+	200) jq -er .version.checksum "$target/answer" ;;
+	404) ;;
+	*) fail "crates.io answered $status for $1" ;;
+	esac
+}
+
+# Fails if crates.io has another crate under this version.
+check_published() {
+	[[ $2 == "${sums[$1]}" ]] ||
+		fail "$1 $(version_of "$1") on crates.io is '$2', but ${sums[$1]} was tested"
+	echo "crates.io has $1 $(version_of "$1") as it was tested"
+}
+
+case $1 in
+toolchain)
+	# Another cargo can pack the same crate to another checksum, and a release can wait
+	# for days between the two jobs.
+	if [[ $(cargo --version) != "cargo $rust "* ]]; then
+		rustup toolchain install "$rust" --profile minimal --no-self-update
+		echo "RUSTUP_TOOLCHAIN=$rust" >>"$GITHUB_ENV"
+	fi
+	;;
+publish)
+	# Everything is checked before the first upload, which can't be taken back.
+	missing=()
+	for name in "${names[@]}"; do
+		sum=$(published "$name")
+		if [[ -n $sum ]]; then check_published "$name" "$sum"; else missing+=("$name"); fi
+	done
+	((${#missing[@]})) || exit 0
+	pack --no-verify "${missing[@]}"
+	for name in "${missing[@]}"; do
+		sha256sum --check --strict <<<"${sums[$name]}  $target/package/$name-$(version_of "$name").crate"
+	done
+	# While this ref exists, `communique release start` refuses to replace the release: the
+	# version could never be finished from another commit. communique deletes it once the
+	# release is public.
+	ref=communique/publishing/$(version_of pitchfork-cli)
+	marked=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/$ref" --jq ".[] | select(.ref == \"refs/$ref\") | .ref")
+	if [[ -z $marked ]]; then
+		gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/$ref" -f "sha=$(git rev-parse HEAD)" --silent
+	fi
+	for name in "${missing[@]}"; do
+		cargo publish --locked --allow-dirty --no-verify --registry crates-io --target-dir "$target" \
+			--package "$name"
+		sum=$(published "$name")
+		check_published "$name" "$sum"
+	done
+	;;
+tag)
+	if [[ -z ${sums[pitchfork-client]:-} ]]; then
+		echo "pitchfork-client keeps its version"
+		exit
+	fi
+	# scripts/prepare-release finds the last release of the library by this tag.
+	tag=pitchfork-client-v$(version_of pitchfork-client)
+	commit=$(git rev-parse HEAD)
+	there=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
+	if [[ -z $there ]]; then
+		gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$commit" --silent
+	elif [[ $there != "$commit" ]]; then
+		fail "$tag is on $there, not on $commit"
+	fi
+	echo "$tag is on $commit"
+	;;
+*) fail "unknown command: $1" ;;
+esac

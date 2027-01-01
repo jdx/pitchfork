@@ -8,3 +8,19 @@ Credit only people other than @jdx. @jdx maintains pitchfork and writes most cha
 
 [defaults]
 emoji = false
+
+[release]
+# pitchfork and its client library have versions of their own, which communique's
+# `version = "cargo"` doesn't allow.
+#
+# This runs in the commit that the release is made from, and an older one doesn't have
+# the script.
+version_command = "scripts/prepare-release"
+title = "chore: release v{version}"
+labels = ["release"]
+# Passes only if every job of ci.yml did.
+checks = ["final"]
+# The daily run of start-release.yml starts a release only then. Half a day is
+# subtracted, so a release from just after that run's time isn't late.
+every = "7d"
+types = ["feat", "fix"]

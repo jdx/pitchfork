@@ -4,8 +4,6 @@
 version: 'v0.0.3'
 workflows:
     '.github/workflows/aube-lock.yml': []
-    '.github/workflows/auto-merge-release.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/ci-impl.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -40,17 +38,21 @@ workflows:
         - 'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2'
     '.github/workflows/release-plz.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
-        - 'release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b'
+        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+        - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
         - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
     '.github/workflows/release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
+        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+        - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+        - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
         - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
-        - 'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
         - 'taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39'
         - 'taiki-e/setup-cross-toolchain-action@be8cad6b026df20e8391bf21ae06f34a569cf34a'
         - 'taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6'
+    '.github/workflows/start-release.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
 dependencies:
     'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8':
         ref: 'v4.2.2'
@@ -101,16 +103,17 @@ dependencies:
         repo_id: 496012378
         uses:
             - 'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a'
-    'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c':
-        ref: 'v7.2.0'
-        commit: 'sha1-288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
-        owner_id: 60242489
-        repo_id: 235022350
-    'cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536':
-        ref: 'v1.29.0'
-        commit: 'sha1-4d49f1d1ac88532b821c23d8f99c7ead3753d536'
-        owner_id: 110581826
-        repo_id: 321270638
+    'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917':
+        ref: 'v1.19.0'
+        commit: 'sha1-f15a0595252d3ef3b58cf1c48d82680421cc0917'
+        owner_id: 216188
+        repo_id: 1155542902
+        uses:
+            - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+            - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+            - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+            - 'jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e'
+            - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
     'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01':
         ref: 'v5.6.2'
         commit: 'sha1-409a78585f16b1cb5a75497118d8054c35839b01'
@@ -121,9 +124,9 @@ dependencies:
         commit: 'sha1-fa2438baea736deb5fc7c78eb80d1d1625f34bed'
         owner_id: 216188
         repo_id: 1345301886
-    'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041':
-        ref: 'v1.12.1'
-        commit: 'sha1-9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
+    'jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e':
+        ref: 'v1.13.0'
+        commit: 'sha1-a7e9e3f5f813570fac1f36705974c97199b21c0e'
         owner_id: 216188
         repo_id: 1356006409
         uses:
@@ -138,30 +141,11 @@ dependencies:
         commit: 'sha1-1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         owner_id: 90391633
         repo_id: 661707400
-    'release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b':
-        ref: 'v0.5.149'
-        commit: 'sha1-9e6a522cd311cdbedafbbb111a9aa82d2f97f90b'
-        owner_id: 188756284
-        repo_id: 476470908
-        uses:
-            - 'cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536'
-            - 'release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4'
-            - 'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
-    'release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4':
-        ref: 'v0.1.2'
-        commit: 'sha1-59144859caf016f8b817a2ac9b051578729173c4'
-        owner_id: 188756284
-        repo_id: 735058483
     'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9':
         ref: 'v1.0.6'
         commit: 'sha1-3268eb413133e2960fa4ae0e963ca76380c54cd9'
         owner_id: 5430905
         repo_id: 1008931044
-    'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a':
-        ref: 'v2.90.12'
-        commit: 'sha1-43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
-        owner_id: 43724913
-        repo_id: 442947557
     'taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39':
         ref: 'v2.91.6'
         commit: 'sha1-cb21635faa06ceaf680d847699fdb2eecaf38b39'

@@ -1,3 +1,12 @@
+# Builds the files of a release, waits for the maintainer's confirmation, signs
+# them, and attaches everything to a draft. release-plz.yml calls this and publishes
+# the draft.
+#
+# Keep the name of this file, and sign releases nowhere else: installers such as
+# mise only accept a packslip that this workflow file signed on main.
+#
+# Started by hand, it only builds: from the branch that you start it on, without
+# signing or uploading anything to a release.
 name: Release
 
 permissions: {}
@@ -5,30 +14,88 @@ permissions: {}
 on:
   workflow_call:
     inputs:
+      branch:
+        description: Release branch
+        required: true
+        type: string
       tag:
         required: true
         type: string
+      commit:
+        description: The release commit
+        required: true
+        type: string
     secrets:
+      # The environment `release` can supply these. GitHub gives the jobs an empty
+      # value unless the caller also passes them by name.
       CERTIFICATES_P12:
-        required: true
+        required: false
       CERTIFICATES_P12_PASS:
-        required: true
+        required: false
       APPLE_API_KEY_P8:
         required: false
       APPLE_API_KEY_ID:
         required: false
       APPLE_API_ISSUER_ID:
         required: false
+    outputs:
+      files:
+        description: All files of the draft with their checksums
+        value: ${{ jobs.packslip.outputs.files }}
+      crates:
+        description: The crates with their checksums, for scripts/publish-crates
+        value: ${{ jobs.crates.outputs.sums }}
+  workflow_dispatch:
+
+concurrency:
+  group: pitchfork-release-${{ inputs.tag || github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  upload-assets:
+  # The programs and the crate all get this one build of the web UI.
+  #
+  # "Re-run failed jobs" does not repeat the jobs that passed, so it needs their
+  # artifacts, and a release can wait 30 days for its confirmation.
+  web-ui:
+    name: Build the web UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          min_version: 2026.12.0
+          cache: false
+          install_args: node aube
+      - working-directory: ui
+        run: |
+          aube install
+          aube run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-ui
+          path: ui/dist
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 35
+
+  # Build scripts of dependencies run here, so this job has no key and no token
+  # that can write.
+  build:
+    name: Build (${{ matrix.target }})
+    needs: web-ui
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -46,212 +113,109 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
-      - name: Install mise
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          min_version: 2026.12.0
-          cache: false
-      - name: Build UI assets
-        working-directory: ui
-        run: |
-          aube install
-          aube run build
-      - name: Import codesign certs
-        if: startsWith(matrix.os, 'macos')
-        uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
-        with:
-          p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
-          p12-password: ${{ secrets.CERTIFICATES_P12_PASS }}
+          name: web-ui
+          path: ui/dist
+      # The runner image's Rust can be older than pitchfork's rust-version.
+      - name: Install the newest stable Rust
+        shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
       - name: Install cross
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cross
       - name: Setup Rust target
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: rustup target add ${{ matrix.target }}
       - name: Install cross-compilation tools
-        if: matrix.os != 'ubuntu-latest'
+        if: runner.os != 'Linux'
         uses: taiki-e/setup-cross-toolchain-action@be8cad6b026df20e8391bf21ae06f34a569cf34a # v1.46.1
         with:
           target: ${{ matrix.target }}
-      - name: Upload binary (macOS signed)
-        if: startsWith(matrix.os, 'macos')
-        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
-        with:
-          bin: pitchfork
-          target: ${{ matrix.target }}
-          ref: refs/tags/${{ inputs.tag }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-          profile: serious
-          codesign: "Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
-          codesign_prefix: dev.jdx.
-          # Apple will not notarize a binary without the hardened runtime.
-          codesign_options: runtime
-      # Signing settles who built the binary; notarization is what Gatekeeper
-      # demands once an archive carries the quarantine bit, which is to say
-      # whenever someone downloads it in a browser rather than with curl.
-      # Without a ticket it is blocked behind a "cannot be verified" dialog that
-      # only a deliberate override gets past.
-      #
-      # The ticket lives on Apple's side and is keyed to the binary's cdhash, so
-      # nothing here rewrites what was already built or uploaded -- stapling
-      # would, but `stapler` only writes into bundles, disk images, and
-      # installer packages, and this is a bare Mach-O in an archive. Gatekeeper
-      # resolves the ticket online instead.
-      - name: Notarize macOS binary
-        if: startsWith(matrix.os, 'macos')
-        shell: bash
-        env:
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          BINARIES: target/${{ matrix.target }}/serious/pitchfork
-        run: |
-          set -euo pipefail
-
-          if [ -z "$APPLE_API_KEY_P8" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER_ID" ]; then
-            echo "::warning title=Not notarized::App Store Connect credentials are unset, so this release ships signed but un-notarized macOS binaries. Gatekeeper will block them for anyone who downloads an archive through a browser."
-            exit 0
-          fi
-
-          # Outside the workspace, so no later step can sweep the key into an
-          # artifact, and removed even when notarization fails.
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$work/key.p8"
-
-          # notarytool takes a container, never a bare executable. Copies are
-          # fine: a Mach-O carries its signature inline, so the cdhash the
-          # ticket is keyed to is the one already shipped.
-          mkdir "$work/stage"
-          for binary in $BINARIES; do
-            cp "$binary" "$work/stage/"
-          done
-          # Apple rejects a binary without the hardened runtime or a secure
-          # timestamp. Naming a missing one here turns an opaque Invalid verdict
-          # into a diagnosis; Apple stays the authority on whether to accept.
-          for binary in $BINARIES; do
-            details="$(codesign --display --verbose=4 "$binary" 2>&1 || true)"
-            case "$details" in
-              *runtime*) ;;
-              *) echo "::warning title=No hardened runtime::$binary is signed without --options runtime, which Apple requires; expect an Invalid verdict below." ;;
-            esac
-            case "$details" in
-              *Timestamp=*) ;;
-              *) echo "::warning title=No secure timestamp::$binary carries no secure timestamp, which Apple requires; expect an Invalid verdict below." ;;
-            esac
-          done
-
-          ditto -c -k --norsrc --noextattr "$work/stage" "$work/submission.zip"
-
-          # `--wait` is not a gate on its own: it can return zero on an Invalid
-          # submission, so the reported status is what decides. plutil reads
-          # JSON and ships with macOS, which keeps this off jq.
-          result="$(xcrun notarytool submit "$work/submission.zip" \
-            --key "$work/key.p8" \
-            --key-id "$APPLE_API_KEY_ID" \
-            --issuer "$APPLE_API_ISSUER_ID" \
-            --output-format json \
-            --timeout 30m \
-            --wait)"
-          echo "$result"
-
-          status="$(printf '%s' "$result" | plutil -extract status raw -o - -)"
-          id="$(printf '%s' "$result" | plutil -extract id raw -o - -)"
-          if [ "$status" != "Accepted" ]; then
-            echo "::error::notarization returned $status for submission $id"
-            xcrun notarytool log "$id" \
-              --key "$work/key.p8" \
-              --key-id "$APPLE_API_KEY_ID" \
-              --issuer "$APPLE_API_ISSUER_ID" || true
-            exit 1
-          fi
-          echo "notarized: submission $id"
-      # The upload action publishes as soon as it has built, so build and check
-      # the binary first. The action's own build then finds it up to date: same
-      # profile, target and PITCHFORK_NO_PIE, which build.rs reruns on.
-      - name: Build the Linux binary and check it is linked non-PIE
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
+      # The dry run makes the archive and leaves it here. The release doesn't exist
+      # yet, and the packslip job attaches everything at once.
+      - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
         env:
           # Links the Linux GNU executable non-PIE (see link_without_pie in
-          # build.rs).
+          # build.rs); ignored for every other target.
           PITCHFORK_NO_PIE: "1"
-          TARGET: ${{ matrix.target }}
+        with:
+          bin: pitchfork
+          target: ${{ matrix.target }}
+          build-tool: ${{ runner.os == 'Linux' && 'cross' || 'cargo' }}
+          profile: serious
+          ref: refs/tags/${{ inputs.tag || 'dryrun' }}
+          dry-run: true
+          dry-run-intended: true
+      - name: Check the Linux binary is linked non-PIE
+        if: runner.os == 'Linux'
+        env:
+          BINARY: target/${{ matrix.target }}/serious/pitchfork
         run: |
-          cross build --bin pitchfork --target "$TARGET" --profile serious
-          binary="target/$TARGET/serious/pitchfork"
-          header="$(readelf -h "$binary")"
+          header="$(readelf -h "$BINARY")"
           if ! grep -qE '^[[:space:]]*Type:[[:space:]]+EXEC[[:space:]]' <<<"$header"; then
-            echo "::error::$binary is not linked non-PIE; PITCHFORK_NO_PIE did not reach build.rs"
+            echo "::error::$BINARY is not linked non-PIE; PITCHFORK_NO_PIE did not reach build.rs"
             exit 1
           fi
-      - name: Upload binary (Linux, via cross)
-        if: matrix.os == 'ubuntu-latest'
-        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
-        env:
-          PITCHFORK_NO_PIE: "1"
+      # The macOS archive isn't part of the release until it is signed.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          bin: pitchfork
-          target: ${{ matrix.target }}
-          ref: refs/tags/${{ inputs.tag }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-          profile: serious
-          build-tool: cross
-      - name: Upload binary (Windows)
-        if: startsWith(matrix.os, 'windows')
-        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
-        with:
-          bin: pitchfork
-          target: ${{ matrix.target }}
-          ref: refs/tags/${{ inputs.tag }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-          profile: serious
+          name: ${{ runner.os == 'macOS' && 'unsigned' || 'files' }}-${{ matrix.target }}
+          path: |
+            pitchfork-*.tar.gz
+            pitchfork-*.zip
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 35
 
-  # The packslip is this release's signed inventory: every archive's digest,
-  # the executable inside it, the shared objects it needs from the host, and
-  # the workflow identity that signed for all of it. An installer checks a
-  # download against jdx/pitchfork's identity rather than against a key this
-  # project would have to hold. See https://packslip.dev.
-  #
-  # Its own job because the matrix above uploads straight to the release from
-  # seven runners; one document covering the whole release can only be written
-  # once every one of them has landed.
-  packslip:
-    name: Publish the packslip
-    needs: upload-assets
+  # Compiles the crates as crates.io will get them, also without a token that can
+  # publish or sign.
+  crates:
+    name: Crates
+    needs: web-ui
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
+    outputs:
+      sums: ${{ steps.pack.outputs.sums }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
-      - name: Identify the release source
-        id: source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-ui
+          path: ui/dist
+      - name: Install the newest stable Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Pack and compile the crates
+        id: pack
         run: |
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          # A manual retry may target a release from before skills shipped.
-          if [ -f skills/pitchfork/SKILL.md ]; then
-            echo "skill=skill/pitchfork=repo:skills/pitchfork" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Download the release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          mkdir -p dist
-          gh release download "$TAG" --repo "$REPO" --dir dist --clobber \
-            --pattern 'pitchfork-*.tar.gz' --pattern 'pitchfork-*.zip'
-          ls -la dist
+          set -o pipefail
+          {
+            echo 'sums<<END'
+            scripts/publish-crates pack
+            echo END
+          } | tee -a "$GITHUB_OUTPUT"
+
+  completions:
+    name: CLI specification and completions
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files-x86_64-unknown-linux-gnu
+          path: dist
       # The spec supports documentation generation without running the binary.
       # Native completion scripts call the installed binary on each completion.
       - name: Install completion syntax checkers
@@ -262,14 +226,17 @@ jobs:
           fi
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y zsh fish
-      - name: Publish the CLI specification and completions
+      - name: Make the CLI specification and completions
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
         run: |
           mkdir -p bin
           tar -xzf dist/pitchfork-x86_64-unknown-linux-gnu.tar.gz -C bin
+          version=$(bin/pitchfork --version)
+          if [[ -n "$TAG" && "$version" != "pitchfork ${TAG#v}" ]]; then
+            echo "::error::the program says it is $version, not ${TAG#v}"
+            exit 1
+          fi
           bin/pitchfork usage > pitchfork.usage.kdl
           for shell in bash zsh fish; do
             bin/pitchfork completion "$shell" > pitchfork.$shell
@@ -281,15 +248,131 @@ jobs:
           bash -n pitchfork.bash
           zsh -n pitchfork.zsh
           fish --no-execute pitchfork.fish
-          gh release upload "$TAG" pitchfork.usage.kdl pitchfork.bash pitchfork.zsh pitchfork.fish --repo "$REPO" --clobber
-      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag: ${{ inputs.tag }}
-          commit: ${{ steps.source.outputs.commit }}
-          artifacts: dist/pitchfork-*.tar.gz dist/pitchfork-*.zip
+          name: files-completions
+          path: |
+            pitchfork.usage.kdl
+            pitchfork.bash
+            pitchfork.zsh
+            pitchfork.fish
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 35
+
+  # Waits until the maintainer confirms this commit on the release site. Everything
+  # that can fail while building has passed by then.
+  #
+  # Signing settles who built the binary; notarization is what Gatekeeper demands
+  # once an archive carries the quarantine bit, which is to say whenever someone
+  # downloads it in a browser rather than with curl. The ticket lives on Apple's
+  # side, because `stapler` only writes into bundles, disk images and installer
+  # packages, and this is a bare Mach-O in an archive.
+  sign-macos:
+    name: Sign for macOS
+    needs: [build, crates, completions]
+    if: inputs.commit != ''
+    environment: release
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-aarch64-apple-darwin
+          path: dist
+      - uses: jdx/communique/release-sign@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          archives: dist/pitchfork-aarch64-apple-darwin.tar.gz
+          bins: pitchfork
+          identity: "Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
+          identifier: "dev.jdx.{{ bin_name }}"
+          certificate: ${{ secrets.CERTIFICATES_P12 }}
+          certificate-password: ${{ secrets.CERTIFICATES_P12_PASS }}
+          notary-key: ${{ secrets.APPLE_API_KEY_P8 }}
+          notary-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          notary-issuer: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-aarch64-apple-darwin
+          path: dist/pitchfork-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 35
+
+  # The draft gets exactly these files. Signing has changed the macOS program, so it
+  # runs once more here, away from Apple's keys.
+  files:
+    name: List the files
+    needs: sign-macos
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      files: ${{ steps.sums.outputs.files }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: files-*
+          path: dist
+          merge-multiple: true
+      - name: Run the signed program
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir signed
+          tar -xzf dist/pitchfork-aarch64-apple-darwin.tar.gz -C signed
+          test "$(signed/pitchfork --version)" = "pitchfork ${TAG#v}"
+      # 5 archives, 3 completions and the spec.
+      - name: List the files with their checksums
+        id: sums
+        working-directory: dist
+        run: |
+          set -o pipefail
+          ls -la
+          test "$(find . -type f | wc -l)" -eq 9
+          {
+            echo 'files<<END'
+            shasum -a 256 -- *
+            echo END
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # The packslip is this release's signed inventory: every archive's digest, the
+  # executable inside it, the shared objects it needs from the host, and the
+  # workflow identity that signed for all of it. An installer checks a download
+  # against jdx/pitchfork's identity rather than against a key this project would
+  # have to hold. See https://packslip.dev.
+  packslip:
+    name: Draft and packslip
+    needs: files
+    # The confirmation that let the files be signed also counts here, for a day.
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      files: ${{ steps.stage.outputs.files }}
+    steps:
+      # Stops if the release branch has moved. Everything is attached before the
+      # release goes public, because GitHub doesn't let anybody change its files
+      # after that.
+      - uses: jdx/communique/release-stage@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: stage
+        with:
+          branch: ${{ inputs.branch }}
+          commit: ${{ inputs.commit }}
+          artifacts: files-*
+          files: ${{ needs.files.outputs.files }}
+          archives: pitchfork-*.tar.gz pitchfork-*.zip
+          signer: .github/workflows/release.yml@refs/heads/main
           bin: pitchfork
           resources: |
-            ${{ steps.source.outputs.skill }}
+            skill/pitchfork=repo:skills/pitchfork
             cli-spec/usage=asset:pitchfork.usage.kdl
             completion/bash=asset:pitchfork.bash
             completion/zsh=asset:pitchfork.zsh
