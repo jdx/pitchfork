@@ -107,6 +107,8 @@ fn initialize() -> Result<()> {
 /// lands in the output as new lines. Text mode instead prints one line per
 /// status change.
 fn init_progress_output() {
+    #[cfg(unix)]
+    clx::progress::pipe::attach();
     use std::io::IsTerminal;
     if !std::io::stderr().is_terminal() {
         clx::progress::set_output(clx::progress::ProgressOutput::Text);

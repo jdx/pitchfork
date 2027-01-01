@@ -1284,7 +1284,12 @@ pub fn create_ready_check_job(
         "{{spinner()}}".to_string()
     };
 
-    ProgressJobBuilder::new()
+    let builder = ProgressJobBuilder::new();
+    // Only the daemon ID is public. The check can contain commands, URLs
+    // or patterns drawn from the user's configuration.
+    #[cfg(unix)]
+    let builder = builder.activity(format!("Ready · {}", daemon_id.qualified()));
+    builder
         .body(format!(
             "{} pitchfork: {} waiting for {{{{ check_type }}}}...",
             prefix, id_label
@@ -1541,6 +1546,42 @@ mod tests {
         assert!(!spinner_due(Duration::ZERO));
         assert!(!spinner_due(READY_SPINNER_DELAY - Duration::from_millis(1)));
         assert!(spinner_due(READY_SPINNER_DELAY));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosted_ready_check() {
+        // Isolate the process-wide attachment from the other renderer tests.
+        if std::env::var_os("PITCHFORK_TEST_READY_CHILD").is_some() {
+            assert!(clx::progress::pipe::attach());
+            let id = DaemonId::new("demo", "api");
+            let job = create_ready_check_job(&id, &ReadyCheckType::Delay(4312));
+            job.set_status(clx::progress::ProgressStatus::Running);
+            job.set_status(clx::progress::ProgressStatus::Done);
+            return;
+        }
+        let child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"exec 9>&1; exec "$0" --exact cli::logs::tests::hosted_ready_check >/dev/null"#,
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env("PITCHFORK_TEST_READY_CHILD", "1")
+            .env("CLX_PROTOCOL_VERSION", "1")
+            .env("CLX_PROGRESS_FD", "9")
+            .env("CLX_PARENT_ID", "host")
+            .env_remove("CLX_NO_PROGRESS")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{:?}", child.stderr);
+        let records = String::from_utf8(child.stdout).unwrap();
+        assert!(
+            records.contains("Ready · ") && records.contains("api"),
+            "{records}"
+        );
+        assert!(records.contains(r#""parent":"host""#));
+        assert!(records.contains(r#""outcome":"success""#));
+        assert!(!records.contains("4312"));
     }
 
     #[test]
