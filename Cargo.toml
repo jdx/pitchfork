@@ -43,7 +43,7 @@ usage_rs = { package = "usage-rs", version = "8", features = ["completions", "di
 # usage-rs's "config" feature re-exports this crate as usage_rs::config.
 usage-config = { version = "8", features = ["toml"] }
 base64 = "0.23"
-clx = "3"
+clx = "4"
 comfy-table = { version = "8", features = ["custom_styling"] }
 console = "0.16"
 cron = "0.17"
