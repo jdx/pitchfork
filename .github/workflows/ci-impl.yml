@@ -3,9 +3,10 @@ name: ci implementation
 on:
   workflow_call:
     inputs:
-      trusted:
+      runner-policy:
+        description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
         required: true
-        type: boolean
+        type: string
       ref:
         description: Commit to test, instead of the one that the run is for
         type: string
@@ -23,7 +24,7 @@ jobs:
   build:
     permissions:
       contents: read
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=pitchfork-build' }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=pitchfork-build' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,7 +34,7 @@ jobs:
           persist-credentials: false
       # Mounted before mise-action so it only downloads tools not already there.
       - name: Mount mise tools and the mbx store on the Namespace cache volume
-        if: inputs.trusted
+        if: inputs.runner-policy == 'maintainer'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: |
@@ -46,7 +47,7 @@ jobs:
       - run: rm -rf .cargo
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
-          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          backend: ${{ inputs.runner-policy == 'maintainer' && 'local' || 'github' }}
           cache-generation: v2
       - name: Install Rust components
         run: rustup component add rustfmt clippy
@@ -85,7 +86,7 @@ jobs:
       fail-fast: false
       matrix:
         tranche: [0, 1]
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -94,7 +95,7 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Mount mise tools on the Namespace cache volume
-        if: inputs.trusted
+        if: inputs.runner-policy == 'maintainer'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.local/share/mise/installs
