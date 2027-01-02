@@ -290,6 +290,28 @@ Supported formats:
 
 The supervisor evaluates retention during its interval watcher cycle, no more than once per hour.
 
+### Limit the size of the log store
+
+Retention doesn't look at size, and a daemon that prints without a pause can fill the disk within an hour. To prevent this, limit the log store, which has the logs of all daemons. Put the setting into the user config, `~/.config/pitchfork/config.toml`, and restart the supervisor with `pitchfork supervisor start --force`:
+
+```toml
+[settings.logs]
+max_size = "1GB"
+```
+
+There is no limit by default. Sizes need a unit, and the smallest limit is `"1MB"`. An invalid size is reported and means no limit.
+
+The supervisor checks the size at every [`general.interval`](/cli/configuration#general-interval), 10 seconds by default. Above the limit, it deletes entries until the store is about 10% below it:
+
+- **The largest logs are cut first.** They are cut down to a common size, oldest entries first. Smaller logs aren't touched, so a noisy daemon doesn't push out the logs of the others. Sizes are estimates, based on the number of entries and a sample of them.
+- **Space goes back to the filesystem** as far as the file is larger than the limit. Free space below the limit stays in the file for new entries. Giving back several gigabytes can take minutes. New entries use the free space meanwhile. To shrink a store created by an old version of pitchfork, the supervisor [rewrites it once](#clear-logs).
+
+::: warning This is not a hard limit
+A daemon can write more than the limit allows between two checks. For example, one that logs 40 MB per second can add 400 MB in 10 seconds. SQLite's write-ahead log, `logs.db-wal`, comes on top. It usually takes a few MB, but can get as large as what was written since the last check when several daemons log heavily. Leave enough disk space free for both, or set a shorter `general.interval`.
+:::
+
+An [archive hook](#archive-before-pruning) also gets the entries that this limit deletes.
+
 ## Migrate Legacy Logs
 
 If you were using pitchfork before the SQLite log store was introduced, legacy text log files may still exist under the logs directory. They are automatically imported into the SQLite database on the first access to the log store, so no manual action is required.
@@ -323,6 +345,24 @@ batch_size = 1000
 The command receives JSON Lines on stdin. If it fails, pruning is skipped for
 that batch. Create the destination directory and make sure the supervisor can
 write to it. See the [archive settings](/cli/configuration#logs-archive-hook-command).
+
+`PITCHFORK_ARCHIVE_REASON` tells the command why the entries are deleted: `age`,
+`count`, or `size` for [`max_size`](#limit-the-size-of-the-log-store).
+
+The supervisor runs the command that the config of the daemon's project has at that
+time. This doesn't need [`pitchfork trust`](/guides/shell-hook#trust), which only
+covers starting daemons when you enter a directory.
+
+::: warning A broken hook disables `max_size`
+Entries that couldn't be archived are never deleted. If the command fails or
+hangs, or is slower than the daemons log, the store grows past `max_size` and can
+fill the disk. The supervisor then logs a warning at most every 10 minutes and
+tries again at every interval.
+
+If a command fails, the logs of other daemons are still pruned. If it hangs, all
+pruning stops, including retention, because pitchfork doesn't stop the command.
+Stop its process yourself, and the next check tries again.
+:::
 
 For one daemon, use `[daemons.api.logs]` with `time_retention`, `line_retention`,
 and `archive_hook` fields. These override global defaults.

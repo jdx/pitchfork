@@ -13,7 +13,7 @@ use crate::ipc::IpcResponse;
 use crate::log_store::sqlite::LOG_STORE;
 use crate::log_store::{ArchiveHook, LogStore, RetentionPolicy};
 use crate::pitchfork_toml::effective_user;
-use crate::pitchfork_toml::{PitchforkToml, WatchMode};
+use crate::pitchfork_toml::{PitchforkToml, PitchforkTomlDaemon, WatchMode};
 use crate::procs::PROCS;
 use crate::settings::settings;
 use crate::watch_files::{
@@ -121,6 +121,123 @@ fn build_archive_hook(config: &crate::settings::SettingsLogsArchiveHook) -> Opti
         command: command.to_string(),
         batch_size: config.batch_size.max(1) as usize,
     })
+}
+
+/// The archive hook that a daemon's own config sets, if any.
+fn configured_archive_hook(daemon: &PitchforkTomlDaemon) -> Option<String> {
+    daemon
+        .logs
+        .as_ref()
+        .and_then(|l| l.archive_hook.clone())
+        .or_else(|| daemon.archive_hook.clone())
+}
+
+/// How config defines a daemon: `own` if its project is known, or else `all`.
+/// Another project in `all` can have a daemon with the same ID, and must not
+/// stand in for a project that couldn't be read.
+fn own_definition<'a>(
+    id: &DaemonId,
+    own: Option<&'a PitchforkToml>,
+    own_is_project: bool,
+    all: &'a PitchforkToml,
+) -> Option<&'a PitchforkTomlDaemon> {
+    let config = if own_is_project { own? } else { all };
+    config.daemons.get(id)
+}
+
+/// The archive hook of one daemon, if it has its own. `stored` is the one that
+/// it was started with. It counts when the daemon isn't in any config that
+/// could be read, so that its entries aren't deleted without being archived.
+fn daemon_archive_hook(
+    daemon: Option<&PitchforkTomlDaemon>,
+    stored: Option<String>,
+    config: &crate::settings::SettingsLogsArchiveHook,
+) -> Option<ArchiveHook> {
+    let command = match daemon {
+        Some(daemon) => configured_archive_hook(daemon),
+        None => stored,
+    };
+    Some(ArchiveHook {
+        command: command.filter(|cmd| !cmd.trim().is_empty())?,
+        batch_size: config.batch_size.max(1) as usize,
+    })
+}
+
+/// How long log maintenance may run without the log store getting smaller
+/// before it counts as stuck, if the store is over its size limit.
+const LOG_MAINTENANCE_PATIENCE: Duration = Duration::from_secs(60);
+
+/// How often to repeat the warning that the log store can't be kept below its
+/// size limit. It is tried again at every interval.
+const LOG_SIZE_WARNING_INTERVAL: Duration = Duration::from_secs(600);
+
+/// When that warning was last logged, or `None` if the limit works.
+static LAST_LOG_SIZE_WARNING: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn warn_log_size_limit_fails(max_bytes: u64, reason: &str) {
+    let mut last = LAST_LOG_SIZE_WARNING.lock().unwrap();
+    if last.is_some_and(|at| at.elapsed() < LOG_SIZE_WARNING_INTERVAL) {
+        return;
+    }
+    *last = Some(Instant::now());
+    warn!(
+        "the log store can't be kept below logs.max_size ({}) and may fill the disk. \
+         It takes {} now. {reason}",
+        crate::resources::format_bytes(max_bytes),
+        crate::resources::format_bytes(LOG_STORE.disk_usage()),
+    );
+}
+
+/// Delete the oldest log entries if the store is larger than `logs.max_size`.
+async fn enforce_max_log_size(max_bytes: u64, convert_legacy: bool) {
+    let result = tokio::task::spawn_blocking(move || {
+        let hooks = || {
+            let hook_settings = settings().logs.archive_hook.clone();
+            let global = build_archive_hook(&hook_settings);
+            // Without it, entries could be deleted that should be archived.
+            let config = PitchforkToml::all_merged_all_namespaces_blocking()?;
+            let records: HashMap<DaemonId, (Option<PathBuf>, Option<String>)> = {
+                let state = SUPERVISOR.state_file.blocking_lock();
+                let records = state.daemons.iter();
+                records
+                    .map(|(id, d)| {
+                        let hook = d.archive_hook.clone();
+                        (id.clone(), (d.watch_base_dir.clone(), hook))
+                    })
+                    .collect()
+            };
+            Ok(move |id: &DaemonId| {
+                let (project_dir, stored) = records.get(id).cloned().unwrap_or_default();
+                let own_is_project = project_dir.is_some();
+                let own = project_dir.and_then(|dir| PitchforkToml::all_merged_from(&dir).ok());
+                let daemon = own_definition(id, own.as_ref(), own_is_project, &config);
+                daemon_archive_hook(daemon, stored, &hook_settings).or_else(|| global.clone())
+            })
+        };
+        let removed = LOG_STORE.enforce_max_size(max_bytes, hooks, convert_legacy)?;
+        // Some leeway, because the daemons keep writing after the last check.
+        let outpaced = LOG_STORE.used_bytes()? > max_bytes.saturating_add(max_bytes / 10);
+        Ok((removed, outpaced))
+    })
+    .await
+    .map_err(|e| jdx_err::err!("task panicked: {e}"))
+    .flatten();
+    match result {
+        Ok((_, true)) => warn_log_size_limit_fails(
+            max_bytes,
+            "Daemons log faster than old entries can be deleted",
+        ),
+        Ok((removed, false)) => {
+            *LAST_LOG_SIZE_WARNING.lock().unwrap() = None;
+            if removed > 0 {
+                info!("log size limit: deleted the {removed} oldest entries of the largest logs");
+            }
+        }
+        Err(e) => warn_log_size_limit_fails(
+            max_bytes,
+            &format!("Entries that weren't archived are kept. Trying again at every interval: {e}"),
+        ),
+    }
 }
 
 /// The cron schedule a daemon record stores: expression, retrigger, immediate.
@@ -529,6 +646,9 @@ impl Supervisor {
             let mut last_retention_check = tokio::time::Instant::now() - Duration::from_secs(3600);
             let mut retention_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut first_retention_pass = true;
+            let mut log_task_started = Instant::now();
+            let mut smallest_log_size = u64::MAX;
+            let mut last_log_shrink = Instant::now();
             loop {
                 interval.tick().await;
                 if SUPERVISOR.last_refreshed_at.lock().await.elapsed() > interval_duration()
@@ -552,18 +672,56 @@ impl Supervisor {
                 // than in `refresh`, which the shell hook also runs on every
                 // `cd`.
                 SUPERVISOR.check_idle_daemons().await;
-                // Apply log retention policy if configured.
+                // Apply log retention policy if configured, no more than once
+                // per hour, and `logs.max_size` every time.
                 // Runs on its own task so a long pass (an archive hook, or the
                 // one-time VACUUM of a legacy log store) cannot stall resource
-                // limit enforcement; the handle guards against overlap.
-                if last_retention_check.elapsed() >= Duration::from_secs(3600)
-                    && retention_task.as_ref().is_none_or(|h| h.is_finished())
-                {
-                    // The first pass runs right at supervisor startup; leave
-                    // reclaiming disk space (which can lock the store) to later ones.
-                    let reclaim = !first_retention_pass;
-                    first_retention_pass = false;
-                    retention_task = Some(tokio::spawn(async move {
+                // limit enforcement; the handle guards against overlap, which
+                // could archive the same entries twice.
+                let max_log_size = settings().logs_max_size();
+                if retention_task.as_ref().is_some_and(|h| !h.is_finished()) {
+                    let running = log_task_started.elapsed();
+                    // Opening the store imports legacy logs, which can take long.
+                    let Some(store) = once_cell::sync::Lazy::get(&LOG_STORE) else {
+                        continue;
+                    };
+                    let size = store.disk_usage();
+                    // Giving back gigabytes takes minutes, and is no problem.
+                    if size < smallest_log_size {
+                        smallest_log_size = size;
+                        last_log_shrink = Instant::now();
+                    }
+                    if let Some(max) = max_log_size
+                        && size > max
+                        && last_log_shrink.elapsed() >= LOG_MAINTENANCE_PATIENCE
+                    {
+                        warn_log_size_limit_fails(
+                            max,
+                            &format!(
+                                "Deleting old entries has been running for {}. If an archive hook \
+                                 hangs, stop its process, and the next check tries again",
+                                humantime::format_duration(Duration::from_secs(running.as_secs()))
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                let apply_retention = last_retention_check.elapsed() >= Duration::from_secs(3600);
+                if !apply_retention && max_log_size.is_none() {
+                    continue;
+                }
+                // The first pass runs right at supervisor startup; leave
+                // reclaiming disk space (which can lock the store) to later ones.
+                let reclaim = !first_retention_pass;
+                first_retention_pass = false;
+                if apply_retention {
+                    last_retention_check = tokio::time::Instant::now();
+                }
+                log_task_started = Instant::now();
+                smallest_log_size = u64::MAX;
+                last_log_shrink = Instant::now();
+                retention_task = Some(tokio::spawn(async move {
+                    if apply_retention {
                         match SUPERVISOR.apply_log_retention(reclaim).await {
                             Ok(removed) if removed > 0 => {
                                 info!("log retention: pruned {removed} old entries")
@@ -571,9 +729,11 @@ impl Supervisor {
                             Ok(_) => {}
                             Err(e) => warn!("log retention: failed to prune logs: {e}"),
                         }
-                    }));
-                    last_retention_check = tokio::time::Instant::now();
-                }
+                    }
+                    if let Some(max) = max_log_size {
+                        enforce_max_log_size(max, reclaim).await;
+                    }
+                }));
             }
         });
         Ok(())
@@ -770,14 +930,8 @@ impl Supervisor {
                         .and_then(|l| l.line_retention)
                         .or(d.line_retention)
                         .and_then(|n| if n > 0 { Some(n as u64) } else { None });
-                    let hook = logs
-                        .and_then(|l| l.archive_hook.as_deref())
-                        .or(d.archive_hook.as_deref())
-                        .filter(|cmd| !cmd.trim().is_empty())
-                        .map(|cmd| ArchiveHook {
-                            command: cmd.to_string(),
-                            batch_size: settings.logs.archive_hook.batch_size.max(1) as usize,
-                        });
+                    let hook =
+                        daemon_archive_hook(Some(d), None, &settings.logs.archive_hook);
                     if age.is_some() || count.is_some() || hook.is_some() {
                         Some((
                             id.clone(),
@@ -1855,6 +2009,21 @@ mod tests {
             config_cron_in(&id, None, false, Some(&pt)),
             ConfigCron::Unknown
         ));
+    }
+
+    #[test]
+    fn a_daemon_is_only_looked_up_in_its_own_project() {
+        let id = DaemonId::parse("proj/job").unwrap();
+        let read = |toml| PitchforkToml::parse_str(toml, Path::new("/tmp/proj/pitchfork.toml"));
+        let own = read("[daemons.job]\nrun = \"own\"\n").unwrap();
+        let other = read("[daemons.job]\nrun = \"other\"\n").unwrap();
+        let run = |own, own_is_project| {
+            own_definition(&id, own, own_is_project, &other).map(|d| d.run.clone())
+        };
+        assert_eq!(run(Some(&own), true), Some("own".into()));
+        assert_eq!(run(None, false), Some("other".into()));
+        // The project's config couldn't be read: nothing is known.
+        assert_eq!(run(None, true), None);
     }
 
     #[test]

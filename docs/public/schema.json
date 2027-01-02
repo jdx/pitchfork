@@ -1568,6 +1568,13 @@
             "null"
           ]
         },
+        "max_size": {
+          "description": "Size limit for the whole log store (e.g. '1GB')",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "time_retention": {
           "description": "Time-based log retention duration (e.g. '7d', '30d')",
           "type": [

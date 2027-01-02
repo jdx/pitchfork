@@ -92,6 +92,9 @@ pub struct SqliteLogStore {
     prune_limits: PruneLimits,
 }
 
+/// Size of the WAL file above which it should shrink.
+const WAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How much one transaction may delete, and how large the WAL may get.
 ///
 /// SQLite can only empty the WAL between transactions, so a single `DELETE` of
@@ -101,10 +104,16 @@ pub struct SqliteLogStore {
 struct PruneLimits {
     /// Most rows deleted in one transaction.
     rows: usize,
+    /// Most bytes of entries deleted in one step of the size limit. Lines can
+    /// take 64 KB each, so `rows` alone doesn't bound how long a step takes.
+    bytes: u64,
     /// Most pages given back to the filesystem in one transaction.
     pages: i64,
     /// Size of the WAL file above which it is emptied before the next batch.
     wal_bytes: u64,
+    /// Size of the WAL file above which there is no next batch until it could
+    /// be emptied.
+    wal_max_bytes: u64,
     /// How long batches may follow each other before other writers get a turn.
     busy: Duration,
     /// How long that turn is. A writer that waits for the lock in SQLite's busy
@@ -119,13 +128,72 @@ impl Default for PruneLimits {
     fn default() -> Self {
         Self {
             rows: 50_000,
+            bytes: 64 * 1024 * 1024,
             pages: 16_384,
-            wal_bytes: 64 * 1024 * 1024,
+            wal_bytes: WAL_BYTES,
+            wal_max_bytes: 128 * 1024 * 1024,
             busy: Duration::from_millis(250),
             pause: Duration::from_millis(125),
             reader_patience: Duration::from_secs(30),
         }
     }
+}
+
+/// About how many bytes an entry takes in the store, as SQL. `octet_length`
+/// gets by without reading the text. The daemon is in the row and in three
+/// indexes; the constant stands for the rest of them and of the row.
+const ENTRY_BYTES: &str = "(octet_length(message) + IFNULL(octet_length(msg), 0) \
+     + IFNULL(octet_length(logger), 0) + IFNULL(octet_length(fields_json), 0) \
+     + 4 * octet_length(daemon_id) + 60)";
+
+/// How many entries of a daemon are looked at to estimate the size of its log.
+const SIZE_SAMPLES: i64 = 100;
+
+/// How often one pass of the size limit starts over because the daemons went
+/// over the limit again meanwhile. After that, the next pass does the rest.
+const SIZE_ROUNDS: usize = 10;
+
+/// The pages of the database, including what is still in the WAL.
+#[derive(Debug, Clone, Copy)]
+struct Space {
+    page_size: u64,
+    pages: u64,
+    free: u64,
+}
+
+impl Space {
+    /// Bytes that the entries and their indexes take.
+    fn used(&self) -> u64 {
+        self.pages.saturating_sub(self.free) * self.page_size
+    }
+
+    /// Bytes that the file takes once the WAL is checkpointed.
+    fn total(&self) -> u64 {
+        self.pages * self.page_size
+    }
+}
+
+/// How much to take from each log to free `excess` bytes in all.
+///
+/// The largest logs are cut down to one common size. Logs below that size
+/// aren't touched, so a noisy daemon can't push out the logs of the others.
+fn cuts(mut sizes: Vec<(DaemonId, u64)>, excess: u64) -> Vec<(DaemonId, u64)> {
+    sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    let mut sum = 0;
+    let mut level = 0;
+    for (i, (_, size)) in sizes.iter().enumerate() {
+        sum += size;
+        level = sum.saturating_sub(excess) / (i as u64 + 1);
+        let next = sizes.get(i + 1).map_or(0, |(_, size)| *size);
+        if sum >= excess && level >= next {
+            break;
+        }
+    }
+    sizes
+        .into_iter()
+        .filter(|(_, size)| *size > level)
+        .map(|(id, size)| (id, size - level))
+        .collect()
 }
 
 /// Minimum result-set size to trigger parallel query.
@@ -167,11 +235,62 @@ fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
     }
 }
 
+/// How often to look whether the write lock is free, next to daemons that write
+/// without a pause and release it only for an instant.
+const LOCK_POLL: Duration = Duration::from_micros(50);
+
+/// Wait for [`LOCK_POLL`]. `tries` is how often this was called in a row.
+fn poll_lock(tries: i32) {
+    // Windows sleeps for about a millisecond, however short the time is. But it
+    // has to happen now and then: on a busy machine, the writer can be on the
+    // same core, and only waking up interrupts it before its time slice ends.
+    // For the same reason, this doesn't yield.
+    if cfg!(windows) && tries % 20 != 19 {
+        let until = std::time::Instant::now() + LOCK_POLL;
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    } else {
+        std::thread::sleep(LOCK_POLL);
+    }
+}
+
+/// An archive hook didn't take the entries. Unlike other errors, this only
+/// concerns the daemon whose entries they are.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ArchiveHookError(String);
+
+/// Like [`begin_write`], for deleting. SQLite's own busy handler soon looks
+/// only every 100 ms. Next to several daemons that write all the time, it then
+/// hardly ever finds the lock free, and they write faster than this deletes.
+/// [`Turns`] makes up for it by leaving them time to write.
+fn begin_delete(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
+    let give_up_at = std::time::Instant::now() + BUSY_TIMEOUT;
+    conn.busy_handler(Some(move |tries| {
+        let waiting = std::time::Instant::now() < give_up_at;
+        if waiting {
+            poll_lock(tries);
+        } else {
+            // `begin_write` starts over. Somebody holds the lock for long, so
+            // there is no short gap to catch.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        waiting
+    }))?;
+    let conn: &Connection = conn;
+    let tx = begin_write(conn);
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    tx
+}
+
 /// Leaves the write lock free for a while once batches have kept it busy for
-/// [`PruneLimits::busy`].
+/// [`PruneLimits::busy`]. Also keeps track of where they deleted entries.
 struct Turns {
     limits: PruneLimits,
     started: std::time::Instant,
+    /// The first and the last ID of what was deleted.
+    deleted: Option<(i64, i64)>,
 }
 
 impl Turns {
@@ -179,6 +298,15 @@ impl Turns {
         Self {
             limits,
             started: std::time::Instant::now(),
+            deleted: None,
+        }
+    }
+
+    /// Call once the deletion is committed.
+    fn add_deleted(&mut self, ids: &[i64]) {
+        for &id in ids {
+            let (first, last) = self.deleted.unwrap_or((id, id));
+            self.deleted = Some((first.min(id), last.max(id)));
         }
     }
 
@@ -191,23 +319,59 @@ impl Turns {
     }
 }
 
-/// About how long a checkpoint between two batches waits for other
-/// connections. It can hold the write lock meanwhile, so this is also how long
-/// it may keep a log sink waiting.
-const CHECKPOINT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+/// Join the ranges of IDs that overlap, so that none is rewritten twice.
+fn merge_ranges(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (first, last) in ranges {
+        match merged.last_mut() {
+            Some(previous) if first <= previous.1 => previous.1 = previous.1.max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    merged
+}
 
-/// Try once to checkpoint the WAL and truncate it, without blocking writers
-/// for longer than [`CHECKPOINT_BUSY_TIMEOUT`] when readers are in the way.
+/// How long one step of giving pages back should take. SQLite searches its list
+/// of free pages for each of them, so that takes longer the more are free, and
+/// nobody can write meanwhile.
+const SHRINK_STEP: Duration = Duration::from_millis(250);
+
+/// How long other connections get to empty the WAL before this looks again.
+const CHECKPOINT_PAUSE: Duration = Duration::from_millis(250);
+
+/// How long to keep trying while other connections are checkpointing. Every
+/// write does that once the WAL has some size, so with several busy daemons
+/// one of them nearly always is. SQLite reports this without waiting.
+const CHECKPOINT_PATIENCE: Duration = Duration::from_secs(1);
+
+/// Checkpoint the WAL and truncate it, without blocking writers for long.
 /// Returns whether the WAL is now empty.
 fn try_checkpoint_truncate(conn: &mut Connection) -> Result<bool> {
-    // SQLite's own handler soon looks only every 100 ms, and then almost never
-    // finds the write lock free next to a daemon that writes all the time.
-    let give_up_at = std::time::Instant::now() + CHECKPOINT_BUSY_TIMEOUT;
-    conn.busy_handler(Some(move |_| {
-        std::thread::sleep(Duration::from_millis(1));
-        std::time::Instant::now() < give_up_at
-    }))?;
-    let result = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+    let give_up_at = std::time::Instant::now() + CHECKPOINT_PATIENCE;
+    let mut copied = false;
+    for tries in 0.. {
+        // Truncating holds the write lock while it copies the WAL, which takes
+        // seconds if that is large. So copy most of it without the lock first.
+        copied = copied || checkpoint(conn, "PASSIVE")?;
+        if copied && checkpoint(conn, "TRUNCATE")? {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= give_up_at {
+            break;
+        }
+        poll_lock(tries);
+    }
+    Ok(false)
+}
+
+/// Run one checkpoint, and return whether nothing was in its way.
+fn checkpoint(conn: &mut Connection, mode: &str) -> Result<bool> {
+    // It must not wait. While `TRUNCATE` waits for the write lock, no other
+    // connection can checkpoint, so the WAL grows as fast as the daemons write.
+    // And while it waits for readers, no daemon can write.
+    conn.busy_timeout(Duration::ZERO)?;
+    let result = conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
         r.get::<_, i64>(0)
     });
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -225,25 +389,84 @@ fn try_checkpoint_truncate(conn: &mut Connection) -> Result<bool> {
     }
 }
 
-/// Checkpoint the WAL and truncate it.
-///
-/// The first column of the result row is 1 when the checkpoint was blocked.
-/// SQLite reports that immediately when another connection is mid-checkpoint,
-/// without consulting `busy_timeout`, so a few short retries are cheap; a
-/// reader that holds on longer is left for the next retention pass, which
-/// calls this again even when it deletes nothing.
-fn checkpoint_truncate(conn: &Connection) -> Result<()> {
-    const ATTEMPTS: usize = 3;
-    for attempt in 0..ATTEMPTS {
-        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        if busy == 0 {
-            return Ok(());
+/// How much of an archive hook's error output to keep for the message.
+const HOOK_STDERR_BYTES: usize = 64 * 1024;
+
+/// Run an archive hook with `entries` on its stdin, as JSON lines. Fails unless
+/// it takes all of them and exits successfully.
+async fn run_archive_hook(
+    mut command: tokio::process::Command,
+    entries: &[LogEntry],
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| jdx_err::err!("failed to spawn archive hook: {e}"))?;
+    let mut stdin = child.stdin.take().expect("piped stdin should be available");
+    let mut stderr = child
+        .stderr
+        .take()
+        .expect("piped stderr should be available");
+
+    let write = async move {
+        let mut lines = Vec::new();
+        for entry in entries {
+            let line = serde_json::json!({
+                "id": entry.id,
+                "daemon_id": entry.daemon_id,
+                "timestamp": entry.timestamp.to_rfc3339(),
+                "message": entry.message,
+            });
+            writeln!(lines, "{line}")?;
+            if lines.len() >= 64 * 1024 {
+                stdin.write_all(&lines).await?;
+                lines.clear();
+            }
         }
-        if attempt + 1 < ATTEMPTS {
-            std::thread::sleep(std::time::Duration::from_millis(200));
+        stdin.write_all(&lines).await?;
+        // Without it, a hook that exited early could go unnoticed, and the
+        // entries would be deleted without having been delivered.
+        stdin.flush().await
+        // Dropping stdin closes it.
+    };
+    // Read meanwhile: a hook that prints more than the pipe holds before it
+    // reads its input would otherwise never go on.
+    let read = async move {
+        let mut output = Vec::new();
+        let mut buffer = [0; 8192];
+        while let Ok(n @ 1..) = stderr.read(&mut buffer).await {
+            let room = HOOK_STDERR_BYTES - output.len();
+            output.extend_from_slice(&buffer[..n.min(room)]);
         }
+        Ok(output)
+    };
+
+    // A failed write ends this at once and closes stderr, even if a process
+    // that the hook started still has it open.
+    let output = match tokio::try_join!(write, read) {
+        Ok(((), output)) => output,
+        Err(e) => {
+            let _ = child.kill().await;
+            return Err(jdx_err::err!("failed to write to archive hook stdin: {e}"));
+        }
+    };
+    let status = child.wait().await?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&output);
+        return Err(jdx_err::err!(
+            "archive hook failed with status {status}: {stderr}"
+        ));
     }
-    debug!("log store WAL checkpoint was blocked; will retry on the next pass");
+    Ok(())
+}
+
+/// Checkpoint the WAL and truncate it, or leave it to a later pass if a reader
+/// holds on for longer than a few short retries.
+fn checkpoint_truncate(conn: &mut Connection) -> Result<()> {
+    if !try_checkpoint_truncate(conn)? {
+        debug!("log store WAL checkpoint was blocked; will retry on the next pass");
+    }
     Ok(())
 }
 
@@ -320,10 +543,16 @@ impl SqliteLogStore {
 
         enable_wal(&conn);
 
-        conn.execute_batch(
-            "PRAGMA synchronous = NORMAL;
-             PRAGMA mmap_size = 268435456;",
-        )?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        // Once the WAL is copied, the next write starts it over, and then cuts
+        // its file down to this. So it also shrinks next to daemons that write
+        // all the time, where no other connection gets to truncate it.
+        conn.pragma_update(None, "journal_size_limit", WAL_BYTES as i64)?;
+        // Windows can't shrink a file while any process has it mapped, and the
+        // log sinks of all running daemons would.
+        if cfg!(unix) {
+            conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
+        }
         conn.execute(
             "CREATE TABLE IF NOT EXISTS log_entries (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -401,10 +630,20 @@ impl SqliteLogStore {
     /// the WAL then grows with every batch. A long-running reader blocks this
     /// checkpoint too. Wait for it with the store unlocked, and give up in the
     /// end: what is left can be deleted later, but a full disk hurts right away.
+    ///
+    /// Below [`PruneLimits::wal_max_bytes`], this goes on without having emptied
+    /// it. Next to a daemon that writes all the time, the checkpoint may hardly
+    /// ever find the write lock free. But then the daemon's own checkpoints keep
+    /// the WAL small, see `journal_size_limit` in [`Self::open`].
     fn bound_wal(&self) -> Result<()> {
         let give_up_at = std::time::Instant::now() + self.prune_limits.reader_patience;
         while self.wal_len() > self.prune_limits.wal_bytes {
             if try_checkpoint_truncate(&mut self.conn.lock().unwrap())? {
+                break;
+            }
+            // The daemons may empty it meanwhile.
+            std::thread::sleep(CHECKPOINT_PAUSE);
+            if self.wal_len() <= self.prune_limits.wal_max_bytes {
                 break;
             }
             if std::time::Instant::now() >= give_up_at {
@@ -413,7 +652,6 @@ impl SqliteLogStore {
                      stopped early to avoid filling the disk, the remaining entries can be deleted later"
                 ));
             }
-            std::thread::sleep(CHECKPOINT_BUSY_TIMEOUT);
         }
         Ok(())
     }
@@ -432,7 +670,8 @@ impl SqliteLogStore {
         in_each: impl Fn(&Connection) -> rusqlite::Result<()>,
     ) -> Result<u64> {
         let rows = self.prune_limits.rows;
-        let sql = format!("DELETE FROM log_entries WHERE id IN ({select_ids} LIMIT {rows})");
+        let sql =
+            format!("DELETE FROM log_entries WHERE id IN ({select_ids} LIMIT {rows}) RETURNING id");
         let mut total = 0u64;
         loop {
             // Only wait for other processes if there is something to delete.
@@ -448,15 +687,19 @@ impl SqliteLogStore {
             }
             turns.give_way();
             let deleted = {
-                let conn = self.conn.lock().unwrap();
-                let tx = begin_write(&conn)?;
-                let deleted = tx.execute(&sql, query_params)?;
+                let mut conn = self.conn.lock().unwrap();
+                let tx = begin_delete(&mut conn)?;
+                let deleted = tx
+                    .prepare(&sql)?
+                    .query_map(query_params, |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
                 in_each(&tx)?;
                 tx.commit()?;
                 deleted
             };
-            total += deleted as u64;
-            if deleted < rows {
+            turns.add_deleted(&deleted);
+            total += deleted.len() as u64;
+            if deleted.len() < rows {
                 return Ok(total);
             }
         }
@@ -475,30 +718,43 @@ impl SqliteLogStore {
     /// Returns the number of bytes the database file shrank by, which is 0
     /// while a blocked checkpoint keeps the freed pages in the WAL.
     pub fn reclaim_space(&self, convert_legacy: bool) -> Result<u64> {
+        self.shrink_file(0, convert_legacy)
+    }
+
+    /// Like [`Self::reclaim_space`], but keep free pages for new entries as
+    /// long as the database file isn't larger than `max_bytes`. Stops early if
+    /// the entries alone take more than that again, because pruning them is
+    /// faster, and leaves free pages that the next entries can use.
+    fn shrink_file(&self, max_bytes: u64, convert_legacy: bool) -> Result<u64> {
         let pragma = |conn: &Connection, name: &str| -> Result<i64> {
             conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
                 .map_err(jdx_err::Report::from)
         };
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
         let size_before = self.file_len();
         let before = pragma(&conn, "freelist_count")?;
         if before == 0 {
             // Nothing to free, but an earlier pass may not have been able to
             // truncate the WAL.
-            checkpoint_truncate(&conn)?;
+            checkpoint_truncate(&mut conn)?;
             return Ok(size_before.saturating_sub(self.file_len()));
         }
         if pragma(&conn, "auto_vacuum")? == AUTO_VACUUM_INCREMENTAL {
+            let max_pages = max_bytes / pragma(&conn, "page_size")?.max(1) as u64;
+            let over = pragma(&conn, "page_count")?
+                .saturating_sub(i64::try_from(max_pages).unwrap_or(i64::MAX));
             drop(conn);
-            let pages = self.prune_limits.pages;
-            let mut left = before;
+            let mut left = before.min(over);
             let mut turns = Turns::new(self.prune_limits);
-            while left > 0 {
+            let mut step = (self.prune_limits.pages / 16).max(1);
+            while left > 0 && (max_bytes == 0 || self.space()?.used() <= max_bytes) {
+                let pages = left.min(step);
                 self.bound_wal()?;
                 turns.give_way();
                 {
-                    let conn = self.conn.lock().unwrap();
-                    let tx = begin_write(&conn)?;
+                    let mut conn = self.conn.lock().unwrap();
+                    let tx = begin_delete(&mut conn)?;
+                    let started = std::time::Instant::now();
                     {
                         // Each step frees one page, so the statement has to be
                         // run to completion rather than just executed once.
@@ -508,19 +764,31 @@ impl SqliteLogStore {
                         while rows.next()?.is_some() {}
                     }
                     tx.commit()?;
+                    if started.elapsed() > SHRINK_STEP {
+                        step = (step / 2).max(1);
+                    } else if started.elapsed() < SHRINK_STEP / 2 {
+                        step = (step * 2).min(self.prune_limits.pages);
+                    }
                 }
                 left -= pages;
             }
+            if max_bytes > 0 && self.space()?.used() > max_bytes {
+                return Ok(size_before.saturating_sub(self.file_len()));
+            }
             // The freed pages sit in the WAL until it is checkpointed, so the
             // main file would not shrink if no further writes trigger one.
-            checkpoint_truncate(&self.conn.lock().unwrap())?;
+            checkpoint_truncate(&mut self.conn.lock().unwrap())?;
         } else {
             let total = pragma(&conn, "page_count")?;
-            if !convert_legacy || (before as f64) < (total as f64) * VACUUM_MIN_FREE_RATIO {
+            // A size limit is worth it with any free space, as the file can't get
+            // below the limit otherwise.
+            let worth_it =
+                max_bytes > 0 || (before as f64) >= (total as f64) * VACUUM_MIN_FREE_RATIO;
+            if !convert_legacy || !worth_it {
                 return Ok(0);
             }
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
-            checkpoint_truncate(&conn)?;
+            checkpoint_truncate(&mut conn)?;
         }
         Ok(size_before.saturating_sub(self.file_len()))
     }
@@ -553,7 +821,7 @@ impl SqliteLogStore {
     /// Pipe `entries` to the daemon's archive hook as JSON lines, in batches
     /// of `batch_size`, one hook process per batch.
     ///
-    /// `reason` (`"age"` or `"count"`) reaches the hook as
+    /// `reason` (`"age"`, `"count"` or `"size"`) reaches the hook as
     /// `PITCHFORK_ARCHIVE_REASON`. Returns an error if the shell cannot be
     /// resolved, the hook cannot be spawned or written to, or it exits
     /// non-zero; the caller then deletes none of `entries`.
@@ -583,7 +851,8 @@ impl SqliteLogStore {
         let (shell_program, shell_args) = shell.split_first().unwrap();
 
         for chunk in entries.chunks(archive_hook.batch_size.max(1)) {
-            let mut child = Command::new(shell_program)
+            let mut command = Command::new(shell_program);
+            command
                 .shell_script(shell_program, shell_args, &archive_hook.command)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -591,60 +860,16 @@ impl SqliteLogStore {
                 .env("PITCHFORK_DAEMON_ID", daemon_id.qualified())
                 .env("PITCHFORK_ARCHIVE_REASON", reason)
                 .hide_console_window()
-                .close_inherited_fds()
-                .spawn()
-                .map_err(jdx_err::Report::from)
-                .map_err(|e| jdx_err::err!("failed to spawn archive hook: {e}"))?;
+                .close_inherited_fds();
 
-            // Write entries to stdin. On error, kill and reap the child
-            // before propagating — Child::drop does not call wait(), so
-            // without this a crashed hook would leave a zombie process.
-            let write_result = {
-                let stdin = child.stdin.take().expect("piped stdin should be available");
-                let mut stdin = std::io::BufWriter::new(stdin);
-                let mut result = Ok(());
-                for entry in chunk {
-                    let line = serde_json::json!({
-                        "id": entry.id,
-                        "daemon_id": entry.daemon_id,
-                        "timestamp": entry.timestamp.to_rfc3339(),
-                        "message": entry.message,
-                    });
-                    if let Err(e) = writeln!(stdin, "{}", line) {
-                        result = Err(jdx_err::err!("failed to write to archive hook stdin: {e}"));
-                        break;
-                    }
-                }
-                // Explicitly flush so a buffer-drain failure (e.g. the hook
-                // exited early and closed stdin) is surfaced as an error
-                // rather than being silently swallowed by BufWriter::drop.
-                // On a small batch where all data fits in the 8 KB buffer no
-                // individual writeln! has touched the underlying pipe yet, so
-                // without this flush the failure would be lost and the entries
-                // deleted without ever being delivered to the hook.
-                if result.is_ok()
-                    && let Err(e) = stdin.flush()
-                {
-                    result = Err(jdx_err::err!("failed to flush archive hook stdin: {e}"));
-                }
-                result
-                // BufWriter + ChildStdin drop here, closing stdin (EOF signal).
-            };
-
-            if let Err(e) = write_result {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-
-            let output = child.wait_with_output()?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(jdx_err::err!(
-                    "archive hook failed with status {}: {stderr}",
-                    output.status
-                ));
-            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let result = runtime.block_on(run_archive_hook(command.into(), chunk));
+            // Dropping it would wait for a read that a process the hook left
+            // behind can keep open, on Windows.
+            runtime.shutdown_background();
+            result?;
         }
 
         Ok(())
@@ -664,8 +889,8 @@ impl SqliteLogStore {
                 "DELETE FROM log_entries WHERE id IN ({})",
                 placeholders.join(", ")
             );
-            let conn = self.conn.lock().unwrap();
-            let tx = begin_write(&conn)?;
+            let mut conn = self.conn.lock().unwrap();
+            let tx = begin_delete(&mut conn)?;
             total += tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))? as u64;
             tx.commit()?;
         }
@@ -689,6 +914,7 @@ impl SqliteLogStore {
         bounds: &[i64],
         archive_hook: Option<&ArchiveHook>,
         reason: &str,
+        turns: &mut Turns,
     ) -> Result<u64> {
         let qualified = daemon_id.qualified();
         let mut query_params: Vec<&dyn rusqlite::ToSql> = vec![&qualified];
@@ -697,12 +923,11 @@ impl SqliteLogStore {
             "FROM log_entries WHERE daemon_id = ?1 AND {condition} ORDER BY timestamp ASC, id ASC"
         );
 
-        let mut turns = Turns::new(self.prune_limits);
         let Some(hook) = archive_hook.filter(|h| h.is_enabled()) else {
             return self.delete_in_batches(
                 &format!("SELECT id {filter}"),
                 &query_params,
-                &mut turns,
+                turns,
                 |_| Ok(()),
             );
         };
@@ -733,10 +958,12 @@ impl SqliteLogStore {
             let batch_ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
 
             // Run the hook without holding the mutex.
-            self.archive_entries(&entries, hook, daemon_id, reason)?;
+            self.archive_entries(&entries, hook, daemon_id, reason)
+                .map_err(|e| ArchiveHookError(e.to_string()))?;
 
             // Re-acquire lock and delete exactly the archived IDs.
             total_deleted += self.delete_by_ids(&batch_ids)?;
+            turns.add_deleted(&batch_ids);
         }
     }
 
@@ -748,7 +975,14 @@ impl SqliteLogStore {
         archive_hook: Option<&ArchiveHook>,
     ) -> Result<u64> {
         let cutoff = (Local::now() - max_age).timestamp_millis();
-        self.prune(daemon_id, "timestamp < ?2", &[cutoff], archive_hook, "age")
+        self.prune(
+            daemon_id,
+            "timestamp < ?2",
+            &[cutoff],
+            archive_hook,
+            "age",
+            &mut Turns::new(self.prune_limits),
+        )
     }
 
     /// Rotate (delete) old log entries keeping only the most recent `max_count` rows
@@ -784,7 +1018,311 @@ impl SqliteLogStore {
             &[timestamp, id],
             archive_hook,
             "count",
+            &mut Turns::new(self.prune_limits),
         )
+    }
+
+    /// Keep the store below `max_bytes` by deleting the oldest entries of the
+    /// daemons that take the most, and give back what the file takes beyond it.
+    ///
+    /// `hooks` is only called when something has to be deleted, and returns the
+    /// archive hook of a daemon. If a hook fails, the entries it didn't take are
+    /// kept, the other daemons that are due are still pruned, and the error is
+    /// returned. Nobody else's entries are deleted in their place.
+    ///
+    /// Returns the number of deleted entries.
+    pub fn enforce_max_size<H>(
+        &self,
+        max_bytes: u64,
+        hooks: impl FnOnce() -> Result<H>,
+        convert_legacy: bool,
+    ) -> Result<u64>
+    where
+        H: Fn(&DaemonId) -> Option<ArchiveHook>,
+    {
+        // Nothing else empties a WAL that daemons grew without a pause.
+        if self.wal_len() > self.prune_limits.wal_bytes {
+            try_checkpoint_truncate(&mut self.conn.lock().unwrap())?;
+        }
+        let mut hooks = Some(hooks);
+        let mut hook_for = None;
+        let mut total = 0;
+        for _ in 0..SIZE_ROUNDS {
+            let over = self.space()?.used() > max_bytes;
+            let pruned = if over {
+                if let Some(hooks) = hooks.take() {
+                    hook_for = Some(hooks()?);
+                }
+                let hook_for = hook_for.as_ref().expect("set above");
+                self.prune_to_size(max_bytes, hook_for)
+            } else {
+                Ok(0)
+            };
+            // Also when pruning failed: what it did free has to leave the file.
+            let shrink = self.space()?.total() > max_bytes || self.file_len() > max_bytes;
+            if shrink {
+                self.shrink_file(max_bytes, convert_legacy)?;
+            } else if over {
+                checkpoint_truncate(&mut self.conn.lock().unwrap())?;
+            }
+            let pruned = pruned?;
+            total += pruned;
+            if self.space()?.used() <= max_bytes || (over && pruned == 0) {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Bytes that the entries and their indexes take. The file can be larger.
+    pub fn used_bytes(&self) -> Result<u64> {
+        Ok(self.space()?.used())
+    }
+
+    /// Bytes that the database and its WAL take on disk. Takes no lock, so it
+    /// also answers while the store is being pruned.
+    pub fn disk_usage(&self) -> u64 {
+        self.file_len() + self.wal_len()
+    }
+
+    fn space(&self) -> Result<Space> {
+        let conn = self.conn.lock().unwrap();
+        let pragma = |name: &str| -> Result<u64> {
+            let value: i64 = conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?;
+            Ok(value.max(0) as u64)
+        };
+        Ok(Space {
+            page_size: pragma("page_size")?,
+            pages: pragma("page_count")?,
+            free: pragma("freelist_count")?,
+        })
+    }
+
+    /// Delete entries until the store is some way below `max_bytes`.
+    fn prune_to_size(
+        &self,
+        max_bytes: u64,
+        hook_for: impl Fn(&DaemonId) -> Option<ArchiveHook>,
+    ) -> Result<u64> {
+        // Not just to the limit, so that not every pass has to prune.
+        let target = max_bytes - max_bytes / 10;
+        let mut turns = Turns::new(self.prune_limits);
+        let sizes = self.estimate_sizes()?;
+        // The estimates don't add up to exactly what is used.
+        let estimated = sizes.iter().map(|(_, size)| size).sum::<u64>();
+        let used = self.space()?.used().max(1);
+        let excess = used.saturating_sub(target) as f64 * estimated as f64 / used as f64;
+        let mut total = 0;
+        let mut failed = None;
+        let mut ranges = Vec::new();
+        for (id, excess) in cuts(sizes, excess as u64) {
+            let hook = hook_for(&id);
+            let result = self.prune_bytes(&id, excess, target, hook.as_ref(), &mut turns);
+            // Also what was deleted before a hook failed.
+            ranges.extend(turns.deleted.take());
+            match result {
+                Ok(deleted) => total += deleted,
+                Err(e) if e.downcast_ref::<ArchiveHookError>().is_some() => {
+                    failed = failed.or(Some(e));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        for (first, last) in merge_ranges(ranges) {
+            if self.space()?.used() <= target {
+                break;
+            }
+            self.repack(first, last, &mut turns)?;
+        }
+        failed.map_or(Ok(total), Err)
+    }
+
+    /// Rewrite the entries with the IDs from `first` to `last`, to fill the
+    /// pages again that deleting others between them has left partly empty.
+    ///
+    /// New entries don't get there, and SQLite only merges pages that are less
+    /// than a third full. Without this, the size limit would delete up to three
+    /// times as much as it has to where several daemons wrote in turn.
+    fn repack(&self, first: i64, last: i64, turns: &mut Turns) -> Result<()> {
+        const ROWS: usize = 5000;
+        const BYTES: i64 = 8 * 1024 * 1024;
+        const COLUMNS: &str = "id, daemon_id, timestamp, message, level, msg, logger, fields_json";
+        let sizes = format!(
+            "SELECT id, {ENTRY_BYTES} FROM log_entries WHERE id >= ?1 AND id <= ?2
+             ORDER BY id LIMIT {ROWS}"
+        );
+        let mut from = first;
+        loop {
+            self.bound_wal()?;
+            turns.give_way();
+            let mut conn = self.conn.lock().unwrap();
+            let tx = begin_delete(&mut conn)?;
+            let mut to = None;
+            {
+                let mut stmt = tx.prepare_cached(&sizes)?;
+                let mut rows = stmt.query([from, last])?;
+                let mut bytes = 0;
+                while bytes < BYTES
+                    && let Some(row) = rows.next()?
+                {
+                    to = Some(row.get(0)?);
+                    bytes += row.get::<_, i64>(1)?;
+                }
+            }
+            let Some(to) = to else {
+                return Ok(());
+            };
+            let entries = tx
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM log_entries WHERE id >= ?1 AND id <= ?2 ORDER BY id"
+                ))?
+                .query_map([from, to], |row| {
+                    (0..8)
+                        .map(|i| row.get(i))
+                        .collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            tx.execute(
+                "DELETE FROM log_entries WHERE id >= ?1 AND id <= ?2",
+                [from, to],
+            )?;
+            {
+                let mut insert = tx.prepare_cached(&format!(
+                    "INSERT INTO log_entries ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                ))?;
+                for entry in entries {
+                    insert.execute(rusqlite::params_from_iter(entry))?;
+                }
+            }
+            tx.commit()?;
+            from = to + 1;
+        }
+    }
+
+    /// Delete the oldest entries of a daemon until they amount to `excess`
+    /// bytes, or the store is down to `target`.
+    fn prune_bytes(
+        &self,
+        daemon_id: &DaemonId,
+        mut excess: u64,
+        target: u64,
+        archive_hook: Option<&ArchiveHook>,
+        turns: &mut Turns,
+    ) -> Result<u64> {
+        let sql = format!(
+            "SELECT timestamp, id, {ENTRY_BYTES} FROM log_entries WHERE daemon_id = ?1
+             ORDER BY timestamp, id LIMIT {}",
+            self.prune_limits.rows
+        );
+        let mut total = 0;
+        while excess > 0 && self.space()?.used() > target {
+            let step = excess.min(self.prune_limits.bytes);
+            let mut newest = None;
+            let mut bytes = 0u64;
+            {
+                let conn = self.conn.lock().unwrap();
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(params![daemon_id.qualified()])?;
+                while bytes < step
+                    && let Some(row) = rows.next()?
+                {
+                    newest = Some([row.get(0)?, row.get(1)?]);
+                    bytes += row.get::<_, i64>(2)?.max(0) as u64;
+                }
+            }
+            let Some(newest) = newest else {
+                break;
+            };
+            total += self.prune(
+                daemon_id,
+                "(timestamp, id) <= (?2, ?3)",
+                &newest,
+                archive_hook,
+                "size",
+                turns,
+            )?;
+            excess = excess.saturating_sub(bytes);
+        }
+        Ok(total)
+    }
+
+    /// Estimate how many bytes the log of each daemon takes.
+    ///
+    /// SQLite doesn't keep track of this, and adding it up means reading the
+    /// whole store. Counting only reads an index, and a few entries tell how
+    /// large they are on average.
+    fn estimate_sizes(&self) -> Result<Vec<(DaemonId, u64)>> {
+        // Counts in steps, so that neither the connection nor a read
+        // transaction, which keeps the WAL from being emptied, is held for long.
+        const COUNT_STEP: i64 = 1_000_000;
+        let sample_sql = format!(
+            "SELECT id, {ENTRY_BYTES} FROM log_entries WHERE id = (
+                 SELECT id FROM log_entries WHERE daemon_id = ?1 AND id > ?2
+                 ORDER BY id LIMIT 1 OFFSET ?3)"
+        );
+        let mut sizes = Vec::new();
+        let mut name = String::new();
+        loop {
+            let next: Option<String> = self.conn.lock().unwrap().query_row(
+                "SELECT MIN(daemon_id) FROM log_entries WHERE daemon_id > ?1",
+                params![name],
+                |row| row.get(0),
+            )?;
+            let Some(next) = next else {
+                return Ok(sizes);
+            };
+            name = next;
+
+            let mut count = 0i64;
+            let mut last = 0i64;
+            loop {
+                let (n, hi): (i64, Option<i64>) = self.conn.lock().unwrap().query_row(
+                    "SELECT COUNT(*), MAX(id) FROM (
+                         SELECT id FROM log_entries WHERE daemon_id = ?1 AND id > ?2
+                         ORDER BY id LIMIT ?3)",
+                    params![name, last, COUNT_STEP],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                count += n;
+                last = hi.unwrap_or(last);
+                if n < COUNT_STEP {
+                    break;
+                }
+            }
+
+            // Every entry of a short log, and evenly spaced ones of a longer
+            // one. They are counted off instead of spread over the IDs, which
+            // have gaps where other daemons wrote.
+            let wanted = SIZE_SAMPLES.min(count);
+            let mut samples = 0u64;
+            let mut bytes = 0u64;
+            let (mut id, mut rank) = (0i64, -1i64);
+            for i in 0..wanted {
+                let next = (count - 1) * i / (wanted - 1).max(1);
+                let sample = self
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .prepare_cached(&sample_sql)?
+                    .query_row(params![name, id, next - rank - 1], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .optional()?;
+                // Another process deleted entries meanwhile.
+                let Some((found, size)) = sample else {
+                    break;
+                };
+                (id, rank) = (found, next);
+                samples += 1;
+                bytes += size.max(0) as u64;
+            }
+            // Every entry is stored under a qualified ID, so this always parses.
+            if samples > 0
+                && let Ok(id) = DaemonId::parse(&name)
+            {
+                sizes.push((id, count as u64 * (bytes / samples)));
+            }
+        }
     }
 
     /// Migrate existing text logs for a daemon into SQLite.
@@ -1118,10 +1656,11 @@ impl SqliteLogStore {
                             &path,
                             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                         )?;
-                        conn.execute_batch(
-                            "PRAGMA mmap_size = 268435456;
-                             PRAGMA query_only = 1;",
-                        )?;
+                        conn.execute_batch("PRAGMA query_only = 1;")?;
+                        // See `open`.
+                        if cfg!(unix) {
+                            conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
+                        }
                         if needs_regexp {
                             add_regexp_function(&conn)?;
                         }
@@ -1918,8 +2457,10 @@ mod tests {
         let mut store = SqliteLogStore::open(path).unwrap();
         store.prune_limits = PruneLimits {
             rows: 1000,
+            bytes: 256 * 1024,
             pages: 100,
             wal_bytes: 1024 * 1024,
+            wal_max_bytes: 1024 * 1024,
             busy: Duration::ZERO,
             pause: Duration::from_millis(1),
             reader_patience: Duration::ZERO,
@@ -1928,7 +2469,7 @@ mod tests {
         for _ in 0..rows / 1000 {
             store.append_batch(id, &vec![line.clone(); 1000]).unwrap();
         }
-        checkpoint_truncate(&store.conn.lock().unwrap()).unwrap();
+        checkpoint_truncate(&mut store.conn.lock().unwrap()).unwrap();
         assert_eq!(store.wal_len(), 0);
         store
     }
@@ -2057,6 +2598,11 @@ mod tests {
         let id = DaemonId::try_new("test", "noisy").unwrap();
         let mut store = store_with_small_batches(&path, &id, 20_000);
         store.prune_limits.reader_patience = Duration::from_secs(30);
+        // Less than deleting everything writes, and more than the writer leaves
+        // in the WAL, which is about 4 MB.
+        const WAL_LIMIT: u64 = 8 * 1024 * 1024;
+        store.prune_limits.wal_bytes = WAL_LIMIT;
+        store.prune_limits.wal_max_bytes = WAL_LIMIT;
         store.prune_limits.pause = Duration::from_millis(10);
 
         // `clear` waits for this reader before it can finish, so it is still
@@ -2072,6 +2618,11 @@ mod tests {
                 let (path, cleared, id) = (&path, &cleared, &id);
                 move || {
                     let sink = SqliteLogStore::open(path).unwrap();
+                    let limit = WAL_LIMIT as i64;
+                    let conn = sink.conn.lock().unwrap();
+                    conn.pragma_update(None, "journal_size_limit", limit)
+                        .unwrap();
+                    drop(conn);
                     // Once the first line is gone, `clear` has settled what it
                     // deletes, so it has to keep what is written from then on.
                     while sink
@@ -2126,5 +2677,489 @@ mod tests {
             .unwrap();
         assert_eq!(free, 0);
         assert!(store.file_len() < 1024 * 1024);
+    }
+
+    fn daemon(name: &str) -> DaemonId {
+        DaemonId::try_new("test", name).unwrap()
+    }
+
+    fn no_hooks() -> Result<impl Fn(&DaemonId) -> Option<ArchiveHook>> {
+        Ok(|_: &DaemonId| None)
+    }
+
+    #[test]
+    fn cuts_bring_the_largest_logs_to_one_size() {
+        let cuts = |sizes: &[u64], excess| -> Vec<(String, u64)> {
+            let sizes = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, size)| (daemon(&format!("d{i}")), *size))
+                .collect();
+            super::cuts(sizes, excess)
+                .into_iter()
+                .map(|(id, cut)| (id.name().to_string(), cut))
+                .collect()
+        };
+        let d = |i: usize, cut: u64| (format!("d{i}"), cut);
+        assert_eq!(cuts(&[10, 900, 20], 300), [d(1, 300)]);
+        // Down to 400 each, and the small one isn't touched.
+        assert_eq!(cuts(&[500, 10, 900], 600), [d(2, 500), d(0, 100)]);
+        assert_eq!(cuts(&[100, 100], 100), [d(0, 50), d(1, 50)]);
+        // Nobody is spared when that isn't enough.
+        assert_eq!(cuts(&[10, 100], 200), [d(1, 100), d(0, 10)]);
+        assert_eq!(cuts(&[10, 100], 0), []);
+        assert_eq!(cuts(&[], 5), []);
+    }
+
+    #[test]
+    fn max_size_cuts_the_largest_log_and_the_file() {
+        const MAX: u64 = 4_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        // The quiet log is the oldest, so deleting by age alone would take it.
+        let (quiet, noisy) = (daemon("quiet"), daemon("noisy"));
+        let quiet_lines = vec!["quiet".to_string(); 1000];
+        SqliteLogStore::open(&path)
+            .unwrap()
+            .append_batch(&quiet, &quiet_lines)
+            .unwrap();
+        let store = store_with_small_batches(&path, &noisy, 20_000);
+        store.append(&noisy, "newest").unwrap();
+        assert!(store.file_len() > 2 * MAX);
+
+        let removed = store.enforce_max_size(MAX, no_hooks, false).unwrap();
+
+        let space = store.space().unwrap();
+        assert!(space.used() <= MAX, "{space:?}");
+        // It must not delete much more than it has to either.
+        assert!(space.used() > MAX * 8 / 10, "{space:?}");
+        assert!(store.disk_usage() <= MAX, "{}", store.disk_usage());
+        assert_eq!(count_rows(&store, &quiet), 1000);
+        let left = store.tail(&noisy, None).unwrap();
+        assert_eq!(left.len() as u64, 20_001 - removed);
+        assert_eq!(left.last().unwrap().message, "newest");
+        assert!(left.windows(2).all(|w| w[0].id + 1 == w[1].id));
+
+        // There is nothing left to do, so it doesn't even ask for the hooks.
+        type Hooks = fn(&DaemonId) -> Option<ArchiveHook>;
+        let unused = || -> Result<Hooks> { panic!("the store isn't over the limit") };
+        assert_eq!(store.enforce_max_size(MAX, unused, false).unwrap(), 0);
+    }
+
+    #[test]
+    fn size_estimates_cover_the_whole_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLogStore::open(dir.path().join("logs.db")).unwrap();
+        // Short logs that only get large towards their end.
+        let (mixed, short) = (daemon("mixed"), daemon("short"));
+        let mut lines = vec!["x".to_string(); 25];
+        lines.extend(vec!["x".repeat(64 * 1024); 25]);
+        store.append_batch(&mixed, &lines).unwrap();
+        store
+            .append_batch(&short, &vec!["x".to_string(); 1000])
+            .unwrap();
+        let sizes: std::collections::HashMap<DaemonId, u64> =
+            store.estimate_sizes().unwrap().into_iter().collect();
+        let mixed = sizes[&mixed];
+        assert!((1_600_000..1_700_000).contains(&mixed), "{mixed}");
+        assert!(sizes[&short] < 150_000, "{}", sizes[&short]);
+    }
+
+    #[test]
+    fn ranges_are_merged_where_they_overlap() {
+        assert_eq!(merge_ranges(vec![]), []);
+        assert_eq!(
+            merge_ranges(vec![(50, 60), (1, 10), (5, 7), (10, 20)]),
+            [(1, 20), (50, 60)]
+        );
+    }
+
+    /// Entries are only rewritten where others were deleted.
+    #[test]
+    fn max_size_rewrites_nothing_if_hooks_refuse_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (daemon("first"), daemon("second"));
+        let store = store_with_small_batches(&dir.path().join("logs.db"), &first, 5000);
+        let line = "x".repeat(512);
+        store.append_batch(&second, &vec![line; 5000]).unwrap();
+        let changes = || -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("SELECT total_changes()", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = changes();
+        let refuse = |_: &DaemonId| {
+            Some(ArchiveHook {
+                command: "exit 3".into(),
+                batch_size: 1000,
+            })
+        };
+        store
+            .enforce_max_size(2_000_000, || Ok(refuse), false)
+            .unwrap_err();
+        assert_eq!(changes(), before);
+    }
+
+    /// Deleting one of several daemons that wrote in turn leaves pages partly
+    /// empty. That must not count as entries that have to go.
+    #[test]
+    fn max_size_deletes_no_more_than_needed_of_interleaved_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let store = store_with_small_batches(&path, &daemon("unused"), 0);
+        let noisy = daemon("noisy");
+        let quiet: Vec<_> = (0..6).map(|i| daemon(&format!("quiet{i}"))).collect();
+        let line = ["x".repeat(512)];
+        for i in 0..1000 {
+            for quiet in &quiet {
+                store.append_batch(quiet, &line).unwrap();
+                if i % 2 == 0 {
+                    store.append_batch(&noisy, &line).unwrap();
+                }
+            }
+            store.append_batch(&noisy, &line).unwrap();
+        }
+        let messages = |store: &SqliteLogStore| -> Vec<(i64, String)> {
+            let entries = store.tail(&quiet[0], None).unwrap();
+            entries.into_iter().map(|e| (e.id, e.message)).collect()
+        };
+        let before = messages(&store);
+        let used = store.used_bytes().unwrap();
+        // 19% of the store have to go, as it is cut to 10% below the limit. The
+        // noisy daemon has 40% of it, so it loses about half of its log.
+        let max = used / 10 * 9;
+        store.enforce_max_size(max, no_hooks, false).unwrap();
+        assert!(store.used_bytes().unwrap() <= max);
+        // Not `assert_eq`, which would print all of them.
+        assert!(messages(&store) == before);
+        for quiet in &quiet {
+            assert_eq!(count_rows(&store, quiet), 1000);
+        }
+        let left = count_rows(&store, &noisy);
+        assert!((1800..2400).contains(&left), "{left} of 4000 left");
+    }
+
+    /// IDs are shared, so a log has gaps where other daemons wrote.
+    #[test]
+    fn size_estimates_ignore_gaps_between_the_ids_of_a_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLogStore::open(dir.path().join("logs.db")).unwrap();
+        let (short, long, other) = (daemon("short"), daemon("long"), daemon("other"));
+        let (large, small) = ("x".repeat(64 * 1024), "x".to_string());
+        store
+            .append_batch(&short, &vec![large.clone(); 25])
+            .unwrap();
+        store
+            .append_batch(&long, &vec!["x".repeat(8 * 1024); 200])
+            .unwrap();
+        for _ in 0..200 {
+            store
+                .append_batch(&other, &vec![small.clone(); 50])
+                .unwrap();
+            store
+                .append_batch(&long, std::slice::from_ref(&small))
+                .unwrap();
+        }
+        store
+            .append_batch(&short, &vec![small.clone(); 25])
+            .unwrap();
+        let sizes: std::collections::HashMap<DaemonId, u64> =
+            store.estimate_sizes().unwrap().into_iter().collect();
+        for id in [&short, &long] {
+            assert!(
+                (1_600_000..1_700_000).contains(&sizes[id]),
+                "{id}: {}",
+                sizes[id]
+            );
+        }
+    }
+
+    /// A process that a hook leaves behind can keep its stderr open.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_rejects_its_input_fails_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLogStore::open(dir.path().join("logs.db")).unwrap();
+        let noisy = daemon("noisy");
+        store
+            .append_batch(&noisy, &vec!["x".repeat(1024); 500])
+            .unwrap();
+        let opts = LogQuery {
+            daemon_ids: vec![noisy.qualified()],
+            ..Default::default()
+        };
+        let entries = store.query(&opts).unwrap();
+        let hook = ArchiveHook {
+            command: "sleep 20 <&- & exit 0".into(),
+            batch_size: 1000,
+        };
+        let started = std::time::Instant::now();
+        let error = store
+            .archive_entries(&entries, &hook, &noisy, "size")
+            .unwrap_err();
+        assert!(error.to_string().contains("stdin"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The pipes of a hook hold 64 KB, so both sides could wait for the other.
+    #[cfg(unix)]
+    #[test]
+    fn archive_hook_may_print_before_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLogStore::open(dir.path().join("logs.db")).unwrap();
+        let noisy = daemon("noisy");
+        store
+            .append_batch(&noisy, &vec!["x".repeat(1024); 500])
+            .unwrap();
+        let hook = ArchiveHook {
+            command: "head -c 300000 /dev/zero >&2; cat >/dev/null".into(),
+            batch_size: 1000,
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let opts = LogQuery {
+                daemon_ids: vec![noisy.qualified()],
+                ..Default::default()
+            };
+            let entries = store.query(&opts).unwrap();
+            let _ = done.send(store.archive_entries(&entries, &hook, &noisy, "size"));
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the hook hangs")
+            .unwrap();
+    }
+
+    /// Pruning stops while a reader keeps the WAL from being emptied. Going on
+    /// with the next log, as after a failed hook, would fill the disk.
+    #[cfg(unix)]
+    #[test]
+    fn max_size_stops_for_a_reader_also_with_a_hook() {
+        const MAX: u64 = 2_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let (first, second) = (daemon("first"), daemon("second"));
+        let store = store_with_small_batches(&path, &first, 12_000);
+        store
+            .append_batch(&second, &vec!["x".repeat(512); 10_000])
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM log_entries;")
+            .unwrap();
+        let hooks = || {
+            Ok(|_: &DaemonId| {
+                Some(ArchiveHook {
+                    command: "cat >/dev/null".into(),
+                    batch_size: 1000,
+                })
+            })
+        };
+        let error = store.enforce_max_size(MAX, hooks, false).unwrap_err();
+        assert!(error.downcast_ref::<ArchiveHookError>().is_none());
+        assert_eq!(count_rows(&store, &second), 10_000);
+        reader.execute_batch("COMMIT").unwrap();
+    }
+
+    /// The log sinks of running daemons keep the store open all the time.
+    #[test]
+    fn max_size_shrinks_a_file_that_others_have_open() {
+        const MAX: u64 = 4_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let store = store_with_small_batches(&path, &daemon("noisy"), 20_000);
+        let sink = SqliteLogStore::open(&path).unwrap();
+        sink.append(&daemon("quiet"), "line").unwrap();
+        assert_eq!(count_rows(&sink, &daemon("quiet")), 1);
+        store.enforce_max_size(MAX, no_hooks, false).unwrap();
+        assert!(store.file_len() <= MAX, "{}", store.file_len());
+        assert_eq!(count_rows(&sink, &daemon("quiet")), 1);
+    }
+
+    /// Long lines take up pages of their own, and far more space per entry.
+    #[test]
+    fn max_size_goes_by_bytes_rather_than_lines() {
+        const MAX: u64 = 4_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (many, large) = (daemon("many"), daemon("large"));
+        let store = store_with_small_batches(&dir.path().join("logs.db"), &many, 2000);
+        for _ in 0..100 {
+            store.append(&large, &"x".repeat(64 * 1024)).unwrap();
+        }
+        store.enforce_max_size(MAX, no_hooks, false).unwrap();
+        assert!(store.disk_usage() <= MAX, "{}", store.disk_usage());
+        assert_eq!(count_rows(&store, &many), 2000);
+        let left = count_rows(&store, &large);
+        assert!((30..50).contains(&left), "{left} long lines left");
+    }
+
+    #[test]
+    fn max_size_converts_a_legacy_store_to_shrink_it() {
+        const MAX: u64 = 4_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL; CREATE TABLE t (a);",
+            )
+            .unwrap();
+        let store = store_with_small_batches(&path, &daemon("noisy"), 20_000);
+        store.enforce_max_size(MAX, no_hooks, false).unwrap();
+        // Conversion wasn't allowed yet, but the entries are gone.
+        assert!(store.space().unwrap().used() <= MAX);
+        assert!(store.file_len() > MAX);
+        store.enforce_max_size(MAX, no_hooks, true).unwrap();
+        assert!(store.disk_usage() <= MAX, "{}", store.disk_usage());
+    }
+
+    #[test]
+    fn max_size_converts_a_legacy_store_just_above_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA auto_vacuum = NONE; CREATE TABLE t (a);")
+            .unwrap();
+        let store = store_with_small_batches(&path, &daemon("noisy"), 20_000);
+        let max = store.file_len() * 95 / 100;
+        store.enforce_max_size(max, no_hooks, true).unwrap();
+        assert!(store.disk_usage() <= max, "{}", store.disk_usage());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn max_size_archives_first_and_keeps_what_a_hook_refuses() {
+        const MAX: u64 = 4_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (refused, taken) = (daemon("refused"), daemon("taken"));
+        let store = store_with_small_batches(&dir.path().join("logs.db"), &refused, 10_000);
+        let line = "x".repeat(512);
+        store
+            .append_batch(&taken, &vec![line.clone(); 10_000])
+            .unwrap();
+        let hook = |command: String| {
+            Some(ArchiveHook {
+                command,
+                batch_size: 1000,
+            })
+        };
+        let archive = dir.path().join("archive");
+        let take = format!(
+            "echo $PITCHFORK_ARCHIVE_REASON >> '{0}.reason'; cat >> '{0}'",
+            archive.display()
+        );
+
+        let error = store
+            .enforce_max_size(
+                MAX,
+                || {
+                    Ok(|id: &DaemonId| {
+                        if *id == refused {
+                            hook("cat >/dev/null; echo no space >&2; exit 3".into())
+                        } else {
+                            hook(take.clone())
+                        }
+                    })
+                },
+                false,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("no space"), "{error}");
+        assert_eq!(count_rows(&store, &refused), 10_000);
+        // The failure doesn't keep the other log from being pruned, and that
+        // one doesn't have to make up for it.
+        let left = count_rows(&store, &taken);
+        assert!((2000..9000).contains(&left), "{left} entries left");
+        let archived = std::fs::read_to_string(&archive).unwrap();
+        assert_eq!(archived.lines().count(), 10_000 - left);
+        let reasons = std::fs::read_to_string(archive.with_extension("reason")).unwrap();
+        assert!(reasons.lines().all(|reason| reason == "size"));
+
+        // Once the hook works, the next pass does the rest.
+        store
+            .enforce_max_size(MAX, || Ok(|_: &DaemonId| hook(take.clone())), false)
+            .unwrap();
+        assert!(store.disk_usage() <= MAX, "{}", store.disk_usage());
+    }
+
+    /// With SQLite's own busy handler, deleting hardly ever got the lock.
+    #[test]
+    fn deleting_gets_the_lock_next_to_a_nonstop_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let store = SqliteLogStore::open(&path).unwrap();
+        let writing = AtomicBool::new(true);
+        let waited = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let sink = Connection::open(&path).unwrap();
+                while writing.load(Ordering::SeqCst) {
+                    // Holds the lock nearly all the time, and writes nothing.
+                    let Ok(tx) = begin_write(&sink) else { continue };
+                    std::thread::sleep(Duration::from_millis(5));
+                    tx.rollback().unwrap();
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let started = std::time::Instant::now();
+            let results: Vec<_> = (0..20)
+                .map(|_| begin_delete(&mut store.conn.lock().unwrap()).map(drop))
+                .collect();
+            writing.store(false, Ordering::SeqCst);
+            results.into_iter().collect::<Result<()>>().unwrap();
+            started.elapsed()
+        });
+        // It took 0.2 s, and 37 s with that handler.
+        assert!(waited < Duration::from_secs(15), "{waited:?}");
+    }
+
+    /// The writer waits when it gets too far ahead, because it depends on the
+    /// machine which of the two is faster.
+    #[test]
+    fn max_size_holds_while_a_daemon_writes_without_a_pause() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const MAX: u64 = 4_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let (quiet, noisy) = (daemon("quiet"), daemon("noisy"));
+        let mut store = store_with_small_batches(&path, &quiet, 1000);
+        store.prune_limits = PruneLimits::default();
+
+        let writing = AtomicBool::new(true);
+        let written = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let sink = SqliteLogStore::open(&path).unwrap();
+                let lines = vec!["y".repeat(512); 100];
+                let mut written = 0;
+                while writing.load(Ordering::SeqCst) {
+                    if sink.disk_usage() > 10 * MAX {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    sink.append_batch(&noisy, &lines).unwrap();
+                    written += lines.len();
+                }
+                written
+            });
+            let give_up_at = std::time::Instant::now() + Duration::from_secs(60);
+            let mut times = 0;
+            let mut result = Ok(0);
+            while times < 5 && result.is_ok() && std::time::Instant::now() < give_up_at {
+                result = store.enforce_max_size(MAX, no_hooks, false);
+                times += u32::from(matches!(result, Ok(deleted) if deleted > 0));
+            }
+            // Before anything can panic, as the scope waits for the writer.
+            writing.store(false, Ordering::SeqCst);
+            result.unwrap();
+            assert_eq!(times, 5);
+            writer.join().unwrap()
+        });
+        store.enforce_max_size(MAX, no_hooks, false).unwrap();
+        // The last lines may still be in the WAL.
+        assert!(store.file_len() <= MAX, "{}", store.file_len());
+        assert_eq!(count_rows(&store, &quiet), 1000);
+        let left = count_rows(&store, &noisy);
+        assert!(left > 0 && left < written, "{left} of {written} lines left");
     }
 }
