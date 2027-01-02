@@ -494,6 +494,8 @@ impl SqliteLogStore {
             let mut left = before;
             let mut turns = Turns::new(self.prune_limits);
             while left > 0 {
+                self.bound_wal()?;
+                turns.give_way();
                 {
                     let conn = self.conn.lock().unwrap();
                     let tx = begin_write(&conn)?;
@@ -508,10 +510,6 @@ impl SqliteLogStore {
                     tx.commit()?;
                 }
                 left -= pages;
-                if left > 0 {
-                    self.bound_wal()?;
-                    turns.give_way();
-                }
             }
             // The freed pages sit in the WAL until it is checkpointed, so the
             // main file would not shrink if no further writes trigger one.
@@ -2062,27 +2060,43 @@ mod tests {
 
         store.prune_limits.pause = Duration::from_millis(10);
 
+        // `clear` waits for this reader before it can finish, so it is still
+        // running when the first line after the cutoff is written.
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM log_entries;")
+            .unwrap();
+
         let cleared = AtomicBool::new(false);
         let kept = std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                let sink = SqliteLogStore::open(&path).unwrap();
-                let mut kept = 0;
-                while kept == 0 || !cleared.load(Ordering::SeqCst) {
-                    // Once the first line is gone, `clear` has settled what it
-                    // deletes, so it has to keep what is written from then on.
-                    let started = !sink
-                        .conn
-                        .lock()
-                        .unwrap()
-                        .prepare("SELECT 1 FROM log_entries WHERE id = 1")
-                        .unwrap()
-                        .exists([])
-                        .unwrap();
-                    let line = if started { "after" } else { "before" };
-                    sink.append_batch(&id, &vec![line.into(); 20]).unwrap();
-                    kept += if started { 20 } else { 0 };
+            let writer = scope.spawn({
+                let (path, cleared, id) = (&path, &cleared, &id);
+                move || {
+                    let sink = SqliteLogStore::open(path).unwrap();
+                    let mut kept = 0;
+                    while kept == 0 || !cleared.load(Ordering::SeqCst) {
+                        // Once the first line is gone, `clear` has settled what it
+                        // deletes, so it has to keep what is written from then on.
+                        let started = !sink
+                            .conn
+                            .lock()
+                            .unwrap()
+                            .prepare("SELECT 1 FROM log_entries WHERE id = 1")
+                            .unwrap()
+                            .exists([])
+                            .unwrap();
+                        let line = if started { "after" } else { "before" };
+                        sink.append_batch(id, &vec![line.into(); 20]).unwrap();
+                        if started {
+                            if kept == 0 {
+                                assert!(!cleared.load(Ordering::SeqCst));
+                                reader.execute_batch("COMMIT").unwrap();
+                            }
+                            kept += 20;
+                        }
+                    }
+                    kept
                 }
-                kept
             });
             let result = store.clear(std::slice::from_ref(&id));
             cleared.store(true, Ordering::SeqCst);
