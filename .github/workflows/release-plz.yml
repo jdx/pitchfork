@@ -63,7 +63,7 @@ jobs:
     uses: $/.github/workflows/ci-impl.yml
     with:
       # Not about trust: on GitHub's runners, no disk is shared with other runs.
-      trusted: false
+      runner-policy: hosted
       ref: ${{ needs.plan.outputs.commit }}
 
   # Builds the files and the crates, and then waits in the environment `release`
