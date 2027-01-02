@@ -17,14 +17,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A squash merge usually puts the tree on main that its pull request tested.
+  # Without evidence for that, everything runs.
+  reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'jdx'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      # To find the pull request run that tested the same tree.
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.reuse.outputs.run }}
+    steps:
+      - id: reuse
+        continue-on-error: true
+        uses: jdx/workflows/reuse-pr-ci@v1
+        with:
+          jobs: maintainer / final
+
   maintainer:
+    needs: reuse
+    # `reuse` only runs on main. If it fails, everything runs.
     if: >-
-      github.actor == 'jdx' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.triggering_actor == 'jdx' && github.event.pull_request.user.login == 'jdx'))
+      !cancelled() && github.actor == 'jdx' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.triggering_actor == 'jdx' && github.event.pull_request.user.login == 'jdx'))
     permissions:
       contents: read
     uses: $/.github/workflows/ci-impl.yml
     with:
       runner-policy: maintainer
+      reuse: ${{ needs.reuse.outputs.run }}
 
   hosted:
     if: >-
