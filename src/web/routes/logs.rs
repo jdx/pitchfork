@@ -49,6 +49,7 @@ pub async fn stream_sse(
                     include_structured: false,
                 },
                 &d,
+                None,
             )
         })
         .await
@@ -87,6 +88,7 @@ pub async fn stream_sse(
                         include_structured: true,
                     },
                     &d,
+                    Some(last_clear_gen),
                 )
             })
             .await

@@ -210,6 +210,7 @@ pub async fn tail(Path(id): Path<String>, Query(query): Query<TailQuery>) -> Res
                     include_structured: true,
                 },
                 &d,
+                None,
             )
         }
     })
@@ -324,6 +325,7 @@ pub async fn tail(Path(id): Path<String>, Query(query): Query<TailQuery>) -> Res
                         include_structured: true,
                     },
                     &d,
+                    Some(last_clear_gen),
                 )
             })
             .await

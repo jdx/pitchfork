@@ -1475,6 +1475,7 @@ impl LogStore for SqliteLogStore {
         &self,
         opts: &LogQuery,
         daemon_id: &DaemonId,
+        seen: Option<u64>,
     ) -> Result<(Vec<LogEntry>, Option<u64>)> {
         let conn = self.conn.lock().unwrap();
         // Wrap both reads in a single transaction so a concurrent clear
@@ -1487,8 +1488,6 @@ impl LogStore for SqliteLogStore {
         // the snapshot guarantee.
         conn.execute_batch("BEGIN")?;
         let result = (|| {
-            let (sql, query_params) = Self::build_query_sql(opts, None);
-            let entries = Self::execute_built_query(&conn, &sql, &query_params)?;
             let generation: Option<i64> = conn
                 .query_row(
                     "SELECT generation FROM log_clear_generations WHERE daemon_id = ?1",
@@ -1502,6 +1501,11 @@ impl LogStore for SqliteLogStore {
                         .map_err(|_| jdx_err::err!("log clear generation cannot be negative"))
                 })
                 .transpose()?;
+            if seen.is_some_and(|seen| seen != generation.unwrap_or(0)) {
+                return Ok((Vec::new(), generation));
+            }
+            let (sql, query_params) = Self::build_query_sql(opts, None);
+            let entries = Self::execute_built_query(&conn, &sql, &query_params)?;
             Ok((entries, generation))
         })();
         // Always rollback (read transaction just needs to end).
@@ -2026,6 +2030,25 @@ mod tests {
         store.clear(std::slice::from_ref(&id)).unwrap();
         assert_eq!(count_rows(&store, &id), 0);
         assert!(store.last_clear_generation(&id).unwrap() > generation);
+    }
+
+    #[test]
+    fn query_with_an_old_generation_returns_no_entries() {
+        let store = SqliteLogStore::open(":memory:").unwrap();
+        let id = DaemonId::try_new("test", "noisy").unwrap();
+        let query = |seen| {
+            let (entries, generation) = store
+                .query_with_generation(&LogQuery::default(), &id, seen)
+                .unwrap();
+            (entries.len(), generation)
+        };
+        store.append(&id, "line").unwrap();
+        assert_eq!(query(Some(0)), (1, None));
+        store.clear(std::slice::from_ref(&id)).unwrap();
+        store.append(&id, "line").unwrap();
+        assert_eq!(query(Some(0)), (0, Some(1)));
+        assert_eq!(query(Some(1)), (1, Some(1)));
+        assert_eq!(query(None), (1, Some(1)));
     }
 
     #[test]
