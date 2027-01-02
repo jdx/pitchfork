@@ -331,6 +331,98 @@ EOF
   pitchfork stop schema_test
 }
 
+# Restart the supervisor, which applies retention right away, outside of the
+# project `other`, whose config is in its own directory.
+restart_with_line_retention() {
+  export PITCHFORK_INTERVAL=1s
+  export PITCHFORK_LOG_LINE_RETENTION="$1"
+  (cd "$TEST_TEMP_DIR" && pitchfork supervisor start --force >/dev/null 2>&1 3>&- 4>&-)
+}
+
+# Write 20 lines each from two daemons of the project `other`, and stop them.
+log_in_other_project() {
+  require_sqlite3
+  mkdir -p "$TEST_TEMP_DIR/other"
+  cd "$TEST_TEMP_DIR/other"
+  create_pitchfork_toml <<EOF
+[daemons.plain]
+run = "for i in $(seq -s ' ' 20); do echo line \$i; done; sleep 60"
+
+[daemons.own]
+run = "for i in $(seq -s ' ' 20); do echo line \$i; done; sleep 60"
+
+[daemons.own.logs]
+$1
+EOF
+  run pitchfork start plain own
+  assert_success
+  wait_for_log_lines plain 20
+  wait_for_log_lines own 20
+  run pitchfork stop plain own
+  assert_success
+}
+
+count_logs() {
+  query_logs_db "SELECT COUNT(*) FROM log_entries WHERE daemon_id LIKE '%/$1'"
+}
+
+# Retention is one pass over all daemons in no fixed order, so wait for the
+# end of it rather than for one daemon.
+wait_for_retention() {
+  wait_for_supervisor_log "log retention: pruned"
+}
+
+@test "retention uses the archive hook of a project elsewhere" {
+  skip_on_windows "the hook needs a POSIX shell"
+  log_in_other_project "archive_hook = \"cat >> '$TEST_TEMP_DIR/archive'\""
+  restart_with_line_retention 5
+  wait_for_retention
+
+  run count_logs plain
+  assert_output "5"
+  run count_logs own
+  assert_output "5"
+  run grep -c . "$TEST_TEMP_DIR/archive"
+  assert_output "15"
+}
+
+@test "retention uses the limits of a project elsewhere" {
+  skip_on_windows "the daemon needs a POSIX shell"
+  log_in_other_project "line_retention = 12"
+  restart_with_line_retention 5
+  wait_for_retention
+
+  run count_logs plain
+  assert_output "5"
+  run count_logs own
+  assert_output "12"
+}
+
+@test "retention keeps the logs of a project whose config can't be read" {
+  skip_on_windows "the daemon needs a POSIX shell"
+  log_in_other_project "line_retention = 12"
+  echo "not toml [" >pitchfork.toml
+  restart_with_line_retention 5
+  wait_for_supervisor_log "log retention: keeping the logs of .*own"
+
+  run count_logs plain
+  assert_output "20"
+  run count_logs own
+  assert_output "20"
+}
+
+@test "retention prunes the other logs when an archive hook fails" {
+  skip_on_windows "the hook needs a POSIX shell"
+  log_in_other_project "archive_hook = \"cat >/dev/null; exit 3\""
+  restart_with_line_retention 5
+  wait_for_retention
+
+  run count_logs plain
+  assert_output "5"
+  run count_logs own
+  assert_output "20"
+}
+
 # Restart the supervisor with a limit for the log store and quick checks.
 restart_with_max_size() {
   export PITCHFORK_INTERVAL=1s

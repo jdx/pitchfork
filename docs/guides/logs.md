@@ -362,3 +362,7 @@ Stop its process yourself, and the next check tries again.
 
 For one daemon, use `[daemons.api.logs]` with `time_retention`, `line_retention`,
 and `archive_hook` fields. These override global defaults.
+
+If the config of a daemon's project can't be read, for example because of a syntax
+error, its limits and its archive hook are unknown. Retention then keeps its logs
+and tries again at the next pass. It logs a warning if global retention is set.
