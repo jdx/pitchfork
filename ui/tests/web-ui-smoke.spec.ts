@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -247,5 +248,63 @@ test('project pages list projects, worktrees, and stack groups without auto-star
     expect(failures).toEqual([])
   } finally {
     await supervisor.cleanup()
+  }
+})
+
+test('Open uses the declared url without the proxy, on the port the daemon got', async ({ page }) => {
+  // Taken, so that pitchfork has to give the daemon another port.
+  const taken = createServer()
+  await new Promise<void>(resolve => taken.listen(0, '127.0.0.1', resolve))
+  const port = (taken.address() as AddressInfo).port
+  const serve = `node -e 'require("http").createServer((q, r) => r.end("referer=" + q.headers.referer)).listen(process.env.PORT, "127.0.0.1")'`
+
+  const supervisor = await startWebSupervisor({
+    projects: {
+      shop: [
+        `[daemons.web]`,
+        `run = '\''${serve}'\''`,
+        `port = { expect = [${port}], bump = 20 }`,
+        `url = "http://127.0.0.1:{{ port }}/"`,
+        ``,
+        `[daemons.script]`,
+        `run = "node -e 'setInterval(() => {}, 1000)'"`,
+        `ready_delay = 0`,
+        `url = "javascript:alert(document.domain)"`,
+        ``,
+      ].join('\n'),
+    },
+    globalConfig: dirs => [`[namespaces.shop]`, `dir = "${dirs.shop}"`, ``].join('\n'),
+  })
+  const failures = collectPageFailures(page)
+
+  try {
+    await page.goto(supervisor.baseUrl)
+    const web = page.getByRole('row').filter({ has: page.getByText('web', { exact: true }) })
+    const script = page.getByRole('row').filter({ has: page.getByText('script', { exact: true }) })
+    const open = { name: 'Open', exact: true }
+
+    await expect(web.getByRole('button', { name: 'Start', exact: true })).toBeVisible()
+    await expect(web.getByRole('button', open)).toHaveCount(0)
+
+    await script.getByRole('button', { name: 'Start', exact: true }).click()
+    await expect(script.getByText(/^running/)).toBeVisible()
+    await expect(script.getByRole('button', open)).toHaveCount(0)
+
+    await web.getByRole('button', { name: 'Start', exact: true }).click()
+    await expect(web.getByRole('button', open)).toBeVisible()
+
+    const opened = page.context().waitForEvent('page')
+    await web.getByRole('button', open).click()
+    const site = await opened
+    await expect(site.getByText('referer=undefined')).toBeVisible()
+    const url = new URL(site.url())
+    expect(url.hostname).toBe('127.0.0.1')
+    expect(Number(url.port)).toBeGreaterThan(port)
+    expect(await site.evaluate(() => window.opener)).toBeNull()
+
+    expect(failures).toEqual([])
+  } finally {
+    await supervisor.cleanup()
+    taken.close()
   }
 })

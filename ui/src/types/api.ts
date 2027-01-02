@@ -49,6 +49,8 @@ export interface DaemonEntry {
   health_http_url: string | null
   health_port: number | null
   proxy_url: string | null
+  /** What Open opens: the proxy URL, else the daemon's declared HTTP(S) url. */
+  open_url: string | null
   pty: boolean | null
   proxy: boolean | null
   depends: string[]

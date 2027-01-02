@@ -75,12 +75,18 @@ curl http://127.0.0.1:3120/api/daemons
     "memory_bytes": 67108864,
     "uptime_secs": 3600,
     "proxy_url": "https://api.localhost",
+    "open_url": "https://api.localhost",
     "slug": "api",
     "active_port": 3000,
     "resolved_port": [3000]
   }
 ]
 ```
+
+`open_url` is the address that **Open** uses in the web UI: `proxy_url`, or else the
+daemon's [declared `url`](/guides/configuration-templates#declared-url) when that is
+`http` or `https`, without any username and password. Both are `null` while the
+daemon isn't running.
 
 ## GET /api/daemons/{id}
 
