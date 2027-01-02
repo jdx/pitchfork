@@ -124,18 +124,28 @@ fn build_archive_hook(config: &crate::settings::SettingsLogsArchiveHook) -> Opti
 }
 
 /// The archive hook that a daemon's own config sets, if any.
-fn daemon_archive_hook(
-    daemon: &PitchforkTomlDaemon,
-    config: &crate::settings::SettingsLogsArchiveHook,
-) -> Option<ArchiveHook> {
-    let command = daemon
+fn configured_archive_hook(daemon: &PitchforkTomlDaemon) -> Option<String> {
+    daemon
         .logs
         .as_ref()
-        .and_then(|l| l.archive_hook.as_deref())
-        .or(daemon.archive_hook.as_deref())
-        .filter(|cmd| !cmd.trim().is_empty())?;
+        .and_then(|l| l.archive_hook.clone())
+        .or_else(|| daemon.archive_hook.clone())
+}
+
+/// The archive hook of one daemon, if it has its own. `stored` is the one that
+/// it was started with. It counts when the daemon isn't in any config that
+/// could be read, so that its entries aren't deleted without being archived.
+fn daemon_archive_hook(
+    daemon: Option<&PitchforkTomlDaemon>,
+    stored: Option<String>,
+    config: &crate::settings::SettingsLogsArchiveHook,
+) -> Option<ArchiveHook> {
+    let command = match daemon {
+        Some(daemon) => configured_archive_hook(daemon),
+        None => stored,
+    };
     Some(ArchiveHook {
-        command: command.to_string(),
+        command: command.filter(|cmd| !cmd.trim().is_empty())?,
         batch_size: config.batch_size.max(1) as usize,
     })
 }
@@ -172,13 +182,25 @@ async fn enforce_max_log_size(max_bytes: u64, convert_legacy: bool) {
             let hook_settings = settings().logs.archive_hook.clone();
             let global = build_archive_hook(&hook_settings);
             // Without it, entries could be deleted that should be archived.
-            let config = PitchforkToml::all_merged()?;
+            let config = PitchforkToml::all_merged_all_namespaces_blocking()?;
+            let records: HashMap<DaemonId, (Option<PathBuf>, Option<String>)> = {
+                let state = SUPERVISOR.state_file.blocking_lock();
+                let records = state.daemons.iter();
+                records
+                    .map(|(id, d)| {
+                        let hook = d.archive_hook.clone();
+                        (id.clone(), (d.watch_base_dir.clone(), hook))
+                    })
+                    .collect()
+            };
             Ok(move |id: &DaemonId| {
-                config
-                    .daemons
-                    .get(id)
-                    .and_then(|d| daemon_archive_hook(d, &hook_settings))
-                    .or_else(|| global.clone())
+                let (project_dir, stored) = records.get(id).cloned().unwrap_or_default();
+                let own = project_dir.and_then(|dir| PitchforkToml::all_merged_from(&dir).ok());
+                let daemon = own
+                    .as_ref()
+                    .and_then(|pt| pt.daemons.get(id))
+                    .or_else(|| config.daemons.get(id));
+                daemon_archive_hook(daemon, stored, &hook_settings).or_else(|| global.clone())
             })
         };
         let removed = LOG_STORE.enforce_max_size(max_bytes, hooks, convert_legacy)?;
@@ -883,7 +905,8 @@ impl Supervisor {
                         .and_then(|l| l.line_retention)
                         .or(d.line_retention)
                         .and_then(|n| if n > 0 { Some(n as u64) } else { None });
-                    let hook = daemon_archive_hook(d, &settings.logs.archive_hook);
+                    let hook =
+                        daemon_archive_hook(Some(d), None, &settings.logs.archive_hook);
                     if age.is_some() || count.is_some() || hook.is_some() {
                         Some((
                             id.clone(),

@@ -375,11 +375,13 @@ EOF
 
   wait_for_supervisor_log "log size limit: deleted the"
   # All of the output would take far more than this.
-  local _
+  local _ written=0
   for _ in $(seq 1 300); do
-    [[ "$(query_logs_db "SELECT seq FROM sqlite_sequence")" -ge 500000 ]] && break
+    written="$(query_logs_db "SELECT seq FROM sqlite_sequence")"
+    [[ "${written:-0}" -ge 500000 ]] && break
     sleep 0.2
   done
+  [[ "${written:-0}" -ge 500000 ]]
   wait_for_store_below 3000000
 
   run query_logs_db "SELECT COUNT(*) FROM log_entries WHERE daemon_id LIKE '%/quiet'"
@@ -408,6 +410,39 @@ EOF
   sleep 2
   run query_logs_db "SELECT COUNT(*) FROM log_entries WHERE daemon_id LIKE '%/noisy'"
   assert_output "20000"
+
+  pitchfork stop noisy
+}
+
+@test "max_size uses the archive hook of a project elsewhere" {
+  skip_on_windows "needs yes and head"
+  require_sqlite3
+  # The supervisor starts outside of the project, so its own config doesn't
+  # have the daemon.
+  restart_with_max_size 1MB
+  mkdir -p other
+  cd other
+  create_pitchfork_toml <<EOF
+[daemons.noisy]
+run = "yes 'a line that is printed over and over again, far too often' | head -n 20000; sleep 60"
+
+[daemons.noisy.logs]
+archive_hook = "cat >> '$TEST_TEMP_DIR/archive'"
+EOF
+
+  run pitchfork start noisy
+  assert_success
+  wait_for_supervisor_log "log size limit: deleted the"
+  # Every line is either still there or archived, once all are written.
+  local _ left archived
+  for _ in $(seq 1 100); do
+    left="$(query_logs_db "SELECT COUNT(*) FROM log_entries WHERE daemon_id LIKE '%/noisy'")"
+    archived="$(wc -l <"$TEST_TEMP_DIR/archive")"
+    [[ "$((${left:-0} + archived))" -eq 20000 ]] && [[ "$(store_bytes)" -le 1000000 ]] && break
+    sleep 0.2
+  done
+  [[ "$((left + archived))" -eq 20000 ]]
+  [[ "$archived" -gt 0 ]]
 
   pitchfork stop noisy
 }

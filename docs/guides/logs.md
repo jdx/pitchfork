@@ -353,8 +353,11 @@ write to it. See the [archive settings](/cli/configuration#logs-archive-hook-com
 Entries that couldn't be archived are never deleted. If the command fails or
 hangs, or is slower than the daemons log, the store grows past `max_size` and can
 fill the disk. The supervisor then logs a warning at most every 10 minutes and
-tries again at every interval. It doesn't stop a command that hangs. Stop its
-process yourself, and the next check tries again.
+tries again at every interval.
+
+If a command fails, the logs of other daemons are still pruned. If it hangs, all
+pruning stops, including retention, because pitchfork doesn't stop the command.
+Stop its process yourself, and the next check tries again.
 :::
 
 For one daemon, use `[daemons.api.logs]` with `time_retention`, `line_retention`,

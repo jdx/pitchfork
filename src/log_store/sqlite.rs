@@ -232,6 +232,25 @@ fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
 /// without a pause and release it only for an instant.
 const LOCK_POLL: Duration = Duration::from_micros(50);
 
+/// Wait for [`LOCK_POLL`].
+fn poll_lock() {
+    // Windows sleeps for a millisecond or more, however short the time is.
+    if cfg!(windows) {
+        let until = std::time::Instant::now() + LOCK_POLL;
+        while std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+    } else {
+        std::thread::sleep(LOCK_POLL);
+    }
+}
+
+/// An archive hook didn't take the entries. Unlike other errors, this only
+/// concerns the daemon whose entries they are.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ArchiveHookError(String);
+
 /// Like [`begin_write`], for deleting. SQLite's own busy handler soon looks
 /// only every 100 ms. Next to several daemons that write all the time, it then
 /// hardly ever finds the lock free, and they write faster than this deletes.
@@ -239,7 +258,7 @@ const LOCK_POLL: Duration = Duration::from_micros(50);
 fn begin_delete(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     let give_up_at = std::time::Instant::now() + BUSY_TIMEOUT;
     conn.busy_handler(Some(move |_| {
-        std::thread::sleep(LOCK_POLL);
+        poll_lock();
         std::time::Instant::now() < give_up_at
     }))?;
     let conn: &Connection = conn;
@@ -314,7 +333,7 @@ fn checkpoint(conn: &mut Connection, mode: &str) -> Result<bool> {
     // finds the write lock free next to a daemon that writes all the time.
     let give_up_at = std::time::Instant::now() + CHECKPOINT_BUSY_TIMEOUT;
     conn.busy_handler(Some(move |_| {
-        std::thread::sleep(LOCK_POLL);
+        poll_lock();
         std::time::Instant::now() < give_up_at
     }))?;
     let result = conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
@@ -624,7 +643,11 @@ impl SqliteLogStore {
             checkpoint_truncate(&mut self.conn.lock().unwrap())?;
         } else {
             let total = pragma(&conn, "page_count")?;
-            if !convert_legacy || (before as f64) < (total as f64) * VACUUM_MIN_FREE_RATIO {
+            // A size limit is worth it with any free space, as the file can't get
+            // below the limit otherwise.
+            let worth_it =
+                max_bytes > 0 || (before as f64) >= (total as f64) * VACUUM_MIN_FREE_RATIO;
+            if !convert_legacy || !worth_it {
                 return Ok(0);
             }
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
@@ -841,7 +864,8 @@ impl SqliteLogStore {
             let batch_ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
 
             // Run the hook without holding the mutex.
-            self.archive_entries(&entries, hook, daemon_id, reason)?;
+            self.archive_entries(&entries, hook, daemon_id, reason)
+                .map_err(|e| ArchiveHookError(e.to_string()))?;
 
             // Re-acquire lock and delete exactly the archived IDs.
             total_deleted += self.delete_by_ids(&batch_ids)?;
@@ -999,7 +1023,9 @@ impl SqliteLogStore {
             let hook = hook_for(&id);
             match self.prune_bytes(&id, excess, target, hook.as_ref(), &mut turns) {
                 Ok(deleted) => total += deleted,
-                Err(e) if hook.is_some() => failed = failed.or(Some(e)),
+                Err(e) if e.downcast_ref::<ArchiveHookError>().is_some() => {
+                    failed = failed.or(Some(e));
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1107,8 +1133,10 @@ impl SqliteLogStore {
             {
                 let conn = self.conn.lock().unwrap();
                 let mut stmt = conn.prepare(&sample_sql)?;
-                for i in 0..SIZE_SAMPLES.min(count) {
-                    let from = first + (last - first) * i / SIZE_SAMPLES;
+                // Spread over the whole log, and every entry of a short one.
+                let wanted = SIZE_SAMPLES.min(count);
+                for i in 0..wanted {
+                    let from = first + (last - first) * i / (wanted - 1).max(1);
                     let size = stmt
                         .query_row(params![name, from], |row| row.get::<_, i64>(0))
                         .optional()?;
@@ -2536,6 +2564,56 @@ mod tests {
         assert_eq!(store.enforce_max_size(MAX, unused, false).unwrap(), 0);
     }
 
+    #[test]
+    fn size_estimates_cover_the_whole_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLogStore::open(dir.path().join("logs.db")).unwrap();
+        // Short logs that only get large towards their end.
+        let (mixed, short) = (daemon("mixed"), daemon("short"));
+        let mut lines = vec!["x".to_string(); 25];
+        lines.extend(vec!["x".repeat(64 * 1024); 25]);
+        store.append_batch(&mixed, &lines).unwrap();
+        store
+            .append_batch(&short, &vec!["x".to_string(); 1000])
+            .unwrap();
+        let sizes: std::collections::HashMap<DaemonId, u64> =
+            store.estimate_sizes().unwrap().into_iter().collect();
+        let mixed = sizes[&mixed];
+        assert!((1_600_000..1_700_000).contains(&mixed), "{mixed}");
+        assert!(sizes[&short] < 150_000, "{}", sizes[&short]);
+    }
+
+    /// Pruning stops while a reader keeps the WAL from being emptied. Going on
+    /// with the next log, as after a failed hook, would fill the disk.
+    #[cfg(unix)]
+    #[test]
+    fn max_size_stops_for_a_reader_also_with_a_hook() {
+        const MAX: u64 = 2_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let (first, second) = (daemon("first"), daemon("second"));
+        let store = store_with_small_batches(&path, &first, 12_000);
+        store
+            .append_batch(&second, &vec!["x".repeat(512); 10_000])
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM log_entries;")
+            .unwrap();
+        let hooks = || {
+            Ok(|_: &DaemonId| {
+                Some(ArchiveHook {
+                    command: "cat >/dev/null".into(),
+                    batch_size: 1000,
+                })
+            })
+        };
+        let error = store.enforce_max_size(MAX, hooks, false).unwrap_err();
+        assert!(error.downcast_ref::<ArchiveHookError>().is_none());
+        assert_eq!(count_rows(&store, &second), 10_000);
+        reader.execute_batch("COMMIT").unwrap();
+    }
+
     /// Long lines take up pages of their own, and far more space per entry.
     #[test]
     fn max_size_goes_by_bytes_rather_than_lines() {
@@ -2571,6 +2649,20 @@ mod tests {
         assert!(store.file_len() > MAX);
         store.enforce_max_size(MAX, no_hooks, true).unwrap();
         assert!(store.disk_usage() <= MAX, "{}", store.disk_usage());
+    }
+
+    #[test]
+    fn max_size_converts_a_legacy_store_just_above_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA auto_vacuum = NONE; CREATE TABLE t (a);")
+            .unwrap();
+        let store = store_with_small_batches(&path, &daemon("noisy"), 20_000);
+        let max = store.file_len() * 95 / 100;
+        store.enforce_max_size(max, no_hooks, true).unwrap();
+        assert!(store.disk_usage() <= max, "{}", store.disk_usage());
     }
 
     #[cfg(unix)]
