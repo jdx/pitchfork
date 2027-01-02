@@ -265,8 +265,15 @@ struct ArchiveHookError(String);
 fn begin_delete(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     let give_up_at = std::time::Instant::now() + BUSY_TIMEOUT;
     conn.busy_handler(Some(move |tries| {
-        poll_lock(tries);
-        std::time::Instant::now() < give_up_at
+        let waiting = std::time::Instant::now() < give_up_at;
+        if waiting {
+            poll_lock(tries);
+        } else {
+            // `begin_write` starts over. Somebody holds the lock for long, so
+            // there is no short gap to catch.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        waiting
     }))?;
     let conn: &Connection = conn;
     let tx = begin_write(conn);
