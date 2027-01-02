@@ -62,6 +62,18 @@ impl DaemonTemplateState {
     }
 
     fn render_declared_url(&self) -> Option<String> {
+        let url = self.try_render_declared_url();
+        if url.is_none() && self.declared_url.is_some() {
+            // Neither the template nor the error goes in the log: a declared
+            // url can carry credentials, and a render error may quote it.
+            log::warn!("daemon {}: cannot render its declared url", self.id);
+        }
+        url
+    }
+
+    /// [`Self::render_declared_url`] without the warning, for callers that
+    /// render over and over.
+    fn try_render_declared_url(&self) -> Option<String> {
         let template = self.declared_url.as_deref()?;
         let mut tera = new_tera();
         let mut ctx = tera::Context::new();
@@ -75,19 +87,52 @@ impl DaemonTemplateState {
         ctx.insert("dir", &self.dir.to_string_lossy());
         ctx.insert("instance", &self.instance.as_ref().map(|i| &i.name));
         ctx.insert("instance_index", &self.instance.as_ref().map(|i| i.index));
-        let rendered = tera
-            .add_raw_template("url", template)
-            .and_then(|()| tera.render("url", &ctx));
-        match rendered {
-            Ok(url) => Some(url),
-            Err(_) => {
-                // Neither the template nor the error goes in the log: a declared
-                // url can carry credentials, and a render error may quote it.
-                log::warn!("daemon {}: cannot render its declared url", self.id);
-                None
-            }
-        }
+        tera.add_raw_template("url", template)
+            .and_then(|()| tera.render("url", &ctx))
+            .ok()
     }
+}
+
+/// The `url` a daemon declares, rendered with `ports`, as an address a browser
+/// can open. `None` when it declares none, it doesn't render, or it isn't
+/// HTTP(S), such as `redis://` or `javascript:`.
+///
+/// A username and password are left out, so that the web UI doesn't show them.
+pub(crate) fn declared_http_url(
+    id: &DaemonId,
+    config: &PitchforkTomlDaemon,
+    ports: &[u16],
+    global_slugs: &IndexMap<String, crate::pitchfork_toml::SlugEntry>,
+) -> Option<String> {
+    let declared_url = config.url.clone()?;
+    let state = DaemonTemplateState {
+        ports: ports.to_vec(),
+        id: id.qualified(),
+        name: id.name().to_string(),
+        namespace: id.namespace().to_string(),
+        slug: crate::pitchfork_toml::PitchforkToml::find_slug_for_daemon_in_registry(
+            id,
+            global_slugs,
+        ),
+        // Only used when the proxy doesn't serve the daemon, so it has none.
+        host: None,
+        dir: crate::ipc::batch::resolve_daemon_dir(
+            config.dir.as_deref(),
+            config.path.as_deref(),
+            config.effective_user().as_deref(),
+        ),
+        declared_url: Some(declared_url),
+        instance: config.instance.clone(),
+    };
+    let mut url = reqwest::Url::parse(&state.try_render_declared_url()?).ok()?;
+    // Port 0 asks the system for a port, so it is not an address. It is still
+    // there until pitchfork has seen which port the daemon listens on.
+    if !matches!(url.scheme(), "http" | "https") || url.port() == Some(0) {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some(url.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,6 +1448,54 @@ mod tests {
         assert_eq!(
             render_template("{{ url | default(value=\"none\") }}", &ctx).unwrap(),
             "none"
+        );
+    }
+
+    fn http_url(url: &str, ports: &[u16]) -> Option<String> {
+        let config = unproxied_with_url(url, vec![8787]);
+        let id = DaemonId::new("myproj", "web");
+        declared_http_url(&id, &config, ports, &IndexMap::new())
+    }
+
+    #[test]
+    fn test_declared_http_url_follows_the_given_port() {
+        assert_eq!(
+            http_url("http://127.0.0.1:{{ port }}/", &[8790]).as_deref(),
+            Some("http://127.0.0.1:8790/")
+        );
+        assert_eq!(
+            http_url("HTTPS://app.test/{{ name }}?a=1#b", &[]).as_deref(),
+            Some("https://app.test/web?a=1#b")
+        );
+    }
+
+    #[test]
+    fn test_declared_http_url_refuses_what_a_browser_should_not_open() {
+        for url in [
+            "javascript:alert(1)",
+            " JavaScript:alert(1)",
+            "java\nscript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "redis://127.0.0.1:{{ port }}/0",
+            "//example.com/",
+            "/relative",
+            "127.0.0.1:{{ port }}",
+            "http://",
+            "{{ nope }}",
+            "",
+        ] {
+            assert_eq!(http_url(url, &[8787]), None, "{url:?}");
+        }
+        // The port isn't known yet.
+        assert_eq!(http_url("http://127.0.0.1:{{ port }}/", &[0]), None);
+    }
+
+    #[test]
+    fn test_declared_http_url_is_escaped_and_has_no_credentials() {
+        assert_eq!(
+            http_url("http://me:secret@127.0.0.1:{{ port }}/\"><b>", &[8787]).as_deref(),
+            Some("http://127.0.0.1:8787/%22%3E%3Cb%3E")
         );
     }
 

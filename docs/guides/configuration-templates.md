@@ -237,6 +237,9 @@ it's stable across checkouts. To always get the direct address, set
 `proxy = false` and remove any legacy slug mapping for the daemon, since a slug
 still gets a proxy URL. A daemon without `url` behaves as before.
 
+In the web UI, [**Open**](web-ui.md#open-a-daemon) uses a declared `http` or `https`
+`url` when there is no proxy URL.
+
 ::: tip
 Elsewhere in a daemon's own config, <code v-pre>{{ port }}</code> is the port it
 is configured for. If port bumping moves it, `$PORT` in the command has the port

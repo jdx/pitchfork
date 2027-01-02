@@ -37,6 +37,9 @@ pub struct ApiDaemonEntry {
     memory_bytes: Option<u64>,
     uptime_secs: Option<u64>,
     proxy_url: Option<String>,
+    /// What **Open** opens while the daemon runs: `proxy_url`, or else the
+    /// `url` the daemon declares when that is HTTP(S).
+    open_url: Option<String>,
     ready_delay: Option<u64>,
     ready_output: Option<String>,
     ready_http_url: Option<String>,
@@ -169,9 +172,18 @@ fn entry_to_api(
     entry: &DaemonListEntry,
     stats_map: &std::collections::HashMap<u32, crate::procs::ProcessStats>,
     hosts: &std::collections::HashMap<crate::daemon_id::DaemonId, String>,
+    declared_urls: &std::collections::HashMap<crate::daemon_id::DaemonId, String>,
     settings: &crate::settings::Settings,
 ) -> ApiDaemonEntry {
     let d = &entry.daemon;
+    let (proxy_url, declared_url) = if d.status.is_running() {
+        (
+            crate::proxy::build_proxy_url(hosts.get(&entry.id).map(String::as_str), settings),
+            declared_urls.get(&entry.id).cloned(),
+        )
+    } else {
+        (None, None)
+    };
     let cmd = d.cmd.as_ref().map(|c| c.join(" "));
     let (cpu, mem, uptime) = d
         .pid
@@ -218,11 +230,8 @@ fn entry_to_api(
         cpu_percent: cpu,
         memory_bytes: mem,
         uptime_secs: uptime,
-        proxy_url: if d.status.is_running() {
-            crate::proxy::build_proxy_url(hosts.get(&entry.id).map(String::as_str), settings)
-        } else {
-            None
-        },
+        open_url: proxy_url.clone().or(declared_url),
+        proxy_url,
         ready_delay: d.ready_delay,
         ready_output: d.ready_output.as_ref().map(|o| o.pattern.clone()),
         ready_http_url: d.ready_http.as_ref().map(|r| r.url.clone()),
@@ -284,7 +293,15 @@ pub(crate) fn config_daemon_entry(
         is_disabled,
         is_available: true,
     };
-    entry_to_api(&entry, &std::collections::HashMap::new(), hosts, settings)
+    // Never started, so it has no address to open yet.
+    let none = std::collections::HashMap::new();
+    entry_to_api(
+        &entry,
+        &std::collections::HashMap::new(),
+        hosts,
+        &none,
+        settings,
+    )
 }
 
 /// The proxy hostname each of these config-only daemons would have.
@@ -342,6 +359,51 @@ async fn proxy_hosts_for(
     .unwrap_or_default()
 }
 
+/// The HTTP(S) `url` each running daemon declares, with the ports it got.
+///
+/// Read from the project the daemon was started from, which the supervisor may
+/// not know otherwise. A daemon from `pitchfork run` has no such project.
+async fn declared_urls_for(
+    entries: &[DaemonListEntry],
+) -> std::collections::HashMap<crate::daemon_id::DaemonId, String> {
+    let running: Vec<_> = entries
+        .iter()
+        .filter(|e| e.daemon.status.is_running())
+        .filter_map(|e| {
+            let project = e.daemon.watch_base_dir.clone()?;
+            Some((e.id.clone(), project, actual_ports(&e.daemon)))
+        })
+        .collect();
+    if running.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    // Configuration files are read here, so not on the thread serving the request.
+    tokio::task::spawn_blocking(move || {
+        let global_slugs = crate::pitchfork_toml::PitchforkToml::read_global_slugs();
+        running
+            .into_iter()
+            .filter_map(|(id, project, ports)| {
+                let pt = crate::pitchfork_toml::PitchforkToml::all_merged_from(&project).ok()?;
+                let config = pt.daemons.get(&id)?;
+                let url = crate::template::declared_http_url(&id, config, &ports, &global_slugs)?;
+                Some((id, url))
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The ports a running daemon got. With `port = 0` the system picks one, which
+/// pitchfork only knows once it has seen the daemon listen on it.
+fn actual_ports(daemon: &crate::daemon::Daemon) -> Vec<u16> {
+    let mut ports = daemon.resolved_port.clone();
+    if let (Some(first @ 0), Some(active)) = (ports.first_mut(), daemon.active_port) {
+        *first = active;
+    }
+    ports
+}
+
 async fn build_daemon_entries() -> crate::Result<Vec<ApiDaemonEntry>> {
     let entries = get_all_daemons_direct(&SUPERVISOR).await?;
 
@@ -358,11 +420,12 @@ async fn build_daemon_entries() -> crate::Result<Vec<ApiDaemonEntry>> {
     };
 
     let hosts = proxy_hosts_for(entries.iter().map(|e| e.id.clone()).collect()).await;
+    let declared_urls = declared_urls_for(&entries).await;
     let settings = crate::settings::settings();
 
     Ok(entries
         .iter()
-        .map(|e| entry_to_api(e, &stats_map, &hosts, &settings))
+        .map(|e| entry_to_api(e, &stats_map, &hosts, &declared_urls, &settings))
         .collect())
 }
 
@@ -397,9 +460,16 @@ pub async fn show(Path(id): Path<String>) -> Result<Json<ApiDaemonEntry>, axum::
     };
 
     let hosts = proxy_hosts_for(vec![entry.id.clone()]).await;
+    let declared_urls = declared_urls_for(std::slice::from_ref(&entry)).await;
     let settings = crate::settings::settings();
 
-    Ok(Json(entry_to_api(&entry, &stats_map, &hosts, &settings)))
+    Ok(Json(entry_to_api(
+        &entry,
+        &stats_map,
+        &hosts,
+        &declared_urls,
+        &settings,
+    )))
 }
 
 pub async fn start(
@@ -562,5 +632,97 @@ pub async fn disable(
                 "error": e.to_string(),
             })))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::Daemon;
+    use crate::daemon_id::DaemonId;
+    use std::collections::HashMap;
+
+    fn entry(status: DaemonStatus) -> DaemonListEntry {
+        let id = DaemonId::new("demo", "web");
+        DaemonListEntry {
+            id: id.clone(),
+            daemon: Daemon {
+                id,
+                status,
+                ..Daemon::default()
+            },
+            is_disabled: false,
+            is_available: false,
+        }
+    }
+
+    fn open_url(status: DaemonStatus, proxied: bool, declared: bool) -> Option<String> {
+        let entry = entry(status);
+        let map = |on: bool, value: &str| -> HashMap<DaemonId, String> {
+            on.then(|| (entry.id.clone(), value.to_string()))
+                .into_iter()
+                .collect()
+        };
+        let mut settings = (*crate::settings::settings()).clone();
+        settings.proxy.enable = true;
+        settings.proxy.https = false;
+        settings.proxy.port = 7777;
+        settings.proxy.tld = "localhost".into();
+        settings.proxy.lan = false;
+        settings.proxy.lan_ip = String::new();
+        entry_to_api(
+            &entry,
+            &HashMap::new(),
+            &map(proxied, "web.demo"),
+            &map(declared, "http://127.0.0.1:8787/"),
+            &settings,
+        )
+        .open_url
+    }
+
+    #[test]
+    fn open_prefers_the_proxy_and_falls_back_to_the_declared_url() {
+        let proxy = Some("http://web.demo.localhost:7777".to_string());
+        let declared = Some("http://127.0.0.1:8787/".to_string());
+        assert_eq!(open_url(DaemonStatus::Running, true, true), proxy);
+        assert_eq!(open_url(DaemonStatus::Running, true, false), proxy);
+        assert_eq!(open_url(DaemonStatus::Running, false, true), declared);
+        assert_eq!(open_url(DaemonStatus::Running, false, false), None);
+        assert_eq!(open_url(DaemonStatus::Stopped, true, true), None);
+    }
+
+    #[tokio::test]
+    async fn declared_url_is_read_from_the_daemons_own_project() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not registered anywhere: only the daemon's record leads to it.
+        std::fs::write(
+            dir.path().join("pitchfork.toml"),
+            "namespace = \"demo\"\n[daemons.web]\nrun = \"true\"\nport = 8787\n\
+             url = \"http://127.0.0.1:{{ port }}/\"\n",
+        )
+        .unwrap();
+        let mut entry = entry(DaemonStatus::Running);
+        entry.daemon.watch_base_dir = Some(dir.path().to_path_buf());
+        entry.daemon.resolved_port = vec![8790];
+        let url = |entry: DaemonListEntry| async move {
+            declared_urls_for(&[entry]).await.into_values().next()
+        };
+        assert_eq!(
+            url(entry.clone()).await.as_deref(),
+            Some("http://127.0.0.1:8790/")
+        );
+
+        // `port = 0`: unknown until the daemon is seen listening.
+        entry.daemon.resolved_port = vec![0];
+        assert_eq!(url(entry.clone()).await, None);
+        entry.daemon.active_port = Some(40123);
+        assert_eq!(
+            url(entry.clone()).await.as_deref(),
+            Some("http://127.0.0.1:40123/")
+        );
+
+        // An ad-hoc daemon of the same name isn't the one in the config.
+        entry.daemon.watch_base_dir = None;
+        assert_eq!(url(entry).await, None);
     }
 }

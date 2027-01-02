@@ -241,6 +241,28 @@ Control daemons directly from the browser:
 - **Stop** — Gracefully stop a running daemon
 - **Restart** — Stop and start a daemon
 - **Enable/Disable** — Control whether a daemon can be started
+- **Open** — Open a running daemon in a new tab
+
+#### Open a daemon
+
+**Open** uses the daemon's [proxy URL](/guides/port-management). Without one, it uses
+the [`url`](/guides/configuration-templates#declared-url) that the daemon declares, so
+it also works with the proxy disabled:
+
+```toml
+[daemons.web]
+run = "exec python3 -m http.server $PORT --bind 127.0.0.1"
+port = 8787
+url = "http://127.0.0.1:{{ port }}/"
+```
+
+<code v-pre>{{ port }}</code> is the port that the daemon got, also after a bump.
+The button is there only while the daemon runs, and only for `http` and `https`
+addresses. A username and password in `url` are left out.
+
+Your browser opens the address, so `127.0.0.1` and `localhost` mean the machine that
+the browser runs on. If you use the dashboard from another machine, declare an
+address that it can reach, such as <code v-pre>http://devbox.example.com:{{ port }}/</code>.
 
 ### Projects and stacks
 
