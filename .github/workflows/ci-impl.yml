@@ -41,7 +41,7 @@ jobs:
             ~/.cache/mbx
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.0
+          min_version: 2026.12.23
           cache: false
       - run: rm -rf .cargo
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
@@ -100,7 +100,7 @@ jobs:
           path: ~/.local/share/mise/installs
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.0
+          min_version: 2026.12.23
           cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -144,7 +144,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.0
+          min_version: 2026.12.23
           cache: false
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
@@ -173,7 +173,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.0
+          min_version: 2026.12.23
           cache: false
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
