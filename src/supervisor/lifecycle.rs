@@ -1027,11 +1027,21 @@ impl Supervisor {
     /// each process it spawns while that process waits on its ready check.
     async fn run_inner(
         &self,
-        opts: RunOptions,
+        mut opts: RunOptions,
         approved_at: Option<u64>,
         restart_mark: &mut Option<u64>,
         start_result: Option<&super::StartResult>,
     ) -> Result<IpcResponse> {
+        // Ad-hoc runs inherit the supervisor's mise setting. Resolve it before
+        // applying the client selector, keeping explicit daemon env first.
+        if opts.mise.unwrap_or(settings().general.mise)
+            && let Some(selector) = opts.mise_env.take()
+        {
+            opts.env
+                .get_or_insert_with(Default::default)
+                .entry("MISE_ENV".to_owned())
+                .or_insert(selector);
+        }
         let id = &opts.id;
         let cmd = opts.cmd.clone();
 

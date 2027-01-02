@@ -231,14 +231,7 @@ pub async fn build_run_options(
         // with the supervisor, which is where the command runs.
         if run_opts.mise == Some(true) {
             run_opts.mise_bin = project_mise_bin;
-            // Carry only the client's mise selector. Explicit daemon env wins.
-            if let Ok(selector) = std::env::var("MISE_ENV") {
-                run_opts
-                    .env
-                    .get_or_insert_with(Default::default)
-                    .entry("MISE_ENV".to_owned())
-                    .or_insert(selector);
-            }
+            run_opts.mise_env = std::env::var("MISE_ENV").ok();
         }
         if should_inject_default_ready_delay(&run_opts) {
             run_opts.ready_delay = Some(project_settings.general_ready_delay_secs()?);
@@ -1276,7 +1269,12 @@ impl IpcClient {
     ) -> tokio::task::JoinHandle<SpawnTaskResult> {
         let force = opts.force && is_explicitly_requested;
         let dir = saved.dir.clone().unwrap_or_default();
-        let env = saved.env.clone();
+        let mut env = saved.env.clone();
+        // An ad-hoc run has no configured selector. Replace the previous
+        // client's choice even when this client has no MISE_ENV.
+        if let Some(env) = &mut env {
+            env.shift_remove("MISE_ENV");
+        }
         // Readiness flags replace how the daemon was waited for; without any,
         // it is waited for the way `pitchfork run` was asked to.
         let ready_flags = opts.delay.is_some()
@@ -1341,6 +1339,7 @@ impl IpcClient {
                 watch: vec![],
                 watch_base_dir: None,
                 mise: None,
+                mise_env: std::env::var("MISE_ENV").ok(),
                 slug: None,
                 proxy: None,
                 // Only part of the saved record: what it leaves unset is kept.
@@ -1613,6 +1612,7 @@ impl IpcClient {
             ),
             wait_ready: true,
             mise: None,
+            mise_env: std::env::var("MISE_ENV").ok(),
             slug: None,
             proxy: None,
             // An ad-hoc run is the whole daemon: nothing a config daemon of
