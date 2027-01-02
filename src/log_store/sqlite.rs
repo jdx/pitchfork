@@ -7,7 +7,6 @@ use crate::log_store::{
 use chrono::{DateTime, Local, TimeZone};
 use log::{debug, error};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -1949,32 +1948,6 @@ impl LogStore for SqliteLogStore {
             .filter_map(|r| r.ok())
             .collect();
         Ok(ids)
-    }
-
-    fn apply_retention(
-        &self,
-        policy: &super::RetentionPolicy,
-        excluded_daemon_ids: &[DaemonId],
-        archive_hook: Option<&ArchiveHook>,
-    ) -> Result<u64> {
-        let daemon_ids = self.list_daemon_ids()?;
-        let excluded: HashSet<String> = excluded_daemon_ids.iter().map(|d| d.qualified()).collect();
-        let mut total = 0u64;
-        for id_str in daemon_ids {
-            if excluded.contains(&id_str) {
-                continue;
-            }
-            let id = DaemonId::parse(&id_str).unwrap_or_else(|_| {
-                DaemonId::try_new("global", &id_str).unwrap_or_else(|_| DaemonId::pitchfork())
-            });
-            if let Some(dur) = policy.age {
-                total += self.rotate_by_age(&id, dur, archive_hook)?;
-            }
-            if let Some(n) = policy.count {
-                total += self.rotate_by_count(&id, n, archive_hook)?;
-            }
-        }
-        Ok(total)
     }
 
     fn apply_retention_for_daemon(

@@ -13,7 +13,7 @@ use crate::ipc::IpcResponse;
 use crate::log_store::sqlite::LOG_STORE;
 use crate::log_store::{ArchiveHook, LogStore, RetentionPolicy};
 use crate::pitchfork_toml::effective_user;
-use crate::pitchfork_toml::{PitchforkToml, PitchforkTomlDaemon, WatchMode};
+use crate::pitchfork_toml::{NamespaceEntry, PitchforkToml, PitchforkTomlDaemon, WatchMode};
 use crate::procs::PROCS;
 use crate::settings::settings;
 use crate::watch_files::{
@@ -21,6 +21,7 @@ use crate::watch_files::{
     insert_watch_target, watched_entries,
 };
 use crate::{Result, env};
+use indexmap::IndexMap;
 use notify::RecursiveMode;
 use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
@@ -163,6 +164,108 @@ fn daemon_archive_hook(
     })
 }
 
+/// The log settings of daemons of all projects, also those that the
+/// supervisor's own directory isn't in.
+struct DaemonLogConfigs {
+    all: PitchforkToml,
+    namespaces: IndexMap<String, NamespaceEntry>,
+    /// Project directory and archive hook from the record of each daemon.
+    records: HashMap<DaemonId, (Option<PathBuf>, Option<String>)>,
+    hook_settings: crate::settings::SettingsLogsArchiveHook,
+}
+
+/// What [`DaemonLogConfigs`] knows about one daemon.
+struct DaemonLogConfig {
+    /// Its config, or `None` if no config that could be read has it.
+    daemon: Option<PitchforkTomlDaemon>,
+    /// Its own archive hook or else the global one.
+    hook: Option<ArchiveHook>,
+    /// Why the config of its project can't be read, if so. `daemon` and `hook`
+    /// may be outdated or incomplete then.
+    unreadable: Option<jdx_err::Report>,
+}
+
+impl DaemonLogConfigs {
+    /// Read the configs. Only for blocking threads.
+    ///
+    /// Callers delete logs, so an error here has to stop them: without the
+    /// configs, entries could be deleted that should be archived or kept.
+    fn load() -> Result<Self> {
+        let all = PitchforkToml::all_merged_all_namespaces_blocking()?;
+        let namespaces = crate::namespace_registry::try_merged()?;
+        let state = SUPERVISOR.state_file.blocking_lock();
+        let records = state
+            .daemons
+            .iter()
+            .map(|(id, d)| {
+                let record = (d.watch_base_dir.clone(), d.archive_hook.clone());
+                (id.clone(), record)
+            })
+            .collect();
+        Ok(Self {
+            all,
+            namespaces,
+            records,
+            hook_settings: settings().logs.archive_hook.clone(),
+        })
+    }
+
+    fn get(&self, id: &DaemonId) -> DaemonLogConfig {
+        let (project_dir, stored) = self.records.get(id).cloned().unwrap_or_default();
+        // A directory that is gone says nothing: the project may have moved, and
+        // `all` has it then.
+        let exists = |dir: &PathBuf| !crate::extra_configs::path_is_gone(dir);
+        let project_dir = project_dir.filter(exists);
+        let own_is_project = project_dir.is_some();
+        // Logs can outlive the record of their daemon.
+        let project_dir = project_dir.or_else(|| {
+            let namespace = self.namespaces.get(id.namespace())?;
+            Some(namespace.dir.clone()).filter(exists)
+        });
+        let (own, unreadable) = match project_dir.map(|dir| PitchforkToml::all_merged_from(&dir)) {
+            Some(Ok(own)) => (Some(own), None),
+            Some(Err(e)) => (None, Some(e)),
+            None => (None, None),
+        };
+        let daemon = own_definition(id, own.as_ref(), own_is_project, &self.all);
+        DaemonLogConfig {
+            hook: daemon_archive_hook(daemon, stored, &self.hook_settings)
+                .or_else(|| build_archive_hook(&self.hook_settings)),
+            daemon: daemon.cloned(),
+            unreadable,
+        }
+    }
+}
+
+/// The retention that a daemon's own config sets. `[daemons.x.logs]` overrides
+/// the top-level fields, which are older.
+fn configured_retention(id: &DaemonId, daemon: &PitchforkTomlDaemon) -> RetentionPolicy {
+    let logs = daemon.logs.as_ref();
+    let age = logs
+        .and_then(|l| l.time_retention.as_deref())
+        .or(daemon.time_retention.as_deref())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            let Ok(age) = humantime::parse_duration(s) else {
+                warn!(
+                    "invalid time_retention '{s}' for daemon {id}: expected format like '7d', '24h', '30min'"
+                );
+                return None;
+            };
+            chrono::Duration::from_std(age)
+                .inspect_err(|_| {
+                    warn!("daemon {id} time_retention duration {age:?} out of range; ignoring")
+                })
+                .ok()
+        });
+    let count = logs
+        .and_then(|l| l.line_retention)
+        .or(daemon.line_retention)
+        .filter(|n| *n > 0)
+        .map(|n| n as u64);
+    RetentionPolicy { age, count }
+}
+
 /// How long log maintenance may run without the log store getting smaller
 /// before it counts as stuck, if the store is over its size limit.
 const LOG_MAINTENANCE_PATIENCE: Duration = Duration::from_secs(60);
@@ -192,27 +295,8 @@ fn warn_log_size_limit_fails(max_bytes: u64, reason: &str) {
 async fn enforce_max_log_size(max_bytes: u64, convert_legacy: bool) {
     let result = tokio::task::spawn_blocking(move || {
         let hooks = || {
-            let hook_settings = settings().logs.archive_hook.clone();
-            let global = build_archive_hook(&hook_settings);
-            // Without it, entries could be deleted that should be archived.
-            let config = PitchforkToml::all_merged_all_namespaces_blocking()?;
-            let records: HashMap<DaemonId, (Option<PathBuf>, Option<String>)> = {
-                let state = SUPERVISOR.state_file.blocking_lock();
-                let records = state.daemons.iter();
-                records
-                    .map(|(id, d)| {
-                        let hook = d.archive_hook.clone();
-                        (id.clone(), (d.watch_base_dir.clone(), hook))
-                    })
-                    .collect()
-            };
-            Ok(move |id: &DaemonId| {
-                let (project_dir, stored) = records.get(id).cloned().unwrap_or_default();
-                let own_is_project = project_dir.is_some();
-                let own = project_dir.and_then(|dir| PitchforkToml::all_merged_from(&dir).ok());
-                let daemon = own_definition(id, own.as_ref(), own_is_project, &config);
-                daemon_archive_hook(daemon, stored, &hook_settings).or_else(|| global.clone())
-            })
+            let configs = DaemonLogConfigs::load()?;
+            Ok(move |id: &DaemonId| configs.get(id).hook)
         };
         let removed = LOG_STORE.enforce_max_size(max_bytes, hooks, convert_legacy)?;
         // Some leeway, because the daemons keep writing after the last check.
@@ -852,8 +936,12 @@ impl Supervisor {
 
     /// Apply log retention policy globally and per-daemon.
     ///
-    /// Builds the global retention policy from settings, then iterates over all
-    /// daemons in the merged config and applies per-daemon overrides when set.
+    /// Builds the global retention policy from settings, and applies it to every
+    /// daemon with logs, with the overrides of the daemon's own config.
+    ///
+    /// If the config of a daemon's project can't be read, its entries are kept
+    /// until a later pass: its limits are unknown, and so is whether entries
+    /// have to be archived.
     async fn apply_log_retention(&self, reclaim: bool) -> Result<u64> {
         let settings = settings();
         let (global_age, global_age_warn) = if settings.logs.time_retention.is_empty() {
@@ -890,120 +978,49 @@ impl Supervisor {
             count: global_count,
         };
 
-        let global_archive_hook = build_archive_hook(&settings.logs.archive_hook);
-
         if let Some(w) = global_age_warn {
             warn!("{w}");
         }
 
-        // Collect per-daemon overrides from merged config.
-        let mut per_daemon_warns: Vec<String> = Vec::new();
-        let per_daemon_policies: Vec<(DaemonId, RetentionPolicy, Option<ArchiveHook>)> = {
-            let config = PitchforkToml::all_merged()?;
-            config
-                .daemons
-                .iter()
-                .filter_map(|(id, d)| {
-                    // Per-daemon retention: [daemons.x.logs] sub-table
-                    // overrides top-level fields for backward compatibility.
-                    let logs = d.logs.as_ref();
-                    let age = logs
-                        .and_then(|l| l.time_retention.as_deref())
-                        .or(d.time_retention.as_deref())
-                        .and_then(|s| {
-                            if s.is_empty() {
-                                None
-                            } else {
-                                match humantime::parse_duration(s) {
-                                    Ok(d) => Some(d),
-                                    Err(_) => {
-                                        per_daemon_warns.push(format!(
-                                            "invalid time_retention '{}' for daemon {}: expected format like '7d', '24h', '30min'",
-                                            s, id
-                                        ));
-                                        None
-                                    }
-                                }
-                            }
-                        });
-                    let count = logs
-                        .and_then(|l| l.line_retention)
-                        .or(d.line_retention)
-                        .and_then(|n| if n > 0 { Some(n as u64) } else { None });
-                    let hook =
-                        daemon_archive_hook(Some(d), None, &settings.logs.archive_hook);
-                    if age.is_some() || count.is_some() || hook.is_some() {
-                        Some((
-                            id.clone(),
-                            RetentionPolicy {
-                                age: age.and_then(|std_dur| {
-                                    match chrono::Duration::from_std(std_dur) {
-                                        Ok(d) => Some(d),
-                                        Err(_) => {
-                                            warn!(
-                                                "daemon {id} time_retention duration {:?} out of range; ignoring",
-                                                std_dur
-                                            );
-                                            None
-                                        }
-                                    }
-                                }),
-                                count,
-                            },
-                            hook,
-                        ))
-                    } else {
-                        None
+        // Offload reading configs and blocking SQLite work to a dedicated thread.
+        let total_removed = tokio::task::spawn_blocking(move || -> Result<u64> {
+            let global_configured = global_policy.age.is_some() || global_policy.count.is_some();
+            let configs = DaemonLogConfigs::load()?;
+            // Also those without logs, to know if retention is configured at all.
+            let mut ids: HashSet<DaemonId> = configs.all.daemons.keys().cloned().collect();
+            let logged = LOG_STORE.list_daemon_ids()?;
+            ids.extend(logged.iter().filter_map(|id| DaemonId::parse(id).ok()));
+
+            // Legacy-store conversion is only allowed where the operator opted
+            // in to pruning at all, and stays eligible on later passes if an
+            // earlier attempt failed or found nothing to delete.
+            let mut retention_configured = global_configured;
+            let mut total = 0;
+            for id in ids {
+                let config = configs.get(&id);
+                if let Some(e) = config.unreadable {
+                    if global_configured {
+                        warn!(
+                            "log retention: keeping the logs of {id}, because the config of its project can't be read: {e}"
+                        );
                     }
-                })
-                .collect()
-        };
-
-        for w in per_daemon_warns {
-            warn!("{w}");
-        }
-
-        // Apply global policy to all daemons *except* those that have their
-        // own per-daemon overrides, so overrides are not silently overwritten.
-        let excluded: Vec<DaemonId> = per_daemon_policies
-            .iter()
-            .map(|(id, _, _)| id.clone())
-            .collect();
-
-        // Legacy-store conversion is only allowed where the operator opted in to
-        // pruning at all, and stays eligible on later passes if an earlier
-        // attempt failed or found nothing to delete.
-        let retention_configured = global_policy.age.is_some()
-            || global_policy.count.is_some()
-            || per_daemon_policies
-                .iter()
-                .any(|(_, p, _)| p.age.is_some() || p.count.is_some());
-
-        // Offload blocking SQLite work to a dedicated thread.
-        let total_removed = tokio::task::spawn_blocking(move || {
-            let pruned = (|| -> Result<u64> {
-                let mut total = LOG_STORE.apply_retention(
-                    &global_policy,
-                    &excluded,
-                    global_archive_hook.as_ref(),
-                )?;
-
-                // For daemons with per-daemon overrides, apply their specific policy,
-                // falling back to the global setting for any dimension they don't override.
-                for (id, policy, hook) in per_daemon_policies {
-                    let effective_policy = RetentionPolicy {
-                        age: policy.age.or(global_policy.age),
-                        count: policy.count.or(global_policy.count),
-                    };
-                    let effective_hook = hook.as_ref().or(global_archive_hook.as_ref());
-                    total += LOG_STORE.apply_retention_for_daemon(
-                        &id,
-                        &effective_policy,
-                        effective_hook,
-                    )?;
+                    continue;
                 }
-                Ok(total)
-            })();
+                let own = config
+                    .daemon
+                    .map(|d| configured_retention(&id, &d))
+                    .unwrap_or_default();
+                retention_configured |= own.age.is_some() || own.count.is_some();
+                let policy = RetentionPolicy {
+                    age: own.age.or(global_policy.age),
+                    count: own.count.or(global_policy.count),
+                };
+                // One project's failing hook must not stop the others.
+                match LOG_STORE.apply_retention_for_daemon(&id, &policy, config.hook.as_ref()) {
+                    Ok(removed) => total += removed,
+                    Err(e) => warn!("log retention: failed to prune the logs of {id}: {e}"),
+                }
+            }
 
             // Runs every pass, even when pruning failed (for example an archive
             // hook error), so a failed rewrite or blocked checkpoint is retried.
@@ -1017,7 +1034,7 @@ impl Supervisor {
                 }
             }
 
-            pruned
+            Ok(total)
         })
         .await
         .map_err(|e| jdx_err::err!("retention task panicked: {e}"))??;
@@ -1953,6 +1970,47 @@ mod tests {
 
     fn project(toml: &str) -> PitchforkToml {
         PitchforkToml::parse_str(toml, Path::new("/tmp/proj/pitchfork.toml")).unwrap()
+    }
+
+    #[test]
+    fn log_config_never_comes_from_another_project_with_the_same_daemon_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("pitchfork.toml");
+        let id = DaemonId::new("proj", "api");
+        let configs = |project_dir: &Path| DaemonLogConfigs {
+            all: project(
+                "[daemons.api]\nrun = \"echo\"\nline_retention = 5\narchive_hook = \"theirs\"\n",
+            ),
+            namespaces: IndexMap::new(),
+            records: HashMap::from([(
+                id.clone(),
+                (Some(project_dir.to_path_buf()), Some("stored".to_string())),
+            )]),
+            hook_settings: settings().logs.archive_hook.clone(),
+        };
+        let command = |found: &DaemonLogConfig| found.hook.as_ref().unwrap().command.clone();
+
+        // Removed from its own project.
+        std::fs::write(
+            &config,
+            "namespace = \"proj\"\n[daemons.web]\nrun = \"echo\"\n",
+        )
+        .unwrap();
+        let found = configs(dir.path()).get(&id);
+        assert!(found.daemon.is_none() && found.unreadable.is_none());
+        assert_eq!(command(&found), "stored");
+
+        // Its own project can't be read.
+        std::fs::write(&config, "not toml [").unwrap();
+        let found = configs(dir.path()).get(&id);
+        assert!(found.daemon.is_none() && found.unreadable.is_some());
+        assert_eq!(command(&found), "stored");
+
+        // Its project was moved. The broken config above its old place doesn't
+        // matter.
+        let found = configs(&dir.path().join("gone")).get(&id);
+        assert!(found.unreadable.is_none());
+        assert_eq!(found.daemon.unwrap().line_retention, Some(5));
     }
 
     #[test]
