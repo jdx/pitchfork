@@ -108,6 +108,9 @@ struct PruneLimits {
     pages: i64,
     /// Size of the WAL file above which it is emptied before the next batch.
     wal_bytes: u64,
+    /// Size of the WAL file above which there is no next batch until it could
+    /// be emptied.
+    wal_max_bytes: u64,
     /// How long batches may follow each other before other writers get a turn.
     busy: Duration,
     /// How long that turn is. A writer that waits for the lock in SQLite's busy
@@ -125,6 +128,7 @@ impl Default for PruneLimits {
             bytes: 64 * 1024 * 1024,
             pages: 16_384,
             wal_bytes: 64 * 1024 * 1024,
+            wal_max_bytes: 128 * 1024 * 1024,
             busy: Duration::from_millis(250),
             pause: Duration::from_millis(125),
             reader_patience: Duration::from_secs(30),
@@ -232,13 +236,16 @@ fn begin_write(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
 /// without a pause and release it only for an instant.
 const LOCK_POLL: Duration = Duration::from_micros(50);
 
-/// Wait for [`LOCK_POLL`].
-fn poll_lock() {
-    // Windows sleeps for a millisecond or more, however short the time is.
-    if cfg!(windows) {
+/// Wait for [`LOCK_POLL`]. `tries` is how often this was called in a row.
+fn poll_lock(tries: i32) {
+    // Windows sleeps for about a millisecond, however short the time is. But it
+    // has to happen now and then: on a busy machine, the writer can be on the
+    // same core, and only waking up interrupts it before its time slice ends.
+    // For the same reason, this doesn't yield.
+    if cfg!(windows) && tries % 20 != 19 {
         let until = std::time::Instant::now() + LOCK_POLL;
         while std::time::Instant::now() < until {
-            std::thread::yield_now();
+            std::hint::spin_loop();
         }
     } else {
         std::thread::sleep(LOCK_POLL);
@@ -257,8 +264,8 @@ struct ArchiveHookError(String);
 /// [`Turns`] makes up for it by leaving them time to write.
 fn begin_delete(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     let give_up_at = std::time::Instant::now() + BUSY_TIMEOUT;
-    conn.busy_handler(Some(move |_| {
-        poll_lock();
+    conn.busy_handler(Some(move |tries| {
+        poll_lock(tries);
         std::time::Instant::now() < give_up_at
     }))?;
     let conn: &Connection = conn;
@@ -306,7 +313,7 @@ const CHECKPOINT_PATIENCE: Duration = Duration::from_secs(1);
 /// whether the WAL is now empty.
 fn try_checkpoint_truncate(conn: &mut Connection) -> Result<bool> {
     let give_up_at = std::time::Instant::now() + CHECKPOINT_PATIENCE;
-    loop {
+    for tries in 0.. {
         // Truncating holds the write lock while it copies the WAL, which takes
         // seconds if that is large. So copy most of it without the lock first.
         if checkpoint(conn, "PASSIVE")? {
@@ -314,17 +321,18 @@ fn try_checkpoint_truncate(conn: &mut Connection) -> Result<bool> {
             if checkpoint(conn, "TRUNCATE")? {
                 return Ok(true);
             }
-            // A reader is in the way. Waiting for it again would keep the
+            // If a reader is in the way, waiting for it again would keep the
             // writers out for just as long.
             if started.elapsed() >= CHECKPOINT_BUSY_TIMEOUT {
-                return Ok(false);
+                break;
             }
         }
         if std::time::Instant::now() >= give_up_at {
-            return Ok(false);
+            break;
         }
-        poll_lock();
+        poll_lock(tries);
     }
+    Ok(false)
 }
 
 /// Run one checkpoint, and return whether nothing was in its way.
@@ -332,8 +340,8 @@ fn checkpoint(conn: &mut Connection, mode: &str) -> Result<bool> {
     // SQLite's own handler soon looks only every 100 ms, and then almost never
     // finds the write lock free next to a daemon that writes all the time.
     let give_up_at = std::time::Instant::now() + CHECKPOINT_BUSY_TIMEOUT;
-    conn.busy_handler(Some(move |_| {
-        poll_lock();
+    conn.busy_handler(Some(move |tries| {
+        poll_lock(tries);
         std::time::Instant::now() < give_up_at
     }))?;
     let result = conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
@@ -357,9 +365,12 @@ fn checkpoint(conn: &mut Connection, mode: &str) -> Result<bool> {
 /// How much of an archive hook's error output to keep for the message.
 const HOOK_STDERR_BYTES: usize = 64 * 1024;
 
-/// Run an archive hook with `input` on its stdin. Fails unless it takes all of
-/// it and exits successfully.
-async fn run_archive_hook(mut command: tokio::process::Command, input: &[u8]) -> Result<()> {
+/// Run an archive hook with `entries` on its stdin, as JSON lines. Fails unless
+/// it takes all of them and exits successfully.
+async fn run_archive_hook(
+    mut command: tokio::process::Command,
+    entries: &[LogEntry],
+) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut child = command
@@ -372,7 +383,21 @@ async fn run_archive_hook(mut command: tokio::process::Command, input: &[u8]) ->
         .expect("piped stderr should be available");
 
     let write = async move {
-        stdin.write_all(input).await?;
+        let mut lines = Vec::new();
+        for entry in entries {
+            let line = serde_json::json!({
+                "id": entry.id,
+                "daemon_id": entry.daemon_id,
+                "timestamp": entry.timestamp.to_rfc3339(),
+                "message": entry.message,
+            });
+            writeln!(lines, "{line}")?;
+            if lines.len() >= 64 * 1024 {
+                stdin.write_all(&lines).await?;
+                lines.clear();
+            }
+        }
+        stdin.write_all(&lines).await?;
         // Without it, a hook that exited early could go unnoticed, and the
         // entries would be deleted without having been delivered.
         stdin.flush().await
@@ -574,10 +599,16 @@ impl SqliteLogStore {
     /// the WAL then grows with every batch. A long-running reader blocks this
     /// checkpoint too. Wait for it with the store unlocked, and give up in the
     /// end: what is left can be deleted later, but a full disk hurts right away.
+    ///
+    /// Below [`PruneLimits::wal_max_bytes`], this goes on without having emptied
+    /// it. On a busy machine, a daemon that writes all the time can prevent it
+    /// for long, although the WAL is copied and its file used again meanwhile.
     fn bound_wal(&self) -> Result<()> {
         let give_up_at = std::time::Instant::now() + self.prune_limits.reader_patience;
         while self.wal_len() > self.prune_limits.wal_bytes {
-            if try_checkpoint_truncate(&mut self.conn.lock().unwrap())? {
+            if try_checkpoint_truncate(&mut self.conn.lock().unwrap())?
+                || self.wal_len() <= self.prune_limits.wal_max_bytes
+            {
                 break;
             }
             if std::time::Instant::now() >= give_up_at {
@@ -785,21 +816,10 @@ impl SqliteLogStore {
                 .hide_console_window()
                 .close_inherited_fds();
 
-            let mut input = Vec::new();
-            for entry in chunk {
-                let line = serde_json::json!({
-                    "id": entry.id,
-                    "daemon_id": entry.daemon_id,
-                    "timestamp": entry.timestamp.to_rfc3339(),
-                    "message": entry.message,
-                });
-                writeln!(input, "{line}")?;
-            }
-
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let result = runtime.block_on(run_archive_hook(command.into(), &input));
+            let result = runtime.block_on(run_archive_hook(command.into(), chunk));
             // Dropping it would wait for a read that a process the hook left
             // behind can keep open, on Windows.
             runtime.shutdown_background();
@@ -2321,6 +2341,7 @@ mod tests {
             bytes: 256 * 1024,
             pages: 100,
             wal_bytes: 1024 * 1024,
+            wal_max_bytes: 1024 * 1024,
             busy: Duration::ZERO,
             pause: Duration::from_millis(1),
             reader_patience: Duration::ZERO,
@@ -2458,6 +2479,8 @@ mod tests {
         let id = DaemonId::try_new("test", "noisy").unwrap();
         let mut store = store_with_small_batches(&path, &id, 20_000);
         store.prune_limits.reader_patience = Duration::from_secs(30);
+        // Less than deleting everything writes, and more than the writer needs.
+        store.prune_limits.wal_max_bytes = 8 * 1024 * 1024;
         store.prune_limits.pause = Duration::from_millis(10);
 
         // `clear` waits for this reader before it can finish, so it is still
@@ -2918,12 +2941,17 @@ mod tests {
                 }
                 written
             });
+            let give_up_at = std::time::Instant::now() + Duration::from_secs(60);
             let mut times = 0;
-            while times < 5 {
-                let deleted = store.enforce_max_size(MAX, no_hooks, false).unwrap();
-                times += u32::from(deleted > 0);
+            let mut result = Ok(0);
+            while times < 5 && result.is_ok() && std::time::Instant::now() < give_up_at {
+                result = store.enforce_max_size(MAX, no_hooks, false);
+                times += u32::from(matches!(result, Ok(deleted) if deleted > 0));
             }
+            // Before anything can panic, as the scope waits for the writer.
             writing.store(false, Ordering::SeqCst);
+            result.unwrap();
+            assert_eq!(times, 5);
             writer.join().unwrap()
         });
         store.enforce_max_size(MAX, no_hooks, false).unwrap();
