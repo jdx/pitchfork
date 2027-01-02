@@ -681,7 +681,8 @@ impl Supervisor {
                     let running = log_task_started.elapsed();
                     if let Some(max) = max_log_size
                         && running >= LOG_MAINTENANCE_PATIENCE
-                        && LOG_STORE.disk_usage() > max
+                        // Opening the store imports legacy logs, which can take long.
+                        && once_cell::sync::Lazy::get(&LOG_STORE).is_some_and(|store| store.disk_usage() > max)
                     {
                         warn_log_size_limit_fails(
                             max,

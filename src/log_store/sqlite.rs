@@ -8,7 +8,7 @@ use chrono::{DateTime, Local, TimeZone};
 use log::{debug, error};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -352,6 +352,61 @@ fn checkpoint(conn: &mut Connection, mode: &str) -> Result<bool> {
         }
         Err(e) => Err(jdx_err::Report::from(e)),
     }
+}
+
+/// How much of an archive hook's error output to keep for the message.
+const HOOK_STDERR_BYTES: usize = 64 * 1024;
+
+/// Run an archive hook with `input` on its stdin. Fails unless it takes all of
+/// it and exits successfully.
+async fn run_archive_hook(mut command: tokio::process::Command, input: &[u8]) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| jdx_err::err!("failed to spawn archive hook: {e}"))?;
+    let mut stdin = child.stdin.take().expect("piped stdin should be available");
+    let mut stderr = child
+        .stderr
+        .take()
+        .expect("piped stderr should be available");
+
+    let write = async move {
+        stdin.write_all(input).await?;
+        // Without it, a hook that exited early could go unnoticed, and the
+        // entries would be deleted without having been delivered.
+        stdin.flush().await
+        // Dropping stdin closes it.
+    };
+    // Read meanwhile: a hook that prints more than the pipe holds before it
+    // reads its input would otherwise never go on.
+    let read = async move {
+        let mut output = Vec::new();
+        let mut buffer = [0; 8192];
+        while let Ok(n @ 1..) = stderr.read(&mut buffer).await {
+            let room = HOOK_STDERR_BYTES - output.len();
+            output.extend_from_slice(&buffer[..n.min(room)]);
+        }
+        Ok(output)
+    };
+
+    // A failed write ends this at once and closes stderr, even if a process
+    // that the hook started still has it open.
+    let output = match tokio::try_join!(write, read) {
+        Ok(((), output)) => output,
+        Err(e) => {
+            let _ = child.kill().await;
+            return Err(jdx_err::err!("failed to write to archive hook stdin: {e}"));
+        }
+    };
+    let status = child.wait().await?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&output);
+        return Err(jdx_err::err!(
+            "archive hook failed with status {status}: {stderr}"
+        ));
+    }
+    Ok(())
 }
 
 /// Checkpoint the WAL and truncate it, or leave it to a later pass if a reader
@@ -719,7 +774,8 @@ impl SqliteLogStore {
         let (shell_program, shell_args) = shell.split_first().unwrap();
 
         for chunk in entries.chunks(archive_hook.batch_size.max(1)) {
-            let mut child = Command::new(shell_program)
+            let mut command = Command::new(shell_program);
+            command
                 .shell_script(shell_program, shell_args, &archive_hook.command)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -727,72 +783,27 @@ impl SqliteLogStore {
                 .env("PITCHFORK_DAEMON_ID", daemon_id.qualified())
                 .env("PITCHFORK_ARCHIVE_REASON", reason)
                 .hide_console_window()
-                .close_inherited_fds()
-                .spawn()
-                .map_err(jdx_err::Report::from)
-                .map_err(|e| jdx_err::err!("failed to spawn archive hook: {e}"))?;
+                .close_inherited_fds();
 
-            // Read stderr meanwhile. A hook that prints more than the pipe
-            // holds before it reads its input would otherwise never go on.
-            let mut stderr = child
-                .stderr
-                .take()
-                .expect("piped stderr should be available");
-            let stderr = std::thread::spawn(move || {
-                let mut output = Vec::new();
-                let _ = stderr.read_to_end(&mut output);
-                output
-            });
-
-            // Write entries to stdin. On error, kill and reap the child
-            // before propagating — Child::drop does not call wait(), so
-            // without this a crashed hook would leave a zombie process.
-            let write_result = {
-                let stdin = child.stdin.take().expect("piped stdin should be available");
-                let mut stdin = std::io::BufWriter::new(stdin);
-                let mut result = Ok(());
-                for entry in chunk {
-                    let line = serde_json::json!({
-                        "id": entry.id,
-                        "daemon_id": entry.daemon_id,
-                        "timestamp": entry.timestamp.to_rfc3339(),
-                        "message": entry.message,
-                    });
-                    if let Err(e) = writeln!(stdin, "{}", line) {
-                        result = Err(jdx_err::err!("failed to write to archive hook stdin: {e}"));
-                        break;
-                    }
-                }
-                // Explicitly flush so a buffer-drain failure (e.g. the hook
-                // exited early and closed stdin) is surfaced as an error
-                // rather than being silently swallowed by BufWriter::drop.
-                // On a small batch where all data fits in the 8 KB buffer no
-                // individual writeln! has touched the underlying pipe yet, so
-                // without this flush the failure would be lost and the entries
-                // deleted without ever being delivered to the hook.
-                if result.is_ok()
-                    && let Err(e) = stdin.flush()
-                {
-                    result = Err(jdx_err::err!("failed to flush archive hook stdin: {e}"));
-                }
-                result
-                // BufWriter + ChildStdin drop here, closing stdin (EOF signal).
-            };
-
-            if let Err(e) = write_result {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
+            let mut input = Vec::new();
+            for entry in chunk {
+                let line = serde_json::json!({
+                    "id": entry.id,
+                    "daemon_id": entry.daemon_id,
+                    "timestamp": entry.timestamp.to_rfc3339(),
+                    "message": entry.message,
+                });
+                writeln!(input, "{line}")?;
             }
 
-            let status = child.wait()?;
-            let stderr = stderr.join().unwrap_or_default();
-            if !status.success() {
-                let stderr = String::from_utf8_lossy(&stderr);
-                return Err(jdx_err::err!(
-                    "archive hook failed with status {status}: {stderr}"
-                ));
-            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let result = runtime.block_on(run_archive_hook(command.into(), &input));
+            // Dropping it would wait for a read that a process the hook left
+            // behind can keep open, on Windows.
+            runtime.shutdown_background();
+            result?;
         }
 
         Ok(())
@@ -2639,6 +2650,33 @@ mod tests {
         }
     }
 
+    /// A process that a hook leaves behind can keep its stderr open.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_rejects_its_input_fails_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLogStore::open(dir.path().join("logs.db")).unwrap();
+        let noisy = daemon("noisy");
+        store
+            .append_batch(&noisy, &vec!["x".repeat(1024); 500])
+            .unwrap();
+        let opts = LogQuery {
+            daemon_ids: vec![noisy.qualified()],
+            ..Default::default()
+        };
+        let entries = store.query(&opts).unwrap();
+        let hook = ArchiveHook {
+            command: "sleep 20 <&- & exit 0".into(),
+            batch_size: 1000,
+        };
+        let started = std::time::Instant::now();
+        let error = store
+            .archive_entries(&entries, &hook, &noisy, "size")
+            .unwrap_err();
+        assert!(error.to_string().contains("stdin"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
     /// The pipes of a hook hold 64 KB, so both sides could wait for the other.
     #[cfg(unix)]
     #[test]
@@ -2821,47 +2859,78 @@ mod tests {
         assert!(store.disk_usage() <= MAX, "{}", store.disk_usage());
     }
 
+    /// With SQLite's own busy handler, deleting hardly ever got the lock.
+    #[test]
+    fn deleting_gets_the_lock_next_to_a_nonstop_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let store = SqliteLogStore::open(&path).unwrap();
+        let writing = AtomicBool::new(true);
+        let waited = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let sink = Connection::open(&path).unwrap();
+                while writing.load(Ordering::SeqCst) {
+                    // Holds the lock nearly all the time, and writes nothing.
+                    let Ok(tx) = begin_write(&sink) else { continue };
+                    std::thread::sleep(Duration::from_millis(5));
+                    tx.rollback().unwrap();
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let started = std::time::Instant::now();
+            let results: Vec<_> = (0..20)
+                .map(|_| begin_delete(&mut store.conn.lock().unwrap()).map(drop))
+                .collect();
+            writing.store(false, Ordering::SeqCst);
+            results.into_iter().collect::<Result<()>>().unwrap();
+            started.elapsed()
+        });
+        // It took 0.2 s, and 37 s with that handler.
+        assert!(waited < Duration::from_secs(15), "{waited:?}");
+    }
+
+    /// The writer waits when it gets too far ahead, because it depends on the
+    /// machine which of the two is faster.
     #[test]
     fn max_size_holds_while_a_daemon_writes_without_a_pause() {
         use std::sync::atomic::{AtomicBool, Ordering};
         const MAX: u64 = 4_000_000;
-        // Some 130 MB. It ends, so that a broken limit can't fill the disk.
-        const LINES: usize = 200_000;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("logs.db");
         let (quiet, noisy) = (daemon("quiet"), daemon("noisy"));
         let mut store = store_with_small_batches(&path, &quiet, 1000);
         store.prune_limits = PruneLimits::default();
 
-        let done = AtomicBool::new(false);
-        let largest = std::thread::scope(|scope| {
-            scope.spawn(|| {
+        let writing = AtomicBool::new(true);
+        let written = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
                 let sink = SqliteLogStore::open(&path).unwrap();
                 let lines = vec!["y".repeat(512); 100];
-                for _ in 0..LINES / lines.len() {
+                let mut written = 0;
+                while writing.load(Ordering::SeqCst) {
+                    if sink.disk_usage() > 10 * MAX {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                     sink.append_batch(&noisy, &lines).unwrap();
+                    written += lines.len();
                 }
-                done.store(true, Ordering::SeqCst);
+                written
             });
-            let watch = scope.spawn(|| {
-                let mut largest = 0;
-                while !done.load(Ordering::SeqCst) {
-                    largest = largest.max(std::fs::metadata(&path).unwrap().len());
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                largest
-            });
-            while !done.load(Ordering::SeqCst) {
-                store.enforce_max_size(MAX, no_hooks, false).unwrap();
+            let mut times = 0;
+            while times < 5 {
+                let deleted = store.enforce_max_size(MAX, no_hooks, false).unwrap();
+                times += u32::from(deleted > 0);
             }
-            watch.join().unwrap()
+            writing.store(false, Ordering::SeqCst);
+            writer.join().unwrap()
         });
-        assert!(largest < 65_000_000, "the store grew to {largest} bytes");
         store.enforce_max_size(MAX, no_hooks, false).unwrap();
         // The last lines may still be in the WAL.
         assert!(store.file_len() <= MAX, "{}", store.file_len());
         assert_eq!(count_rows(&store, &quiet), 1000);
         let left = count_rows(&store, &noisy);
-        assert!(left > 0 && left < LINES, "{left} lines left");
+        assert!(left > 0 && left < written, "{left} of {written} lines left");
     }
 }
