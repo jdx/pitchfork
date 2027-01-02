@@ -231,6 +231,14 @@ pub async fn build_run_options(
         // with the supervisor, which is where the command runs.
         if run_opts.mise == Some(true) {
             run_opts.mise_bin = project_mise_bin;
+            // Carry only the client's mise selector. Explicit daemon env wins.
+            if let Ok(selector) = std::env::var("MISE_ENV") {
+                run_opts
+                    .env
+                    .get_or_insert_with(Default::default)
+                    .entry("MISE_ENV".to_owned())
+                    .or_insert(selector);
+            }
         }
         if should_inject_default_ready_delay(&run_opts) {
             run_opts.ready_delay = Some(project_settings.general_ready_delay_secs()?);

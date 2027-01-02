@@ -260,7 +260,8 @@ pub(crate) fn companion_command(
     };
     let (program, args) = launch_command(words, Some(&mise.bin));
     let mut command = tokio::process::Command::new(program);
-    command.args(args);
+    // Discard the supervisor's selector before applying the daemon's env.
+    command.args(args).env_remove("MISE_ENV");
     #[cfg(unix)]
     if mise.identity != RunIdentity::Inherit {
         apply_identity_env(&mut command, &mise.identity);
@@ -1999,6 +2000,9 @@ impl Supervisor {
         // Before the runtime env, so a daemon's own `env` entries win.
         #[cfg(unix)]
         apply_identity_env(&mut cmd, &run_identity);
+        if mise_wrap.is_some() {
+            cmd.env_remove("MISE_ENV");
+        }
         apply_runtime_env(
             &mut cmd,
             id,

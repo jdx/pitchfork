@@ -48,3 +48,40 @@ EOF
   pitchfork stop api
   wait_for_file "$TEST_TEMP_DIR/on_stop"
 }
+
+@test "mise uses each start client's MISE_ENV unless the daemon sets it" {
+  skip_on_windows "the stand-in for mise is a shell script"
+  create_fake_mise
+  create_pitchfork_toml <<'EOF'
+[settings.general]
+mise = true
+
+[daemons.api]
+run = 'echo "${MISE_ENV-unset}:$CLIENT_ONLY" > api.out; echo ready; sleep 60'
+ready_output = "ready"
+
+[daemons.web]
+run = 'echo "${MISE_ENV-unset}" > web.out; echo ready; sleep 60'
+ready_output = "ready"
+
+[daemons.worker]
+run = 'echo "${MISE_ENV-unset}" > worker.out; echo ready; sleep 60'
+ready_output = "ready"
+
+[daemons.pinned]
+env = { MISE_ENV = "fixed" }
+run = 'echo "${MISE_ENV-unset}" > pinned.out; echo ready; sleep 60'
+ready_output = "ready"
+EOF
+
+  MISE_ENV=stale pitchfork supervisor start
+  MISE_ENV=agent CLIENT_ONLY=dummy pitchfork start api pinned
+  MISE_ENV=staging pitchfork start web
+  unset MISE_ENV
+  pitchfork start worker
+
+  assert_equal "$(cat api.out)" "agent:"
+  assert_equal "$(cat web.out)" staging
+  assert_equal "$(cat worker.out)" unset
+  assert_equal "$(cat pinned.out)" fixed
+}

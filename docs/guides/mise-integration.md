@@ -21,6 +21,11 @@ If you configure `general.shell` (or `general.windows_shell` on Windows), that
 shell is used inside `mise x --`.
 Shell expansion, pipes, and compound commands retain their normal behavior.
 
+Use `MISE_ENV=agent pitchfork start api` to load `mise.agent.toml` for this
+daemon. Each start uses the caller's `MISE_ENV`, even if the supervisor started
+with a different value. Leave it unset to use mise's default environment.
+An explicit `env.MISE_ENV` in the daemon configuration takes precedence.
+
 The daemon's `ready_cmd`, `health_cmd` and [hooks](/guides/lifecycle-hooks) run
 through `mise x --` too, so they find the same tools and environment:
 
