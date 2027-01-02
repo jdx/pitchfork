@@ -214,13 +214,13 @@ impl DaemonLogConfigs {
         let (project_dir, stored) = self.records.get(id).cloned().unwrap_or_default();
         // A directory that is gone says nothing: the project may have moved, and
         // `all` has it then.
-        let own_is_project = project_dir
-            .as_deref()
-            .is_some_and(|dir| !crate::extra_configs::path_is_gone(dir));
+        let exists = |dir: &PathBuf| !crate::extra_configs::path_is_gone(dir);
+        let project_dir = project_dir.filter(exists);
+        let own_is_project = project_dir.is_some();
         // Logs can outlive the record of their daemon.
         let project_dir = project_dir.or_else(|| {
             let namespace = self.namespaces.get(id.namespace())?;
-            Some(namespace.dir.clone())
+            Some(namespace.dir.clone()).filter(exists)
         });
         let (own, unreadable) = match project_dir.map(|dir| PitchforkToml::all_merged_from(&dir)) {
             Some(Ok(own)) => (Some(own), None),
@@ -2004,9 +2004,10 @@ mod tests {
         assert!(found.daemon.is_none() && found.unreadable.is_some());
         assert_eq!(command(&found), "stored");
 
-        // Its project was moved.
-        std::fs::remove_file(&config).unwrap();
+        // Its project was moved. The broken config above its old place doesn't
+        // matter.
         let found = configs(&dir.path().join("gone")).get(&id);
+        assert!(found.unreadable.is_none());
         assert_eq!(found.daemon.unwrap().line_retention, Some(5));
     }
 
