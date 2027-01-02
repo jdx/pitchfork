@@ -421,20 +421,37 @@ impl SqliteLogStore {
     /// Delete the rows whose IDs `select_ids` returns, in transactions of at
     /// most [`PruneLimits::rows`] rows. Each one is committed on its own, so
     /// after an error or a crash the next call continues with what is left.
+    ///
+    /// `in_each` runs in every one of these transactions, also when there was
+    /// nothing to delete.
     fn delete_in_batches(
         &self,
         select_ids: &str,
         query_params: &[&dyn rusqlite::ToSql],
+        turns: &mut Turns,
+        in_each: impl Fn(&Connection) -> rusqlite::Result<()>,
     ) -> Result<u64> {
         let rows = self.prune_limits.rows;
         let sql = format!("DELETE FROM log_entries WHERE id IN ({select_ids} LIMIT {rows})");
         let mut total = 0u64;
-        let mut turns = Turns::new(self.prune_limits);
         loop {
+            // Only wait for other processes if there is something to delete.
+            if self.wal_len() > self.prune_limits.wal_bytes
+                && self
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .prepare(&format!("{select_ids} LIMIT 1"))?
+                    .exists(query_params)?
+            {
+                self.bound_wal()?;
+            }
+            turns.give_way();
             let deleted = {
                 let conn = self.conn.lock().unwrap();
                 let tx = begin_write(&conn)?;
                 let deleted = tx.execute(&sql, query_params)?;
+                in_each(&tx)?;
                 tx.commit()?;
                 deleted
             };
@@ -442,8 +459,6 @@ impl SqliteLogStore {
             if deleted < rows {
                 return Ok(total);
             }
-            self.bound_wal()?;
-            turns.give_way();
         }
     }
 
@@ -645,12 +660,7 @@ impl SqliteLogStore {
         const SQLITE_MAX_VARS: usize = 999;
 
         let mut total = 0u64;
-        let mut turns = Turns::new(self.prune_limits);
         for chunk in ids.chunks(SQLITE_MAX_VARS) {
-            // `batch_size` of an archive hook has no upper limit, so let other
-            // writers in here as well.
-            turns.give_way();
-
             let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
             let sql = format!(
                 "DELETE FROM log_entries WHERE id IN ({})",
@@ -671,8 +681,8 @@ impl SqliteLogStore {
     /// another process can delete some, between two batches.
     ///
     /// When an archive hook is configured, entries are fetched in batches of
-    /// `batch_size`, the hook is invoked *without* holding the SQLite mutex
-    /// (so concurrent log appends are not blocked), and then deleted by ID.
+    /// `batch_size`, but at most [`PruneLimits::rows`], the hook is invoked
+    /// *without* holding the SQLite mutex (so concurrent log appends are not blocked), and then deleted by ID.
     /// Row-read errors are propagated rather than silently dropped.
     fn prune(
         &self,
@@ -689,13 +699,19 @@ impl SqliteLogStore {
             "FROM log_entries WHERE daemon_id = ?1 AND {condition} ORDER BY timestamp ASC, id ASC"
         );
 
+        let mut turns = Turns::new(self.prune_limits);
         let Some(hook) = archive_hook.filter(|h| h.is_enabled()) else {
-            return self.delete_in_batches(&format!("SELECT id {filter}"), &query_params);
+            return self.delete_in_batches(
+                &format!("SELECT id {filter}"),
+                &query_params,
+                &mut turns,
+                |_| Ok(()),
+            );
         };
 
         let sql = format!(
             "SELECT id, daemon_id, timestamp, message, level, msg, logger, fields_json {filter} LIMIT {}",
-            hook.batch_size
+            hook.batch_size.min(self.prune_limits.rows)
         );
         let mut total_deleted = 0u64;
         loop {
@@ -713,9 +729,8 @@ impl SqliteLogStore {
 
             // Before the hook runs rather than after it, so that stopping here
             // never leaves archived entries behind to be archived again.
-            if total_deleted > 0 {
-                self.bound_wal()?;
-            }
+            self.bound_wal()?;
+            turns.give_way();
 
             let batch_ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
 
@@ -1351,22 +1366,25 @@ impl LogStore for SqliteLogStore {
             [],
             |row| row.get(0),
         )?;
+        let mut turns = Turns::new(self.prune_limits);
         for id in daemon_ids {
             let qualified = id.qualified();
-            let deleted = self.delete_in_batches(
+            self.delete_in_batches(
                 "SELECT id FROM log_entries WHERE daemon_id = ?1 AND id <= ?2 ORDER BY id",
                 params![qualified, newest_id],
-            );
-            // Viewers reload when this changes, so it comes after the rows are
-            // gone. It changes after a failure too, since some of them are.
-            let notified = self.conn.lock().unwrap().execute(
-                "INSERT INTO log_clear_generations (daemon_id, generation)
-                 VALUES (?1, 1)
-                 ON CONFLICT(daemon_id) DO UPDATE SET generation = generation + 1",
-                params![qualified],
-            );
-            deleted?;
-            notified?;
+                &mut turns,
+                // Viewers reload when this changes. It changes with every batch,
+                // so they never show deleted lines, even if this is killed.
+                |tx| {
+                    tx.execute(
+                        "INSERT INTO log_clear_generations (daemon_id, generation)
+                         VALUES (?1, 1)
+                         ON CONFLICT(daemon_id) DO UPDATE SET generation = generation + 1",
+                        params![qualified],
+                    )?;
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }
@@ -1998,12 +2016,16 @@ mod tests {
         assert!(left > 0 && left < 20_000, "{left} rows left");
         assert!(store.wal_len() < 8 * 1024 * 1024);
         // Viewers have to notice that part of the log is gone.
-        assert_eq!(store.last_clear_generation(&id).unwrap(), Some(1));
+        let generation = store.last_clear_generation(&id).unwrap();
+        assert!(generation.is_some());
+        // Nothing is left to delete here, so the reader is no reason to fail.
+        let other = DaemonId::try_new("test", "other").unwrap();
+        store.clear(&[other]).unwrap();
 
         reader.execute_batch("COMMIT").unwrap();
         store.clear(std::slice::from_ref(&id)).unwrap();
         assert_eq!(count_rows(&store, &id), 0);
-        assert_eq!(store.last_clear_generation(&id).unwrap(), Some(2));
+        assert!(store.last_clear_generation(&id).unwrap() > generation);
     }
 
     #[test]
@@ -2015,27 +2037,41 @@ mod tests {
         let mut store = store_with_small_batches(&path, &id, 20_000);
         store.prune_limits.reader_patience = Duration::from_secs(30);
 
-        let done = AtomicBool::new(false);
-        let written = std::thread::scope(|scope| {
+        store.prune_limits.pause = Duration::from_millis(10);
+
+        let cleared = AtomicBool::new(false);
+        let kept = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 let sink = SqliteLogStore::open(&path).unwrap();
-                let mut written = 0;
-                while !done.load(Ordering::SeqCst) {
-                    sink.append_batch(&id, &vec!["new".into(); 20]).unwrap();
-                    written += 20;
+                let mut kept = 0;
+                while kept == 0 || !cleared.load(Ordering::SeqCst) {
+                    // Once the first line is gone, `clear` has settled what it
+                    // deletes, so it has to keep what is written from then on.
+                    let started = !sink
+                        .conn
+                        .lock()
+                        .unwrap()
+                        .prepare("SELECT 1 FROM log_entries WHERE id = 1")
+                        .unwrap()
+                        .exists([])
+                        .unwrap();
+                    let line = if started { "after" } else { "before" };
+                    sink.append_batch(&id, &vec![line.into(); 20]).unwrap();
+                    kept += if started { 20 } else { 0 };
                 }
-                written
+                kept
             });
             let result = store.clear(std::slice::from_ref(&id));
-            done.store(true, Ordering::SeqCst);
-            let written = writer.join().unwrap();
+            cleared.store(true, Ordering::SeqCst);
             result.unwrap();
-            written
+            writer.join().unwrap()
         });
 
         let left = store.tail(&id, None).unwrap();
-        assert!(left.iter().all(|e| e.message == "new"));
-        assert!(left.len() <= written);
+        let count = |line: &str| left.iter().filter(|e| e.message == line).count();
+        assert_eq!(count("after"), kept);
+        // Lines from just before the cutoff can be on either side of it.
+        assert_eq!(count("after") + count("before"), left.len());
     }
 
     #[test]
