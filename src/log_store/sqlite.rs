@@ -2057,7 +2057,6 @@ mod tests {
         let id = DaemonId::try_new("test", "noisy").unwrap();
         let mut store = store_with_small_batches(&path, &id, 20_000);
         store.prune_limits.reader_patience = Duration::from_secs(30);
-
         store.prune_limits.pause = Duration::from_millis(10);
 
         // `clear` waits for this reader before it can finish, so it is still
@@ -2073,27 +2072,30 @@ mod tests {
                 let (path, cleared, id) = (&path, &cleared, &id);
                 move || {
                     let sink = SqliteLogStore::open(path).unwrap();
-                    let mut kept = 0;
-                    while kept == 0 || !cleared.load(Ordering::SeqCst) {
-                        // Once the first line is gone, `clear` has settled what it
-                        // deletes, so it has to keep what is written from then on.
-                        let started = !sink
-                            .conn
-                            .lock()
-                            .unwrap()
-                            .prepare("SELECT 1 FROM log_entries WHERE id = 1")
-                            .unwrap()
-                            .exists([])
-                            .unwrap();
-                        let line = if started { "after" } else { "before" };
-                        sink.append_batch(id, &vec![line.into(); 20]).unwrap();
-                        if started {
-                            if kept == 0 {
-                                assert!(!cleared.load(Ordering::SeqCst));
-                                reader.execute_batch("COMMIT").unwrap();
-                            }
-                            kept += 20;
+                    // Once the first line is gone, `clear` has settled what it
+                    // deletes, so it has to keep what is written from then on.
+                    while sink
+                        .conn
+                        .lock()
+                        .unwrap()
+                        .prepare("SELECT 1 FROM log_entries WHERE id = 1")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                    {
+                        if cleared.load(Ordering::SeqCst) {
+                            return 0;
                         }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let lines = vec!["new".to_string(); 20];
+                    sink.append_batch(id, &lines).unwrap();
+                    assert!(!cleared.load(Ordering::SeqCst));
+                    reader.execute_batch("COMMIT").unwrap();
+                    let mut kept = lines.len();
+                    while !cleared.load(Ordering::SeqCst) {
+                        sink.append_batch(id, &lines).unwrap();
+                        kept += lines.len();
                     }
                     kept
                 }
@@ -2105,10 +2107,8 @@ mod tests {
         });
 
         let left = store.tail(&id, None).unwrap();
-        let count = |line: &str| left.iter().filter(|e| e.message == line).count();
-        assert_eq!(count("after"), kept);
-        // Lines from just before the cutoff can be on either side of it.
-        assert_eq!(count("after") + count("before"), left.len());
+        assert!(left.iter().all(|e| e.message == "new"));
+        assert_eq!(left.len(), kept);
     }
 
     #[test]
