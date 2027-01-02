@@ -362,33 +362,49 @@ async fn proxy_hosts_for(
 /// The HTTP(S) `url` each running daemon declares, with the ports it got.
 ///
 /// Read from the project the daemon was started from, which the supervisor may
-/// not know otherwise. A daemon from `pitchfork run` has no such project.
+/// not know otherwise. A daemon from `pitchfork run` has no such project. One
+/// with a proxy URL is left out, because that wins.
 async fn declared_urls_for(
     entries: &[DaemonListEntry],
+    hosts: &std::collections::HashMap<crate::daemon_id::DaemonId, String>,
+    settings: &crate::settings::Settings,
 ) -> std::collections::HashMap<crate::daemon_id::DaemonId, String> {
-    let running: Vec<_> = entries
-        .iter()
-        .filter(|e| e.daemon.status.is_running())
-        .filter_map(|e| {
-            let project = e.daemon.watch_base_dir.clone()?;
-            Some((e.id.clone(), project, actual_ports(&e.daemon)))
-        })
-        .collect();
-    if running.is_empty() {
+    // By project, so that each one's configuration is loaded once per request.
+    let mut projects = std::collections::HashMap::<_, Vec<_>>::new();
+    for e in entries {
+        let proxied = || {
+            let host = hosts.get(&e.id).map(String::as_str);
+            crate::proxy::build_proxy_url(host, settings).is_some()
+        };
+        if let Some(project) = &e.daemon.watch_base_dir
+            && e.daemon.status.is_running()
+            && !proxied()
+        {
+            let daemon = (e.id.clone(), actual_ports(&e.daemon));
+            projects.entry(project.clone()).or_default().push(daemon);
+        }
+    }
+    if projects.is_empty() {
         return std::collections::HashMap::new();
     }
     // Configuration files are read here, so not on the thread serving the request.
     tokio::task::spawn_blocking(move || {
         let global_slugs = crate::pitchfork_toml::PitchforkToml::read_global_slugs();
-        running
-            .into_iter()
-            .filter_map(|(id, project, ports)| {
-                let pt = crate::pitchfork_toml::PitchforkToml::all_merged_from(&project).ok()?;
-                let config = pt.daemons.get(&id)?;
-                let url = crate::template::declared_http_url(&id, config, &ports, &global_slugs)?;
-                Some((id, url))
-            })
-            .collect()
+        let mut urls = std::collections::HashMap::new();
+        for (project, daemons) in projects {
+            let Ok(pt) = crate::pitchfork_toml::PitchforkToml::all_merged_from(&project) else {
+                continue;
+            };
+            for (id, ports) in daemons {
+                if let Some(config) = pt.daemons.get(&id)
+                    && let Some(url) =
+                        crate::template::declared_http_url(&id, config, &ports, &global_slugs)
+                {
+                    urls.insert(id, url);
+                }
+            }
+        }
+        urls
     })
     .await
     .unwrap_or_default()
@@ -420,8 +436,8 @@ async fn build_daemon_entries() -> crate::Result<Vec<ApiDaemonEntry>> {
     };
 
     let hosts = proxy_hosts_for(entries.iter().map(|e| e.id.clone()).collect()).await;
-    let declared_urls = declared_urls_for(&entries).await;
     let settings = crate::settings::settings();
+    let declared_urls = declared_urls_for(&entries, &hosts, &settings).await;
 
     Ok(entries
         .iter()
@@ -460,8 +476,8 @@ pub async fn show(Path(id): Path<String>) -> Result<Json<ApiDaemonEntry>, axum::
     };
 
     let hosts = proxy_hosts_for(vec![entry.id.clone()]).await;
-    let declared_urls = declared_urls_for(std::slice::from_ref(&entry)).await;
     let settings = crate::settings::settings();
+    let declared_urls = declared_urls_for(std::slice::from_ref(&entry), &hosts, &settings).await;
 
     Ok(Json(entry_to_api(
         &entry,
@@ -705,7 +721,9 @@ mod tests {
         entry.daemon.watch_base_dir = Some(dir.path().to_path_buf());
         entry.daemon.resolved_port = vec![8790];
         let url = |entry: DaemonListEntry| async move {
-            declared_urls_for(&[entry]).await.into_values().next()
+            let settings = crate::settings::settings();
+            let urls = declared_urls_for(&[entry], &HashMap::new(), &settings).await;
+            urls.into_values().next()
         };
         assert_eq!(
             url(entry.clone()).await.as_deref(),

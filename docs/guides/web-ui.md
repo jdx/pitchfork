@@ -258,11 +258,16 @@ url = "http://127.0.0.1:{{ port }}/"
 
 <code v-pre>{{ port }}</code> is the port that the daemon got, also after a bump.
 The button is there only while the daemon runs, and only for `http` and `https`
-addresses. A username and password in `url` are left out.
+addresses. A username and password in `url` are left out, but everyone who can open
+the dashboard sees the rest of the address, such as a token in its query.
 
 Your browser opens the address, so `127.0.0.1` and `localhost` mean the machine that
 the browser runs on. If you use the dashboard from another machine, declare an
 address that it can reach, such as <code v-pre>http://devbox.example.com:{{ port }}/</code>.
+
+The supervisor reads `url` from the daemon's project. It doesn't see a file that is only
+named in `PITCHFORK_CONFIG` for one command; attach it with
+[`pitchfork config add`](/guides/external-configs) instead.
 
 ### Projects and stacks
 
