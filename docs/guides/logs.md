@@ -304,7 +304,7 @@ There is no limit by default. Sizes need a unit, and the smallest limit is `"1MB
 The supervisor checks the size at every [`general.interval`](/cli/configuration#general-interval), 10 seconds by default. Above the limit, it deletes entries until the store is about 10% below it:
 
 - **The largest logs are cut first.** They are cut down to a common size, oldest entries first. Smaller logs aren't touched, so a noisy daemon doesn't push out the logs of the others. Sizes are estimates, based on the number of entries and a sample of them.
-- **Space goes back to the filesystem** as far as the file is larger than the limit. Free space below the limit stays in the file for new entries. To shrink a store created by an old version of pitchfork, the supervisor [rewrites it once](#clear-logs).
+- **Space goes back to the filesystem** as far as the file is larger than the limit. Free space below the limit stays in the file for new entries. Giving back several gigabytes can take minutes. New entries use the free space meanwhile. To shrink a store created by an old version of pitchfork, the supervisor [rewrites it once](#clear-logs).
 
 ::: warning This is not a hard limit
 A daemon can write more than the limit allows between two checks. For example, one that logs 40 MB per second can add 400 MB in 10 seconds. SQLite's write-ahead log, `logs.db-wal`, comes on top. It usually takes a few MB, but can get as large as what was written since the last check when several daemons log heavily. Leave enough disk space free for both, or set a shorter `general.interval`.

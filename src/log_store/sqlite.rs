@@ -92,6 +92,9 @@ pub struct SqliteLogStore {
     prune_limits: PruneLimits,
 }
 
+/// Size of the WAL file above which it should shrink.
+const WAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How much one transaction may delete, and how large the WAL may get.
 ///
 /// SQLite can only empty the WAL between transactions, so a single `DELETE` of
@@ -127,7 +130,7 @@ impl Default for PruneLimits {
             rows: 50_000,
             bytes: 64 * 1024 * 1024,
             pages: 16_384,
-            wal_bytes: 64 * 1024 * 1024,
+            wal_bytes: WAL_BYTES,
             wal_max_bytes: 128 * 1024 * 1024,
             busy: Duration::from_millis(250),
             pause: Duration::from_millis(125),
@@ -305,34 +308,30 @@ impl Turns {
     }
 }
 
-/// About how long a checkpoint between two batches waits for other
-/// connections. It can hold the write lock meanwhile, so this is also how long
-/// it may keep a log sink waiting.
-const CHECKPOINT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long one step of giving pages back should take. SQLite searches its list
+/// of free pages for each of them, so that takes longer the more are free, and
+/// nobody can write meanwhile.
+const SHRINK_STEP: Duration = Duration::from_millis(250);
+
+/// How long other connections get to empty the WAL before this looks again.
+const CHECKPOINT_PAUSE: Duration = Duration::from_millis(250);
 
 /// How long to keep trying while other connections are checkpointing. Every
 /// write does that once the WAL has some size, so with several busy daemons
 /// one of them nearly always is. SQLite reports this without waiting.
 const CHECKPOINT_PATIENCE: Duration = Duration::from_secs(1);
 
-/// Checkpoint the WAL and truncate it, without blocking writers for longer than
-/// about [`CHECKPOINT_BUSY_TIMEOUT`] when readers are in the way. Returns
-/// whether the WAL is now empty.
+/// Checkpoint the WAL and truncate it, without blocking writers for long.
+/// Returns whether the WAL is now empty.
 fn try_checkpoint_truncate(conn: &mut Connection) -> Result<bool> {
     let give_up_at = std::time::Instant::now() + CHECKPOINT_PATIENCE;
+    let mut copied = false;
     for tries in 0.. {
         // Truncating holds the write lock while it copies the WAL, which takes
         // seconds if that is large. So copy most of it without the lock first.
-        if checkpoint(conn, "PASSIVE")? {
-            let started = std::time::Instant::now();
-            if checkpoint(conn, "TRUNCATE")? {
-                return Ok(true);
-            }
-            // If a reader is in the way, waiting for it again would keep the
-            // writers out for just as long.
-            if started.elapsed() >= CHECKPOINT_BUSY_TIMEOUT {
-                break;
-            }
+        copied = copied || checkpoint(conn, "PASSIVE")?;
+        if copied && checkpoint(conn, "TRUNCATE")? {
+            return Ok(true);
         }
         if std::time::Instant::now() >= give_up_at {
             break;
@@ -344,13 +343,10 @@ fn try_checkpoint_truncate(conn: &mut Connection) -> Result<bool> {
 
 /// Run one checkpoint, and return whether nothing was in its way.
 fn checkpoint(conn: &mut Connection, mode: &str) -> Result<bool> {
-    // SQLite's own handler soon looks only every 100 ms, and then almost never
-    // finds the write lock free next to a daemon that writes all the time.
-    let give_up_at = std::time::Instant::now() + CHECKPOINT_BUSY_TIMEOUT;
-    conn.busy_handler(Some(move |tries| {
-        poll_lock(tries);
-        std::time::Instant::now() < give_up_at
-    }))?;
+    // It must not wait. While `TRUNCATE` waits for the write lock, no other
+    // connection can checkpoint, so the WAL grows as fast as the daemons write.
+    // And while it waits for readers, no daemon can write.
+    conn.busy_timeout(Duration::ZERO)?;
     let result = conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
         r.get::<_, i64>(0)
     });
@@ -524,6 +520,10 @@ impl SqliteLogStore {
         enable_wal(&conn);
 
         conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        // Once the WAL is copied, the next write starts it over, and then cuts
+        // its file down to this. So it also shrinks next to daemons that write
+        // all the time, where no other connection gets to truncate it.
+        conn.pragma_update(None, "journal_size_limit", WAL_BYTES as i64)?;
         // Windows can't shrink a file while any process has it mapped, and the
         // log sinks of all running daemons would.
         if cfg!(unix) {
@@ -608,14 +608,18 @@ impl SqliteLogStore {
     /// end: what is left can be deleted later, but a full disk hurts right away.
     ///
     /// Below [`PruneLimits::wal_max_bytes`], this goes on without having emptied
-    /// it. On a busy machine, a daemon that writes all the time can prevent it
-    /// for long, although the WAL is copied and its file used again meanwhile.
+    /// it. Next to a daemon that writes all the time, the checkpoint may hardly
+    /// ever find the write lock free. But then the daemon's own checkpoints keep
+    /// the WAL small, see `journal_size_limit` in [`Self::open`].
     fn bound_wal(&self) -> Result<()> {
         let give_up_at = std::time::Instant::now() + self.prune_limits.reader_patience;
         while self.wal_len() > self.prune_limits.wal_bytes {
-            if try_checkpoint_truncate(&mut self.conn.lock().unwrap())?
-                || self.wal_len() <= self.prune_limits.wal_max_bytes
-            {
+            if try_checkpoint_truncate(&mut self.conn.lock().unwrap())? {
+                break;
+            }
+            // The daemons may empty it meanwhile.
+            std::thread::sleep(CHECKPOINT_PAUSE);
+            if self.wal_len() <= self.prune_limits.wal_max_bytes {
                 break;
             }
             if std::time::Instant::now() >= give_up_at {
@@ -624,7 +628,6 @@ impl SqliteLogStore {
                      stopped early to avoid filling the disk, the remaining entries can be deleted later"
                 ));
             }
-            std::thread::sleep(CHECKPOINT_BUSY_TIMEOUT);
         }
         Ok(())
     }
@@ -714,13 +717,15 @@ impl SqliteLogStore {
             drop(conn);
             let mut left = before.min(over);
             let mut turns = Turns::new(self.prune_limits);
+            let mut step = (self.prune_limits.pages / 16).max(1);
             while left > 0 && (max_bytes == 0 || self.space()?.used() <= max_bytes) {
-                let pages = left.min(self.prune_limits.pages);
+                let pages = left.min(step);
                 self.bound_wal()?;
                 turns.give_way();
                 {
                     let mut conn = self.conn.lock().unwrap();
                     let tx = begin_delete(&mut conn)?;
+                    let started = std::time::Instant::now();
                     {
                         // Each step frees one page, so the statement has to be
                         // run to completion rather than just executed once.
@@ -730,6 +735,11 @@ impl SqliteLogStore {
                         while rows.next()?.is_some() {}
                     }
                     tx.commit()?;
+                    if started.elapsed() > SHRINK_STEP {
+                        step = (step / 2).max(1);
+                    } else if started.elapsed() < SHRINK_STEP / 2 {
+                        step = (step * 2).min(self.prune_limits.pages);
+                    }
                 }
                 left -= pages;
             }
@@ -2486,8 +2496,11 @@ mod tests {
         let id = DaemonId::try_new("test", "noisy").unwrap();
         let mut store = store_with_small_batches(&path, &id, 20_000);
         store.prune_limits.reader_patience = Duration::from_secs(30);
-        // Less than deleting everything writes, and more than the writer needs.
-        store.prune_limits.wal_max_bytes = 8 * 1024 * 1024;
+        // Less than deleting everything writes, and more than the writer leaves
+        // in the WAL, which is about 4 MB.
+        const WAL_LIMIT: u64 = 8 * 1024 * 1024;
+        store.prune_limits.wal_bytes = WAL_LIMIT;
+        store.prune_limits.wal_max_bytes = WAL_LIMIT;
         store.prune_limits.pause = Duration::from_millis(10);
 
         // `clear` waits for this reader before it can finish, so it is still
@@ -2503,6 +2516,11 @@ mod tests {
                 let (path, cleared, id) = (&path, &cleared, &id);
                 move || {
                     let sink = SqliteLogStore::open(path).unwrap();
+                    let limit = WAL_LIMIT as i64;
+                    let conn = sink.conn.lock().unwrap();
+                    conn.pragma_update(None, "journal_size_limit", limit)
+                        .unwrap();
+                    drop(conn);
                     // Once the first line is gone, `clear` has settled what it
                     // deletes, so it has to keep what is written from then on.
                     while sink

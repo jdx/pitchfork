@@ -163,8 +163,8 @@ fn daemon_archive_hook(
     })
 }
 
-/// How long log maintenance may run before it counts as stuck, if the log
-/// store is over its size limit meanwhile.
+/// How long log maintenance may run without the log store getting smaller
+/// before it counts as stuck, if the store is over its size limit.
 const LOG_MAINTENANCE_PATIENCE: Duration = Duration::from_secs(60);
 
 /// How often to repeat the warning that the log store can't be kept below its
@@ -647,6 +647,8 @@ impl Supervisor {
             let mut retention_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut first_retention_pass = true;
             let mut log_task_started = Instant::now();
+            let mut smallest_log_size = u64::MAX;
+            let mut last_log_shrink = Instant::now();
             loop {
                 interval.tick().await;
                 if SUPERVISOR.last_refreshed_at.lock().await.elapsed() > interval_duration()
@@ -679,10 +681,17 @@ impl Supervisor {
                 let max_log_size = settings().logs_max_size();
                 if retention_task.as_ref().is_some_and(|h| !h.is_finished()) {
                     let running = log_task_started.elapsed();
+                    // Opening the store imports legacy logs, which can take long.
+                    let size = once_cell::sync::Lazy::get(&LOG_STORE)
+                        .map_or(0, |store| store.disk_usage());
+                    // Giving back gigabytes takes minutes, and is no problem.
+                    if size < smallest_log_size {
+                        smallest_log_size = size;
+                        last_log_shrink = Instant::now();
+                    }
                     if let Some(max) = max_log_size
-                        && running >= LOG_MAINTENANCE_PATIENCE
-                        // Opening the store imports legacy logs, which can take long.
-                        && once_cell::sync::Lazy::get(&LOG_STORE).is_some_and(|store| store.disk_usage() > max)
+                        && size > max
+                        && last_log_shrink.elapsed() >= LOG_MAINTENANCE_PATIENCE
                     {
                         warn_log_size_limit_fails(
                             max,
@@ -707,6 +716,8 @@ impl Supervisor {
                     last_retention_check = tokio::time::Instant::now();
                 }
                 log_task_started = Instant::now();
+                smallest_log_size = u64::MAX;
+                last_log_shrink = Instant::now();
                 retention_task = Some(tokio::spawn(async move {
                     if apply_retention {
                         match SUPERVISOR.apply_log_retention(reclaim).await {
