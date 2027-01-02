@@ -172,6 +172,12 @@ commit subjects are not checked because pull requests are squash-merged. CI
 mechanically checks the allowed type, syntax, and lowercase- or acronym-leading description;
 imperative mood remains a review rule.
 
+## CI on main
+
+A push to `main` skips the tests when its pull request already passed them on exactly the same tree. The summary of the job `reuse` links that run. The jobs that save caches for pull requests still run, without the tests. See `reuse-pr-ci` in [jdx/workflows](https://github.com/jdx/workflows#reuse-pr-ci).
+
+To test `main` in full anyway, such as after a compiler release, choose **Re-run all jobs** on its run. Releases always test their own commit in full.
+
 ## Releases
 
 A release is made from one commit of `main` on a branch of its own. Later merges go into the next one.

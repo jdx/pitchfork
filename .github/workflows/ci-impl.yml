@@ -7,6 +7,12 @@ on:
         description: Use maintainer runners and caches (maintainer) or GitHub-hosted CI (hosted)
         required: true
         type: string
+      reuse:
+        description: >-
+          Pull request run that already tested this tree. Only the jobs that save
+          caches run then. Empty runs everything. Never set it for a release
+        type: string
+        default: ""
       ref:
         description: Commit to test, instead of the one that the run is for
         type: string
@@ -26,6 +32,8 @@ jobs:
       contents: read
     runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=pitchfork-build' }}
     timeout-minutes: 20
+    env:
+      REUSE: ${{ inputs.reuse }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,7 +66,9 @@ jobs:
           ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
       - run: mise run render
+        if: &full ${{ !inputs.reuse }}
       - name: assert render produces no diff
+        if: *full
         run: |
           if [ -n "$(git status --porcelain)" ]; then
             echo "::error::'mise run render' produced changes. Run it locally and commit."
@@ -66,11 +76,14 @@ jobs:
             git diff HEAD
             exit 1
           fi
-      - run: cargo nextest run
+      # A reused run only compiles the tests, for the cache volume.
+      - run: cargo nextest run ${REUSE:+--no-run}
       # nextest leaves out the examples in documentation.
       - run: cargo test --doc --package pitchfork-client
+        if: *full
       - run: cargo build --package pitchfork-client --example reserve
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: *full
         with:
           name: pitchfork-debug
           path: |
@@ -85,7 +98,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tranche: [0, 1]
+        # One of them stays to save the tools on the cache volume.
+        tranche: ${{ fromJSON(inputs.reuse && '[0]' || '[0, 1]') }}
     runs-on: ${{ inputs.runner-policy != 'maintainer' && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
     timeout-minutes: 15
     steps:
@@ -104,11 +118,14 @@ jobs:
           min_version: 2026.12.23
           cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: &run-bats ${{ !inputs.reuse }}
         with:
           name: pitchfork-debug
           path: target/debug
       - run: chmod +x target/debug/pitchfork
+        if: *run-bats
       - run: mise run test:bats
+        if: *run-bats
         env:
           TRANCHE: ${{ matrix.tranche }}
           TRANCHE_COUNT: 2
@@ -117,6 +134,7 @@ jobs:
   # launchd below, and has two accounts share it. On GitHub's own runners, which
   # are thrown away afterwards.
   budget-install:
+    if: ${{ !inputs.reuse }}
     needs: build
     permissions:
       contents: read
@@ -138,6 +156,8 @@ jobs:
       contents: read
     runs-on: macos-latest
     timeout-minutes: 25
+    env:
+      REUSE: ${{ inputs.reuse }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,16 +167,26 @@ jobs:
         with:
           min_version: 2026.12.23
           cache: false
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      - id: mbx
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           cache-generation: v2
+      # A reused run only compiles, and only without an exact hit. A hit has all
+      # dependencies, and only the incremental state of our own crates gets older.
       - run: mise run build:ui
-      - run: cargo nextest run budget
-      - run: cargo nextest run --test test_budget --test test_client
-      - run: cargo nextest run --package pitchfork-client
+        if: &fill-macos-cache ${{ !inputs.reuse || steps.mbx.outputs.cache-hit != 'true' }}
+      - run: cargo nextest run budget ${REUSE:+--no-run}
+        if: *fill-macos-cache
+      - run: cargo nextest run --test test_budget --test test_client ${REUSE:+--no-run}
+        if: *fill-macos-cache
+      - run: cargo nextest run --package pitchfork-client ${REUSE:+--no-run}
+        if: *fill-macos-cache
       - run: cargo build
+        if: *fill-macos-cache
       - run: cargo build --package pitchfork-client --example reserve
+        if: *fill-macos-cache
       - run: test/budget-install.sh
+        if: ${{ !inputs.reuse }}
 
   # Windows coverage lives in this workflow (rather than a separate one) so the
   # `final` aggregator below can gate on it — a job's `needs:` cannot reference
@@ -166,6 +196,8 @@ jobs:
       contents: read
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      REUSE: ${{ inputs.reuse }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,35 +208,44 @@ jobs:
         with:
           min_version: 2026.12.23
           cache: false
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      - id: mbx
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           cache-generation: v2
+      # As on macOS, a reused run only compiles, and only without an exact hit.
       - name: Build UI assets
+        if: &fill-windows-cache ${{ !inputs.reuse || steps.mbx.outputs.cache-hit != 'true' }}
         working-directory: ui
         run: |
           aube install
           aube run build
       - name: Run Rust and native Windows tests
+        if: *fill-windows-cache
         shell: pwsh
         run: |
           cargo build --all-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --all-features
+          $noRun = @(if ($env:REUSE) { '--no-run' })
+          cargo nextest run --all-features @noRun
       # Not a duplicate of the Linux lint: `#[cfg]` decides whether code exists,
       # so an unused import or dead function can be real on Windows and absent
       # on Linux. Nothing else in this workflow runs clippy on Windows.
       - name: Install Rust components
+        if: *fill-windows-cache
         run: rustup component add clippy
       - name: Run clippy
+        if: *fill-windows-cache
         shell: pwsh
         run: cargo clippy --all-targets --all-features -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.reuse }}
         with:
           name: pitchfork-windows
           path: target/debug/pitchfork.exe
           if-no-files-found: error
 
   bats-tests:
+    if: ${{ !inputs.reuse }}
     needs: rust-tests
     runs-on: windows-latest
     timeout-minutes: 30
@@ -300,6 +341,7 @@ jobs:
   # Aggregator that required-status-checks can target. If any upstream job
   # failed, was cancelled, or was skipped, this step exits non-zero so the PR is
   # blocked. Lets the branch-protection rule depend on one name instead of N.
+  # When a pull request's results are reused, the jobs that save no caches skip.
   final:
     needs:
       - build
@@ -318,6 +360,7 @@ jobs:
         if: always()
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          REUSE: ${{ inputs.reuse }}
         run: |
           python3 - <<'PY'
           import json
@@ -325,11 +368,14 @@ jobs:
           import sys
 
           needs = json.loads(os.environ["NEEDS_JSON"])
+          reusable = {"budget-install", "bats-tests"} if os.environ["REUSE"] else set()
           failed = False
           for name, data in sorted(needs.items()):
               result = data.get("result", "unknown")
               if result == "success":
                   print(f"::notice::{name}: {result}")
+              elif result == "skipped" and name in reusable:
+                  print(f"::notice::{name}: passed in the pull request")
               else:
                   print(f"::error::{name}: {result}")
                   failed = True
