@@ -1,4 +1,4 @@
-min_version = "2026.9.11"
+min_version = "2026.12.23"
 
 [env]
 _.path = ["target/debug", "test/bats/bin"]
@@ -143,3 +143,26 @@ run = ["cargo build --release", "tak run"]
 depends = ["build:ui"]
 dir = "{{config_root}}"
 run = ["cargo build --release", "tak run --record"]
+
+[upgrade_prs]
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+schedule = "monday"
+
+[upgrade_prs.groups.node]
+tools = ["node"]
+
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+automerge = false
+
+[upgrade_prs.groups.perf-runner]
+docker = ["ghcr.io/jdx/perf-runner"]
+automerge = false
+
+[upgrade_prs.groups.ui]
+dir = "ui"
+npm = ["*"]
+bump = true
+breaking = "separate"
+allowed_versions = { typescript = "<7" }
