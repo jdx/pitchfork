@@ -285,10 +285,12 @@ fn begin_delete(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
 }
 
 /// Leaves the write lock free for a while once batches have kept it busy for
-/// [`PruneLimits::busy`].
+/// [`PruneLimits::busy`]. Also keeps track of where they deleted entries.
 struct Turns {
     limits: PruneLimits,
     started: std::time::Instant,
+    /// The first and the last ID of what was deleted.
+    deleted: Option<(i64, i64)>,
 }
 
 impl Turns {
@@ -296,6 +298,15 @@ impl Turns {
         Self {
             limits,
             started: std::time::Instant::now(),
+            deleted: None,
+        }
+    }
+
+    /// Call once the deletion is committed.
+    fn add_deleted(&mut self, ids: &[i64]) {
+        for &id in ids {
+            let (first, last) = self.deleted.unwrap_or((id, id));
+            self.deleted = Some((first.min(id), last.max(id)));
         }
     }
 
@@ -306,6 +317,19 @@ impl Turns {
             self.started = std::time::Instant::now();
         }
     }
+}
+
+/// Join the ranges of IDs that overlap, so that none is rewritten twice.
+fn merge_ranges(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (first, last) in ranges {
+        match merged.last_mut() {
+            Some(previous) if first <= previous.1 => previous.1 = previous.1.max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    merged
 }
 
 /// How long one step of giving pages back should take. SQLite searches its list
@@ -646,7 +670,8 @@ impl SqliteLogStore {
         in_each: impl Fn(&Connection) -> rusqlite::Result<()>,
     ) -> Result<u64> {
         let rows = self.prune_limits.rows;
-        let sql = format!("DELETE FROM log_entries WHERE id IN ({select_ids} LIMIT {rows})");
+        let sql =
+            format!("DELETE FROM log_entries WHERE id IN ({select_ids} LIMIT {rows}) RETURNING id");
         let mut total = 0u64;
         loop {
             // Only wait for other processes if there is something to delete.
@@ -664,13 +689,17 @@ impl SqliteLogStore {
             let deleted = {
                 let mut conn = self.conn.lock().unwrap();
                 let tx = begin_delete(&mut conn)?;
-                let deleted = tx.execute(&sql, query_params)?;
+                let deleted = tx
+                    .prepare(&sql)?
+                    .query_map(query_params, |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
                 in_each(&tx)?;
                 tx.commit()?;
                 deleted
             };
-            total += deleted as u64;
-            if deleted < rows {
+            turns.add_deleted(&deleted);
+            total += deleted.len() as u64;
+            if deleted.len() < rows {
                 return Ok(total);
             }
         }
@@ -934,6 +963,7 @@ impl SqliteLogStore {
 
             // Re-acquire lock and delete exactly the archived IDs.
             total_deleted += self.delete_by_ids(&batch_ids)?;
+            turns.add_deleted(&batch_ids);
         }
     }
 
@@ -1084,10 +1114,13 @@ impl SqliteLogStore {
         let excess = used.saturating_sub(target) as f64 * estimated as f64 / used as f64;
         let mut total = 0;
         let mut failed = None;
-        let mut cut = None;
+        let mut ranges = Vec::new();
         for (id, excess) in cuts(sizes, excess as u64) {
             let hook = hook_for(&id);
-            match self.prune_bytes(&id, excess, target, hook.as_ref(), &mut turns, &mut cut) {
+            let result = self.prune_bytes(&id, excess, target, hook.as_ref(), &mut turns);
+            // Also what was deleted before a hook failed.
+            ranges.extend(turns.deleted.take());
+            match result {
                 Ok(deleted) => total += deleted,
                 Err(e) if e.downcast_ref::<ArchiveHookError>().is_some() => {
                     failed = failed.or(Some(e));
@@ -1095,9 +1128,10 @@ impl SqliteLogStore {
                 Err(e) => return Err(e),
             }
         }
-        if let Some((first, last)) = cut
-            && self.space()?.used() > target
-        {
+        for (first, last) in merge_ranges(ranges) {
+            if self.space()?.used() <= target {
+                break;
+            }
             self.repack(first, last, &mut turns)?;
         }
         failed.map_or(Ok(total), Err)
@@ -1166,8 +1200,7 @@ impl SqliteLogStore {
     }
 
     /// Delete the oldest entries of a daemon until they amount to `excess`
-    /// bytes, or the store is down to `target`. Extends `cut`, the first and
-    /// the last ID of what was deleted.
+    /// bytes, or the store is down to `target`.
     fn prune_bytes(
         &self,
         daemon_id: &DaemonId,
@@ -1175,7 +1208,6 @@ impl SqliteLogStore {
         target: u64,
         archive_hook: Option<&ArchiveHook>,
         turns: &mut Turns,
-        cut: &mut Option<(i64, i64)>,
     ) -> Result<u64> {
         let sql = format!(
             "SELECT timestamp, id, {ENTRY_BYTES} FROM log_entries WHERE daemon_id = ?1
@@ -1194,11 +1226,8 @@ impl SqliteLogStore {
                 while bytes < step
                     && let Some(row) = rows.next()?
                 {
-                    let id = row.get(1)?;
-                    newest = Some([row.get(0)?, id]);
+                    newest = Some([row.get(0)?, row.get(1)?]);
                     bytes += row.get::<_, i64>(2)?.max(0) as u64;
-                    let (first, last) = cut.unwrap_or((id, id));
-                    *cut = Some((first.min(id), last.max(id)));
                 }
             }
             let Some(newest) = newest else {
@@ -2734,6 +2763,41 @@ mod tests {
         let mixed = sizes[&mixed];
         assert!((1_600_000..1_700_000).contains(&mixed), "{mixed}");
         assert!(sizes[&short] < 150_000, "{}", sizes[&short]);
+    }
+
+    #[test]
+    fn ranges_are_merged_where_they_overlap() {
+        assert_eq!(merge_ranges(vec![]), []);
+        assert_eq!(
+            merge_ranges(vec![(50, 60), (1, 10), (5, 7), (10, 20)]),
+            [(1, 20), (50, 60)]
+        );
+    }
+
+    /// Entries are only rewritten where others were deleted.
+    #[test]
+    fn max_size_rewrites_nothing_if_hooks_refuse_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (daemon("first"), daemon("second"));
+        let store = store_with_small_batches(&dir.path().join("logs.db"), &first, 5000);
+        let line = "x".repeat(512);
+        store.append_batch(&second, &vec![line; 5000]).unwrap();
+        let changes = || -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("SELECT total_changes()", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = changes();
+        let refuse = |_: &DaemonId| {
+            Some(ArchiveHook {
+                command: "exit 3".into(),
+                batch_size: 1000,
+            })
+        };
+        store
+            .enforce_max_size(2_000_000, || Ok(refuse), false)
+            .unwrap_err();
+        assert_eq!(changes(), before);
     }
 
     /// Deleting one of several daemons that wrote in turn leaves pages partly
