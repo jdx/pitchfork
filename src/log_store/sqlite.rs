@@ -323,7 +323,7 @@ fn try_checkpoint_truncate(conn: &mut Connection) -> Result<bool> {
         if std::time::Instant::now() >= give_up_at {
             return Ok(false);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        poll_lock();
     }
 }
 
@@ -436,10 +436,12 @@ impl SqliteLogStore {
 
         enable_wal(&conn);
 
-        conn.execute_batch(
-            "PRAGMA synchronous = NORMAL;
-             PRAGMA mmap_size = 268435456;",
-        )?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        // Windows can't shrink a file while any process has it mapped, and the
+        // log sinks of all running daemons would.
+        if cfg!(unix) {
+            conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
+        }
         conn.execute(
             "CREATE TABLE IF NOT EXISTS log_entries (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -637,6 +639,9 @@ impl SqliteLogStore {
                     tx.commit()?;
                 }
                 left -= pages;
+            }
+            if max_bytes > 0 && self.space()?.used() > max_bytes {
+                return Ok(size_before.saturating_sub(self.file_len()));
             }
             // The freed pages sit in the WAL until it is checkpointed, so the
             // main file would not shrink if no further writes trigger one.
@@ -2614,6 +2619,21 @@ mod tests {
         reader.execute_batch("COMMIT").unwrap();
     }
 
+    /// The log sinks of running daemons keep the store open all the time.
+    #[test]
+    fn max_size_shrinks_a_file_that_others_have_open() {
+        const MAX: u64 = 4_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let store = store_with_small_batches(&path, &daemon("noisy"), 20_000);
+        let sink = SqliteLogStore::open(&path).unwrap();
+        sink.append(&daemon("quiet"), "line").unwrap();
+        assert_eq!(count_rows(&sink, &daemon("quiet")), 1);
+        store.enforce_max_size(MAX, no_hooks, false).unwrap();
+        assert!(store.file_len() <= MAX, "{}", store.file_len());
+        assert_eq!(count_rows(&sink, &daemon("quiet")), 1);
+    }
+
     /// Long lines take up pages of their own, and far more space per entry.
     #[test]
     fn max_size_goes_by_bytes_rather_than_lines() {
@@ -2758,7 +2778,8 @@ mod tests {
         });
         assert!(largest < 65_000_000, "the store grew to {largest} bytes");
         store.enforce_max_size(MAX, no_hooks, false).unwrap();
-        assert!(store.disk_usage() <= MAX, "{}", store.disk_usage());
+        // The last lines may still be in the WAL.
+        assert!(store.file_len() <= MAX, "{}", store.file_len());
         assert_eq!(count_rows(&store, &quiet), 1000);
         let left = count_rows(&store, &noisy);
         assert!(left > 0 && left < LINES, "{left} lines left");
