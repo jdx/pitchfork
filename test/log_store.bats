@@ -443,6 +443,7 @@ EOF
   done
   [[ "$((left + archived))" -eq 20000 ]]
   [[ "$archived" -gt 0 ]]
+  [[ "$(store_bytes)" -le 1000000 ]]
 
   pitchfork stop noisy
 }

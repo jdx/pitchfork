@@ -132,6 +132,19 @@ fn configured_archive_hook(daemon: &PitchforkTomlDaemon) -> Option<String> {
         .or_else(|| daemon.archive_hook.clone())
 }
 
+/// How config defines a daemon: `own` if its project is known, or else `all`.
+/// Another project in `all` can have a daemon with the same ID, and must not
+/// stand in for a project that couldn't be read.
+fn own_definition<'a>(
+    id: &DaemonId,
+    own: Option<&'a PitchforkToml>,
+    own_is_project: bool,
+    all: &'a PitchforkToml,
+) -> Option<&'a PitchforkTomlDaemon> {
+    let config = if own_is_project { own? } else { all };
+    config.daemons.get(id)
+}
+
 /// The archive hook of one daemon, if it has its own. `stored` is the one that
 /// it was started with. It counts when the daemon isn't in any config that
 /// could be read, so that its entries aren't deleted without being archived.
@@ -195,11 +208,9 @@ async fn enforce_max_log_size(max_bytes: u64, convert_legacy: bool) {
             };
             Ok(move |id: &DaemonId| {
                 let (project_dir, stored) = records.get(id).cloned().unwrap_or_default();
+                let own_is_project = project_dir.is_some();
                 let own = project_dir.and_then(|dir| PitchforkToml::all_merged_from(&dir).ok());
-                let daemon = own
-                    .as_ref()
-                    .and_then(|pt| pt.daemons.get(id))
-                    .or_else(|| config.daemons.get(id));
+                let daemon = own_definition(id, own.as_ref(), own_is_project, &config);
                 daemon_archive_hook(daemon, stored, &hook_settings).or_else(|| global.clone())
             })
         };
@@ -1984,6 +1995,21 @@ mod tests {
             config_cron_in(&id, None, false, Some(&pt)),
             ConfigCron::Unknown
         ));
+    }
+
+    #[test]
+    fn a_daemon_is_only_looked_up_in_its_own_project() {
+        let id = DaemonId::parse("proj/job").unwrap();
+        let read = |toml| PitchforkToml::parse_str(toml, Path::new("/tmp/proj/pitchfork.toml"));
+        let own = read("[daemons.job]\nrun = \"own\"\n").unwrap();
+        let other = read("[daemons.job]\nrun = \"other\"\n").unwrap();
+        let run = |own, own_is_project| {
+            own_definition(&id, own, own_is_project, &other).map(|d| d.run.clone())
+        };
+        assert_eq!(run(Some(&own), true), Some("own".into()));
+        assert_eq!(run(None, false), Some("other".into()));
+        // The project's config couldn't be read: nothing is known.
+        assert_eq!(run(None, true), None);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use chrono::{DateTime, Local, TimeZone};
 use log::{debug, error};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -732,6 +732,18 @@ impl SqliteLogStore {
                 .map_err(jdx_err::Report::from)
                 .map_err(|e| jdx_err::err!("failed to spawn archive hook: {e}"))?;
 
+            // Read stderr meanwhile. A hook that prints more than the pipe
+            // holds before it reads its input would otherwise never go on.
+            let mut stderr = child
+                .stderr
+                .take()
+                .expect("piped stderr should be available");
+            let stderr = std::thread::spawn(move || {
+                let mut output = Vec::new();
+                let _ = stderr.read_to_end(&mut output);
+                output
+            });
+
             // Write entries to stdin. On error, kill and reap the child
             // before propagating — Child::drop does not call wait(), so
             // without this a crashed hook would leave a zombie process.
@@ -773,12 +785,12 @@ impl SqliteLogStore {
                 return Err(e);
             }
 
-            let output = child.wait_with_output()?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+            let status = child.wait()?;
+            let stderr = stderr.join().unwrap_or_default();
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&stderr);
                 return Err(jdx_err::err!(
-                    "archive hook failed with status {}: {stderr}",
-                    output.status
+                    "archive hook failed with status {status}: {stderr}"
                 ));
             }
         }
@@ -1094,8 +1106,9 @@ impl SqliteLogStore {
         // transaction, which keeps the WAL from being emptied, is held for long.
         const COUNT_STEP: i64 = 1_000_000;
         let sample_sql = format!(
-            "SELECT {ENTRY_BYTES} FROM log_entries WHERE daemon_id = ?1 AND id >= ?2
-             ORDER BY id LIMIT 1"
+            "SELECT id, {ENTRY_BYTES} FROM log_entries WHERE id = (
+                 SELECT id FROM log_entries WHERE daemon_id = ?1 AND id > ?2
+                 ORDER BY id LIMIT 1 OFFSET ?3)"
         );
         let mut sizes = Vec::new();
         let mut name = String::new();
@@ -1111,45 +1124,47 @@ impl SqliteLogStore {
             name = next;
 
             let mut count = 0i64;
-            let mut first: Option<i64> = None;
             let mut last = 0i64;
             loop {
-                let (n, lo, hi): (i64, Option<i64>, Option<i64>) =
-                    self.conn.lock().unwrap().query_row(
-                        "SELECT COUNT(*), MIN(id), MAX(id) FROM (
-                             SELECT id FROM log_entries WHERE daemon_id = ?1 AND id > ?2
-                             ORDER BY id LIMIT ?3)",
-                        params![name, last, COUNT_STEP],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )?;
+                let (n, hi): (i64, Option<i64>) = self.conn.lock().unwrap().query_row(
+                    "SELECT COUNT(*), MAX(id) FROM (
+                         SELECT id FROM log_entries WHERE daemon_id = ?1 AND id > ?2
+                         ORDER BY id LIMIT ?3)",
+                    params![name, last, COUNT_STEP],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
                 count += n;
-                first = first.or(lo);
                 last = hi.unwrap_or(last);
                 if n < COUNT_STEP {
                     break;
                 }
             }
-            let Some(first) = first else {
-                continue;
-            };
 
+            // Every entry of a short log, and evenly spaced ones of a longer
+            // one. They are counted off instead of spread over the IDs, which
+            // have gaps where other daemons wrote.
+            let wanted = SIZE_SAMPLES.min(count);
             let mut samples = 0u64;
             let mut bytes = 0u64;
-            {
-                let conn = self.conn.lock().unwrap();
-                let mut stmt = conn.prepare(&sample_sql)?;
-                // Spread over the whole log, and every entry of a short one.
-                let wanted = SIZE_SAMPLES.min(count);
-                for i in 0..wanted {
-                    let from = first + (last - first) * i / (wanted - 1).max(1);
-                    let size = stmt
-                        .query_row(params![name, from], |row| row.get::<_, i64>(0))
-                        .optional()?;
-                    if let Some(size) = size {
-                        samples += 1;
-                        bytes += size.max(0) as u64;
-                    }
-                }
+            let (mut id, mut rank) = (0i64, -1i64);
+            for i in 0..wanted {
+                let next = (count - 1) * i / (wanted - 1).max(1);
+                let sample = self
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .prepare_cached(&sample_sql)?
+                    .query_row(params![name, id, next - rank - 1], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .optional()?;
+                // Another process deleted entries meanwhile.
+                let Some((found, size)) = sample else {
+                    break;
+                };
+                (id, rank) = (found, next);
+                samples += 1;
+                bytes += size.max(0) as u64;
             }
             // Every entry is stored under a qualified ID, so this always parses.
             if samples > 0
@@ -1491,10 +1506,11 @@ impl SqliteLogStore {
                             &path,
                             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                         )?;
-                        conn.execute_batch(
-                            "PRAGMA mmap_size = 268435456;
-                             PRAGMA query_only = 1;",
-                        )?;
+                        conn.execute_batch("PRAGMA query_only = 1;")?;
+                        // See `open`.
+                        if cfg!(unix) {
+                            conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
+                        }
                         if needs_regexp {
                             add_regexp_function(&conn)?;
                         }
@@ -2586,6 +2602,70 @@ mod tests {
         let mixed = sizes[&mixed];
         assert!((1_600_000..1_700_000).contains(&mixed), "{mixed}");
         assert!(sizes[&short] < 150_000, "{}", sizes[&short]);
+    }
+
+    /// IDs are shared, so a log has gaps where other daemons wrote.
+    #[test]
+    fn size_estimates_ignore_gaps_between_the_ids_of_a_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLogStore::open(dir.path().join("logs.db")).unwrap();
+        let (short, long, other) = (daemon("short"), daemon("long"), daemon("other"));
+        let (large, small) = ("x".repeat(64 * 1024), "x".to_string());
+        store
+            .append_batch(&short, &vec![large.clone(); 25])
+            .unwrap();
+        store
+            .append_batch(&long, &vec!["x".repeat(8 * 1024); 200])
+            .unwrap();
+        for _ in 0..200 {
+            store
+                .append_batch(&other, &vec![small.clone(); 50])
+                .unwrap();
+            store
+                .append_batch(&long, std::slice::from_ref(&small))
+                .unwrap();
+        }
+        store
+            .append_batch(&short, &vec![small.clone(); 25])
+            .unwrap();
+        let sizes: std::collections::HashMap<DaemonId, u64> =
+            store.estimate_sizes().unwrap().into_iter().collect();
+        for id in [&short, &long] {
+            assert!(
+                (1_600_000..1_700_000).contains(&sizes[id]),
+                "{id}: {}",
+                sizes[id]
+            );
+        }
+    }
+
+    /// The pipes of a hook hold 64 KB, so both sides could wait for the other.
+    #[cfg(unix)]
+    #[test]
+    fn archive_hook_may_print_before_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLogStore::open(dir.path().join("logs.db")).unwrap();
+        let noisy = daemon("noisy");
+        store
+            .append_batch(&noisy, &vec!["x".repeat(1024); 500])
+            .unwrap();
+        let hook = ArchiveHook {
+            command: "head -c 300000 /dev/zero >&2; cat >/dev/null".into(),
+            batch_size: 1000,
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let opts = LogQuery {
+                daemon_ids: vec![noisy.qualified()],
+                ..Default::default()
+            };
+            let entries = store.query(&opts).unwrap();
+            let _ = done.send(store.archive_entries(&entries, &hook, &noisy, "size"));
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the hook hangs")
+            .unwrap();
     }
 
     /// Pruning stops while a reader keeps the WAL from being emptied. Going on
