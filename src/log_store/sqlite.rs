@@ -1084,9 +1084,10 @@ impl SqliteLogStore {
         let excess = used.saturating_sub(target) as f64 * estimated as f64 / used as f64;
         let mut total = 0;
         let mut failed = None;
+        let mut cut = None;
         for (id, excess) in cuts(sizes, excess as u64) {
             let hook = hook_for(&id);
-            match self.prune_bytes(&id, excess, target, hook.as_ref(), &mut turns) {
+            match self.prune_bytes(&id, excess, target, hook.as_ref(), &mut turns, &mut cut) {
                 Ok(deleted) => total += deleted,
                 Err(e) if e.downcast_ref::<ArchiveHookError>().is_some() => {
                     failed = failed.or(Some(e));
@@ -1094,11 +1095,79 @@ impl SqliteLogStore {
                 Err(e) => return Err(e),
             }
         }
+        if let Some((first, last)) = cut
+            && self.space()?.used() > target
+        {
+            self.repack(first, last, &mut turns)?;
+        }
         failed.map_or(Ok(total), Err)
     }
 
+    /// Rewrite the entries with the IDs from `first` to `last`, to fill the
+    /// pages again that deleting others between them has left partly empty.
+    ///
+    /// New entries don't get there, and SQLite only merges pages that are less
+    /// than a third full. Without this, the size limit would delete up to three
+    /// times as much as it has to where several daemons wrote in turn.
+    fn repack(&self, first: i64, last: i64, turns: &mut Turns) -> Result<()> {
+        const ROWS: usize = 5000;
+        const BYTES: i64 = 8 * 1024 * 1024;
+        const COLUMNS: &str = "id, daemon_id, timestamp, message, level, msg, logger, fields_json";
+        let sizes = format!(
+            "SELECT id, {ENTRY_BYTES} FROM log_entries WHERE id >= ?1 AND id <= ?2
+             ORDER BY id LIMIT {ROWS}"
+        );
+        let mut from = first;
+        loop {
+            self.bound_wal()?;
+            turns.give_way();
+            let mut conn = self.conn.lock().unwrap();
+            let tx = begin_delete(&mut conn)?;
+            let mut to = None;
+            {
+                let mut stmt = tx.prepare_cached(&sizes)?;
+                let mut rows = stmt.query([from, last])?;
+                let mut bytes = 0;
+                while bytes < BYTES
+                    && let Some(row) = rows.next()?
+                {
+                    to = Some(row.get(0)?);
+                    bytes += row.get::<_, i64>(1)?;
+                }
+            }
+            let Some(to) = to else {
+                return Ok(());
+            };
+            let entries = tx
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM log_entries WHERE id >= ?1 AND id <= ?2 ORDER BY id"
+                ))?
+                .query_map([from, to], |row| {
+                    (0..8)
+                        .map(|i| row.get(i))
+                        .collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            tx.execute(
+                "DELETE FROM log_entries WHERE id >= ?1 AND id <= ?2",
+                [from, to],
+            )?;
+            {
+                let mut insert = tx.prepare_cached(&format!(
+                    "INSERT INTO log_entries ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                ))?;
+                for entry in entries {
+                    insert.execute(rusqlite::params_from_iter(entry))?;
+                }
+            }
+            tx.commit()?;
+            from = to + 1;
+        }
+    }
+
     /// Delete the oldest entries of a daemon until they amount to `excess`
-    /// bytes, or the store is down to `target`.
+    /// bytes, or the store is down to `target`. Extends `cut`, the first and
+    /// the last ID of what was deleted.
     fn prune_bytes(
         &self,
         daemon_id: &DaemonId,
@@ -1106,6 +1175,7 @@ impl SqliteLogStore {
         target: u64,
         archive_hook: Option<&ArchiveHook>,
         turns: &mut Turns,
+        cut: &mut Option<(i64, i64)>,
     ) -> Result<u64> {
         let sql = format!(
             "SELECT timestamp, id, {ENTRY_BYTES} FROM log_entries WHERE daemon_id = ?1
@@ -1124,8 +1194,11 @@ impl SqliteLogStore {
                 while bytes < step
                     && let Some(row) = rows.next()?
                 {
-                    newest = Some([row.get(0)?, row.get(1)?]);
+                    let id = row.get(1)?;
+                    newest = Some([row.get(0)?, id]);
                     bytes += row.get::<_, i64>(2)?.max(0) as u64;
+                    let (first, last) = cut.unwrap_or((id, id));
+                    *cut = Some((first.min(id), last.max(id)));
                 }
             }
             let Some(newest) = newest else {
@@ -2661,6 +2734,45 @@ mod tests {
         let mixed = sizes[&mixed];
         assert!((1_600_000..1_700_000).contains(&mixed), "{mixed}");
         assert!(sizes[&short] < 150_000, "{}", sizes[&short]);
+    }
+
+    /// Deleting one of several daemons that wrote in turn leaves pages partly
+    /// empty. That must not count as entries that have to go.
+    #[test]
+    fn max_size_deletes_no_more_than_needed_of_interleaved_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let store = store_with_small_batches(&path, &daemon("unused"), 0);
+        let noisy = daemon("noisy");
+        let quiet: Vec<_> = (0..6).map(|i| daemon(&format!("quiet{i}"))).collect();
+        let line = ["x".repeat(512)];
+        for i in 0..1000 {
+            for quiet in &quiet {
+                store.append_batch(quiet, &line).unwrap();
+                if i % 2 == 0 {
+                    store.append_batch(&noisy, &line).unwrap();
+                }
+            }
+            store.append_batch(&noisy, &line).unwrap();
+        }
+        let messages = |store: &SqliteLogStore| -> Vec<(i64, String)> {
+            let entries = store.tail(&quiet[0], None).unwrap();
+            entries.into_iter().map(|e| (e.id, e.message)).collect()
+        };
+        let before = messages(&store);
+        let used = store.used_bytes().unwrap();
+        // 19% of the store have to go, as it is cut to 10% below the limit. The
+        // noisy daemon has 40% of it, so it loses about half of its log.
+        let max = used / 10 * 9;
+        store.enforce_max_size(max, no_hooks, false).unwrap();
+        assert!(store.used_bytes().unwrap() <= max);
+        // Not `assert_eq`, which would print all of them.
+        assert!(messages(&store) == before);
+        for quiet in &quiet {
+            assert_eq!(count_rows(&store, quiet), 1000);
+        }
+        let left = count_rows(&store, &noisy);
+        assert!((1800..2400).contains(&left), "{left} of 4000 left");
     }
 
     /// IDs are shared, so a log has gaps where other daemons wrote.

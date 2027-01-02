@@ -682,8 +682,10 @@ impl Supervisor {
                 if retention_task.as_ref().is_some_and(|h| !h.is_finished()) {
                     let running = log_task_started.elapsed();
                     // Opening the store imports legacy logs, which can take long.
-                    let size = once_cell::sync::Lazy::get(&LOG_STORE)
-                        .map_or(0, |store| store.disk_usage());
+                    let Some(store) = once_cell::sync::Lazy::get(&LOG_STORE) else {
+                        continue;
+                    };
+                    let size = store.disk_usage();
                     // Giving back gigabytes takes minutes, and is no problem.
                     if size < smallest_log_size {
                         smallest_log_size = size;

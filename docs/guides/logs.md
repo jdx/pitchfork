@@ -349,6 +349,10 @@ write to it. See the [archive settings](/cli/configuration#logs-archive-hook-com
 `PITCHFORK_ARCHIVE_REASON` tells the command why the entries are deleted: `age`,
 `count`, or `size` for [`max_size`](#limit-the-size-of-the-log-store).
 
+The supervisor runs the command that the config of the daemon's project has at that
+time. This doesn't need [`pitchfork trust`](/guides/shell-hook#trust), which only
+covers starting daemons when you enter a directory.
+
 ::: warning A broken hook disables `max_size`
 Entries that couldn't be archived are never deleted. If the command fails or
 hangs, or is slower than the daemons log, the store grows past `max_size` and can
