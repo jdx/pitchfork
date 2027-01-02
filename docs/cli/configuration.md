@@ -314,15 +314,15 @@ Log entries selected for pruning are passed to the archive hook in batches of th
 
 Command to run before retention deletes old log entries
 
-When set, the given command is invoked before log entries are permanently pruned by retention. The command receives the entries about to be deleted as JSON Lines (JSONL) on stdin. Each line is an object with the fields:
+When set, the given command is invoked before log entries are permanently pruned by retention or by `logs.max_size`. The command receives the entries about to be deleted as JSON Lines (JSONL) on stdin. Each line is an object with the fields:
 
 - `id`: the SQLite row id - `daemon_id`: the qualified daemon id (e.g. `"myproject/api"`) - `timestamp`: the log timestamp in RFC 3339 format - `message`: the raw log message text
 
 The following environment variables are also available:
 
-- `PITCHFORK_DAEMON_ID`: the qualified daemon id - `PITCHFORK_ARCHIVE_REASON`: either `"age"` or `"count"`
+- `PITCHFORK_DAEMON_ID`: the qualified daemon id - `PITCHFORK_ARCHIVE_REASON`: `"age"`, `"count"` or `"size"`
 
-If the command exits with a non-zero status, the pruning is skipped for that batch. This prevents data loss when the archive destination is unavailable.
+If the command exits with a non-zero status, the pruning is skipped for that batch. This prevents data loss when the archive destination is unavailable. It also means that `logs.max_size` can't limit the log store until the command works again. The supervisor logs a warning then.
 
 **Examples:**
 
@@ -359,6 +359,30 @@ Logs are pruned automatically by the supervisor during its interval watcher cycl
 - **Set with:** `PITCHFORK_LOG_FORMAT`
 
 Default log format for daemons (json | logfmt | text)
+
+## `logs.max_size`
+
+- **Type:** `string`
+- **Set with:** `PITCHFORK_LOG_MAX_SIZE`
+
+Size limit for the whole log store (e.g. '1GB')
+
+How large the log store (`logs.db`), which has the logs of all daemons, may get. Use a size such as `"500MB"`, `"1GB"` or `"2GiB"`, and at least `"1MB"`.
+
+Empty (the default) means no limit. A daemon that prints without a pause can then fill the disk.
+
+The supervisor compares the size at every `general.interval`, 10 seconds by default. Above the limit, it deletes log entries until the store is about 10% below it. It cuts the largest logs down to a common size, oldest entries first, and doesn't touch smaller logs, so a noisy daemon doesn't push out the logs of the others.
+
+**This is not a hard limit.** A daemon can go over it between two checks. SQLite's write-ahead log (`logs.db-wal`) comes on top. It usually takes a few MB, but can get as large as what was written since the last check when several daemons log heavily.
+
+With `logs.archive_hook`, entries are archived before they are deleted. If the hook fails, they are kept and the supervisor logs a warning. **The store then keeps growing past the limit until the hook works again.**
+
+This works alongside `time_retention` and `line_retention`.
+
+```toml
+[settings.logs]
+max_size = "1GB"
+```
 
 ## `logs.time_retention`
 

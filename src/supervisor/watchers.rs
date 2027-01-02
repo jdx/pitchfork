@@ -13,7 +13,7 @@ use crate::ipc::IpcResponse;
 use crate::log_store::sqlite::LOG_STORE;
 use crate::log_store::{ArchiveHook, LogStore, RetentionPolicy};
 use crate::pitchfork_toml::effective_user;
-use crate::pitchfork_toml::{PitchforkToml, WatchMode};
+use crate::pitchfork_toml::{PitchforkToml, PitchforkTomlDaemon, WatchMode};
 use crate::procs::PROCS;
 use crate::settings::settings;
 use crate::watch_files::{
@@ -121,6 +121,90 @@ fn build_archive_hook(config: &crate::settings::SettingsLogsArchiveHook) -> Opti
         command: command.to_string(),
         batch_size: config.batch_size.max(1) as usize,
     })
+}
+
+/// The archive hook that a daemon's own config sets, if any.
+fn daemon_archive_hook(
+    daemon: &PitchforkTomlDaemon,
+    config: &crate::settings::SettingsLogsArchiveHook,
+) -> Option<ArchiveHook> {
+    let command = daemon
+        .logs
+        .as_ref()
+        .and_then(|l| l.archive_hook.as_deref())
+        .or(daemon.archive_hook.as_deref())
+        .filter(|cmd| !cmd.trim().is_empty())?;
+    Some(ArchiveHook {
+        command: command.to_string(),
+        batch_size: config.batch_size.max(1) as usize,
+    })
+}
+
+/// How long log maintenance may run before it counts as stuck, if the log
+/// store is over its size limit meanwhile.
+const LOG_MAINTENANCE_PATIENCE: Duration = Duration::from_secs(60);
+
+/// How often to repeat the warning that the log store can't be kept below its
+/// size limit. It is tried again at every interval.
+const LOG_SIZE_WARNING_INTERVAL: Duration = Duration::from_secs(600);
+
+/// When that warning was last logged, or `None` if the limit works.
+static LAST_LOG_SIZE_WARNING: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn warn_log_size_limit_fails(max_bytes: u64, reason: &str) {
+    let mut last = LAST_LOG_SIZE_WARNING.lock().unwrap();
+    if last.is_some_and(|at| at.elapsed() < LOG_SIZE_WARNING_INTERVAL) {
+        return;
+    }
+    *last = Some(Instant::now());
+    warn!(
+        "the log store can't be kept below logs.max_size ({}) and may fill the disk. \
+         It takes {} now. {reason}",
+        crate::resources::format_bytes(max_bytes),
+        crate::resources::format_bytes(LOG_STORE.disk_usage()),
+    );
+}
+
+/// Delete the oldest log entries if the store is larger than `logs.max_size`.
+async fn enforce_max_log_size(max_bytes: u64, convert_legacy: bool) {
+    let result = tokio::task::spawn_blocking(move || {
+        let hooks = || {
+            let hook_settings = settings().logs.archive_hook.clone();
+            let global = build_archive_hook(&hook_settings);
+            // Without it, entries could be deleted that should be archived.
+            let config = PitchforkToml::all_merged()?;
+            Ok(move |id: &DaemonId| {
+                config
+                    .daemons
+                    .get(id)
+                    .and_then(|d| daemon_archive_hook(d, &hook_settings))
+                    .or_else(|| global.clone())
+            })
+        };
+        let removed = LOG_STORE.enforce_max_size(max_bytes, hooks, convert_legacy)?;
+        // Some leeway, because the daemons keep writing after the last check.
+        let outpaced = LOG_STORE.used_bytes()? > max_bytes.saturating_add(max_bytes / 10);
+        Ok((removed, outpaced))
+    })
+    .await
+    .map_err(|e| jdx_err::err!("task panicked: {e}"))
+    .flatten();
+    match result {
+        Ok((_, true)) => warn_log_size_limit_fails(
+            max_bytes,
+            "Daemons log faster than old entries can be deleted",
+        ),
+        Ok((removed, false)) => {
+            *LAST_LOG_SIZE_WARNING.lock().unwrap() = None;
+            if removed > 0 {
+                info!("log size limit: deleted the {removed} oldest entries of the largest logs");
+            }
+        }
+        Err(e) => warn_log_size_limit_fails(
+            max_bytes,
+            &format!("Entries that weren't archived are kept. Trying again at every interval: {e}"),
+        ),
+    }
 }
 
 /// The cron schedule a daemon record stores: expression, retrigger, immediate.
@@ -529,6 +613,7 @@ impl Supervisor {
             let mut last_retention_check = tokio::time::Instant::now() - Duration::from_secs(3600);
             let mut retention_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut first_retention_pass = true;
+            let mut log_task_started = Instant::now();
             loop {
                 interval.tick().await;
                 if SUPERVISOR.last_refreshed_at.lock().await.elapsed() > interval_duration()
@@ -552,18 +637,44 @@ impl Supervisor {
                 // than in `refresh`, which the shell hook also runs on every
                 // `cd`.
                 SUPERVISOR.check_idle_daemons().await;
-                // Apply log retention policy if configured.
+                // Apply log retention policy if configured, no more than once
+                // per hour, and `logs.max_size` every time.
                 // Runs on its own task so a long pass (an archive hook, or the
                 // one-time VACUUM of a legacy log store) cannot stall resource
-                // limit enforcement; the handle guards against overlap.
-                if last_retention_check.elapsed() >= Duration::from_secs(3600)
-                    && retention_task.as_ref().is_none_or(|h| h.is_finished())
-                {
-                    // The first pass runs right at supervisor startup; leave
-                    // reclaiming disk space (which can lock the store) to later ones.
-                    let reclaim = !first_retention_pass;
-                    first_retention_pass = false;
-                    retention_task = Some(tokio::spawn(async move {
+                // limit enforcement; the handle guards against overlap, which
+                // could archive the same entries twice.
+                let max_log_size = settings().logs_max_size();
+                if retention_task.as_ref().is_some_and(|h| !h.is_finished()) {
+                    let running = log_task_started.elapsed();
+                    if let Some(max) = max_log_size
+                        && running >= LOG_MAINTENANCE_PATIENCE
+                        && LOG_STORE.disk_usage() > max
+                    {
+                        warn_log_size_limit_fails(
+                            max,
+                            &format!(
+                                "Deleting old entries has been running for {}. If an archive hook \
+                                 hangs, stop its process, and the next check tries again",
+                                humantime::format_duration(Duration::from_secs(running.as_secs()))
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                let apply_retention = last_retention_check.elapsed() >= Duration::from_secs(3600);
+                if !apply_retention && max_log_size.is_none() {
+                    continue;
+                }
+                // The first pass runs right at supervisor startup; leave
+                // reclaiming disk space (which can lock the store) to later ones.
+                let reclaim = !first_retention_pass;
+                first_retention_pass = false;
+                if apply_retention {
+                    last_retention_check = tokio::time::Instant::now();
+                }
+                log_task_started = Instant::now();
+                retention_task = Some(tokio::spawn(async move {
+                    if apply_retention {
                         match SUPERVISOR.apply_log_retention(reclaim).await {
                             Ok(removed) if removed > 0 => {
                                 info!("log retention: pruned {removed} old entries")
@@ -571,9 +682,11 @@ impl Supervisor {
                             Ok(_) => {}
                             Err(e) => warn!("log retention: failed to prune logs: {e}"),
                         }
-                    }));
-                    last_retention_check = tokio::time::Instant::now();
-                }
+                    }
+                    if let Some(max) = max_log_size {
+                        enforce_max_log_size(max, reclaim).await;
+                    }
+                }));
             }
         });
         Ok(())
@@ -770,14 +883,7 @@ impl Supervisor {
                         .and_then(|l| l.line_retention)
                         .or(d.line_retention)
                         .and_then(|n| if n > 0 { Some(n as u64) } else { None });
-                    let hook = logs
-                        .and_then(|l| l.archive_hook.as_deref())
-                        .or(d.archive_hook.as_deref())
-                        .filter(|cmd| !cmd.trim().is_empty())
-                        .map(|cmd| ArchiveHook {
-                            command: cmd.to_string(),
-                            batch_size: settings.logs.archive_hook.batch_size.max(1) as usize,
-                        });
+                    let hook = daemon_archive_hook(d, &settings.logs.archive_hook);
                     if age.is_some() || count.is_some() || hook.is_some() {
                         Some((
                             id.clone(),

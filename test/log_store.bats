@@ -330,3 +330,103 @@ EOF
 
   pitchfork stop schema_test
 }
+
+# Restart the supervisor with a limit for the log store and quick checks.
+restart_with_max_size() {
+  export PITCHFORK_INTERVAL=1s
+  export PITCHFORK_LOG_MAX_SIZE="$1"
+  pitchfork supervisor start --force >/dev/null 2>&1 3>&- 4>&-
+}
+
+store_bytes() {
+  cat "$PITCHFORK_LOGS_DIR"/logs.db "$PITCHFORK_LOGS_DIR"/logs.db-wal 2>/dev/null | wc -c
+}
+
+# Wait until the log store, with its WAL, takes at most $1 bytes.
+wait_for_store_below() {
+  local _
+  for _ in $(seq 1 100); do
+    [[ "$(store_bytes)" -le "$1" ]] && return 0
+    sleep 0.2
+  done
+  echo "the log store takes $(store_bytes) bytes" >&2
+  return 1
+}
+
+@test "max_size limits the store while a daemon prints without a pause" {
+  skip_on_windows "needs yes and head"
+  require_sqlite3
+  restart_with_max_size 3MB
+
+  # Ends by itself, so that a broken limit can't fill the disk.
+  create_pitchfork_toml <<'EOF'
+[daemons.quiet]
+run = "for i in $(seq 20); do echo quiet $i; done; sleep 60"
+
+[daemons.noisy]
+run = "yes 'a line that is printed over and over again, far too often' | head -n 500000; sleep 60"
+EOF
+
+  run pitchfork start quiet
+  assert_success
+  wait_for_log_lines quiet 20
+  run pitchfork start noisy
+  assert_success
+
+  wait_for_supervisor_log "log size limit: deleted the"
+  # All of the output would take far more than this.
+  local _
+  for _ in $(seq 1 300); do
+    [[ "$(query_logs_db "SELECT seq FROM sqlite_sequence")" -ge 500000 ]] && break
+    sleep 0.2
+  done
+  wait_for_store_below 3000000
+
+  run query_logs_db "SELECT COUNT(*) FROM log_entries WHERE daemon_id LIKE '%/quiet'"
+  assert_output "20"
+  run query_logs_db "SELECT COUNT(*) > 0 FROM log_entries WHERE daemon_id LIKE '%/noisy'"
+  assert_output "1"
+
+  pitchfork stop noisy quiet
+}
+
+@test "max_size warns and keeps the entries when the archive hook fails" {
+  skip_on_windows "needs yes and head"
+  require_sqlite3
+  export PITCHFORK_LOG_ARCHIVE_HOOK_COMMAND="cat >/dev/null; echo no space >&2; exit 3"
+  restart_with_max_size 1MB
+
+  create_pitchfork_toml <<'EOF'
+[daemons.noisy]
+run = "yes 'a line that is printed over and over again, far too often' | head -n 20000; sleep 60"
+EOF
+
+  run pitchfork start noisy
+  assert_success
+  wait_for_log_lines noisy 20000
+  wait_for_supervisor_log "the log store can't be kept below logs.max_size"
+  sleep 2
+  run query_logs_db "SELECT COUNT(*) FROM log_entries WHERE daemon_id LIKE '%/noisy'"
+  assert_output "20000"
+
+  pitchfork stop noisy
+}
+
+@test "max_size rejects invalid and zero sizes" {
+  for size in lots 0 0GB 500; do
+    run pitchfork settings set logs.max_size "$size"
+    assert_failure
+    assert_output --partial "'logs.max_size'"
+    assert_output --partial "Expected a size of at least 1MB"
+  done
+  run pitchfork settings set logs.max_size 2GB
+  assert_success
+  run pitchfork settings get logs.max_size
+  assert_output --partial "2GB"
+
+  # From a file or the environment it is a warning, and there is no limit.
+  PITCHFORK_LOG_MAX_SIZE=0 run pitchfork settings get logs.max_size
+  assert_success
+  assert_output --partial "too small"
+  refute_output --partial "2GB"
+}

@@ -394,7 +394,7 @@ pub struct SettingsLogsArchiveHook {
     /// Command to run before retention deletes old log entries
     ///
     /// When set, the given command is invoked before log entries are permanently
-    /// pruned by retention. The command receives the entries about to be deleted as
+    /// pruned by retention or by `logs.max_size`. The command receives the entries about to be deleted as
     /// JSON Lines (JSONL) on stdin. Each line is an object with the fields:
     ///
     /// - `id`: the SQLite row id
@@ -405,10 +405,12 @@ pub struct SettingsLogsArchiveHook {
     /// The following environment variables are also available:
     ///
     /// - `PITCHFORK_DAEMON_ID`: the qualified daemon id
-    /// - `PITCHFORK_ARCHIVE_REASON`: either `"age"` or `"count"`
+    /// - `PITCHFORK_ARCHIVE_REASON`: `"age"`, `"count"` or `"size"`
     ///
     /// If the command exits with a non-zero status, the pruning is skipped for that
     /// batch. This prevents data loss when the archive destination is unavailable.
+    /// It also means that `logs.max_size` can't limit the log store until the command
+    /// works again. The supervisor logs a warning then.
     ///
     /// **Examples:**
     ///
@@ -450,6 +452,38 @@ pub struct SettingsLogs {
     /// Default log format for daemons (json | logfmt | text)
     #[usage(env = "PITCHFORK_LOG_FORMAT", default = "text")]
     pub log_format: String,
+
+    /// Size limit for the whole log store (e.g. '1GB')
+    ///
+    /// How large the log store (`logs.db`), which has the logs of all daemons, may
+    /// get. Use a size such as `"500MB"`, `"1GB"` or `"2GiB"`, and at least `"1MB"`.
+    ///
+    /// Empty (the default) means no limit. A daemon that prints without a pause can
+    /// then fill the disk.
+    ///
+    /// The supervisor compares the size at every `general.interval`, 10 seconds by
+    /// default. Above the limit, it deletes log entries until the store is about 10%
+    /// below it. It cuts the largest logs down to a common size, oldest entries first,
+    /// and doesn't touch smaller logs, so a noisy daemon doesn't push out the logs of
+    /// the others.
+    ///
+    /// **This is not a hard limit.** A daemon can go over it between two checks.
+    /// SQLite's write-ahead log (`logs.db-wal`) comes on top. It usually takes a few
+    /// MB, but can get as large as what was written since the last check when several
+    /// daemons log heavily.
+    ///
+    /// With `logs.archive_hook`, entries are archived before they are deleted. If the
+    /// hook fails, they are kept and the supervisor logs a warning. **The store then
+    /// keeps growing past the limit until the hook works again.**
+    ///
+    /// This works alongside `time_retention` and `line_retention`.
+    ///
+    /// ```toml
+    /// [settings.logs]
+    /// max_size = "1GB"
+    /// ```
+    #[usage(env = "PITCHFORK_LOG_MAX_SIZE", default = "")]
+    pub max_size: String,
 
     /// Time-based log retention duration (e.g. '7d', '30d')
     ///
@@ -1464,6 +1498,11 @@ duration_getters! {
 }
 
 impl Settings {
+    /// The size limit of the log store in bytes, if there is one.
+    pub fn logs_max_size(&self) -> Option<u64> {
+        parse_max_log_size(&self.logs.max_size).ok().flatten()
+    }
+
     /// How long to wait for a `oneshot` daemon to finish.
     ///
     /// `supervisor.oneshot_timeout = "0"` means no limit: a task's natural end
@@ -1554,6 +1593,7 @@ impl Settings {
             }
         };
         sanitize_durations(&mut resolved);
+        sanitize_max_log_size(&mut resolved);
         for warning in usage_rs::config::explain::warnings(&resolved) {
             warn!("{warning}");
         }
@@ -1865,6 +1905,56 @@ fn sanitize_durations(resolved: &mut Resolved) {
     }
 }
 
+/// Smallest `logs.max_size`. An empty store already takes some 50 KB, and a
+/// number without a unit, which counts bytes, is almost certainly a mistake
+/// that would delete nearly all logs.
+const MIN_LOG_SIZE: u64 = 1_000_000;
+
+/// Parse `logs.max_size`. Empty is no limit.
+pub(crate) fn parse_max_log_size(text: &str) -> std::result::Result<Option<u64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let expected = "Expected a size of at least 1MB like '500MB' or '1GB', \
+                    or an empty value for no limit";
+    match text.parse::<crate::config_types::MemoryLimit>() {
+        Ok(size) if size.0 >= MIN_LOG_SIZE => Ok(Some(size.0)),
+        Ok(size) => Err(format!(
+            "size '{text}' for 'logs.max_size' is too small ({} bytes). {expected}",
+            size.0
+        )),
+        Err(_) => Err(format!(
+            "invalid size '{text}' for 'logs.max_size'. {expected}"
+        )),
+    }
+}
+
+/// Warn about an invalid `logs.max_size` and go on without a limit, since the
+/// supervisor shouldn't refuse to start, or guess how many logs to delete.
+fn sanitize_max_log_size(resolved: &mut Resolved) {
+    let id = Settings::SETTINGS_REGISTRY
+        .lookup("logs.max_size")
+        .expect("logs.max_size is declared")
+        .id;
+    let Some(Value::String(text)) = resolved.get(id) else {
+        return;
+    };
+    let Err(reason) = parse_max_log_size(text) else {
+        return;
+    };
+    let origin = resolved
+        .origin(id)
+        .map(|o| o.describe().to_string())
+        .unwrap_or_default();
+    warn!("{reason} (set by {origin}). The log store has no size limit");
+    resolved.coerced(
+        id,
+        Value::String(String::new()),
+        format!("{reason}; the log store has no size limit"),
+    );
+}
+
 /// Global settings instance, kept beside the resolution it was read from
 /// (RwLock<Arc> to support runtime reload).
 type SettingsState = (Arc<Settings>, Arc<Resolved>);
@@ -2144,6 +2234,8 @@ settings_partial! {
         line_retention: i64,
         /// Default log format for daemons (json | logfmt | text)
         log_format: String,
+        /// Size limit for the whole log store (e.g. '1GB')
+        max_size: String,
         /// Time-based log retention duration (e.g. '7d', '30d')
         time_retention: String,
         /// Show timestamps in log output
@@ -2639,8 +2731,10 @@ mod tests {
         // 75 before either change, plus `supervisor.oneshot_timeout` from main,
         // `proxy.dns` / `proxy.dns_port`, `proxy.idle_timeout`, `proxy.advertised_port`, `boot.executable`, `tui.theme`, `tui.light_theme`, `tui.dark_theme`,
         // `web.tls_cert` / `web.tls_key`, `web.allowed_hosts`, `tui.compact`, and
-        // `supervisor.resources.cpu` / `supervisor.resources.memory`.
-        assert_eq!(keys.len(), 90, "{keys:?}");
+        // `supervisor.resources.cpu` / `supervisor.resources.memory`,
+        // and `logs.max_size`.
+        assert_eq!(keys.len(), 91, "{keys:?}");
+        assert!(keys.contains(&"logs.max_size"));
         assert!(keys.contains(&"supervisor.resources.cpu"));
         assert!(keys.contains(&"supervisor.resources.memory"));
         assert!(keys.contains(&"web.allowed_hosts"));
@@ -2853,6 +2947,43 @@ mod tests {
         );
         assert_eq!(settings.supervisor.health_http_timeout, "5s");
         assert_eq!(settings.supervisor.health_port_timeout, "5s");
+    }
+
+    #[test]
+    fn max_log_size_accepts_sizes_and_rejects_the_rest() {
+        assert_eq!(parse_max_log_size(""), Ok(None));
+        assert_eq!(parse_max_log_size(" 1GB "), Ok(Some(1_000_000_000)));
+        assert_eq!(parse_max_log_size("1.5 GiB"), Ok(Some(1_610_612_736)));
+        assert_eq!(parse_max_log_size("1MB"), Ok(Some(1_000_000)));
+        for (text, reason) in [
+            ("0", "too small"),
+            ("0GB", "too small"),
+            ("10", "too small"),
+            ("999kB", "too small"),
+            ("-1GB", "invalid size"),
+            ("lots", "invalid size"),
+            ("10 parsecs", "invalid size"),
+        ] {
+            let error = parse_max_log_size(text).unwrap_err();
+            assert!(error.contains(reason), "{text}: {error}");
+            assert!(error.contains(text), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_max_log_size_means_no_limit() {
+        let limit = |text: &str| {
+            let env = EnvLayer::new([("PITCHFORK_LOG_MAX_SIZE".to_string(), text.to_string())]);
+            let mut resolved =
+                resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(&env)).unwrap();
+            sanitize_max_log_size(&mut resolved);
+            let settings = Settings::read(&resolved).unwrap();
+            (settings.logs.max_size.clone(), settings.logs_max_size())
+        };
+        assert_eq!(limit("2GB"), ("2GB".to_string(), Some(2_000_000_000)));
+        assert_eq!(limit("0"), (String::new(), None));
+        assert_eq!(limit("lots"), (String::new(), None));
+        assert_eq!(Settings::default().logs_max_size(), None);
     }
 
     #[test]

@@ -428,6 +428,9 @@ fn validate_setting_value(key: &str, value: &str) -> Result<()> {
                 LOG_LEVEL_VALUES.join(", ")
             );
         }
+        _ if meta.key == "logs.max_size" => {
+            crate::settings::parse_max_log_size(value).map_err(|e| jdx_err::err!("{e}"))?;
+        }
         _ => {}
     }
 
