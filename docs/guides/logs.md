@@ -256,6 +256,12 @@ Delete all logs for a daemon:
 pitchfork logs api --clear
 ```
 
+This deletes what is in the log when the deletion begins. Lines that a running daemon writes after that are kept.
+
+Clearing and [log rotation](#log-rotation) delete large logs in batches, so they don't need free disk space of about the size of the log, and daemons can keep logging. If another process reads the log store for a long time, such as a query over a large log, they stop early rather than fill the disk. Run the command again to delete the rest. This also deletes lines written since the first attempt. Log rotation continues with its next pass.
+
+There is one exception. To shrink a log store that was created by an old version of pitchfork, log rotation rewrites it once. This needs free disk space for the logs that are kept, and daemons have to wait with logging until it is done.
+
 ## Log Rotation
 
 Pitchfork supports automatic log rotation via `time_retention` and `line_retention` settings. Old entries are pruned periodically by the supervisor so the database does not grow unbounded.

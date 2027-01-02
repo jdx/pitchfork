@@ -254,14 +254,22 @@ pub trait LogStore: Send + Sync {
     /// This acquires a single connection lock and wraps both reads in one
     /// transaction so that a concurrent `clear` cannot pair stale history
     /// with a new generation (which would evade clear detection).
+    ///
+    /// If the generation is no longer `seen` (0 if it was never cleared), no
+    /// entries are returned, because the caller's cursor is out of date.
+    /// Looking for them can take long, and would keep a `clear` that is still
+    /// running from emptying the write-ahead log.
     fn query_with_generation(
         &self,
         opts: &LogQuery,
         daemon_id: &DaemonId,
+        seen: Option<u64>,
     ) -> Result<(Vec<LogEntry>, Option<u64>)> {
-        let entries = self.query(opts)?;
         let generation = self.last_clear_generation(daemon_id)?;
-        Ok((entries, generation))
+        if seen.is_some_and(|seen| seen != generation.unwrap_or(0)) {
+            return Ok((Vec::new(), generation));
+        }
+        Ok((self.query(opts)?, generation))
     }
 }
 
