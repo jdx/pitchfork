@@ -377,6 +377,10 @@ impl Supervisor {
             let (mise, mise_bin) = crate::ipc::batch::project_mise_options(&config);
             opts.mise = Some(mise);
             opts.mise_bin = mise_bin;
+            // Boot and config-only cron starts have no client. Use the service environment.
+            if mise {
+                opts.mise_env = std::env::var("MISE_ENV").ok();
+            }
             // The project's default delay, which a client's start applies too,
             // decides when a service without other ready checks is ready.
             if crate::ipc::batch::should_inject_default_ready_delay(&opts) {

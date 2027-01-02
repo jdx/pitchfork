@@ -281,6 +281,9 @@ pub struct RunOptions {
     /// directory. `None` falls back to the supervisor's `resolve_mise_bin`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub mise_bin: Option<PathBuf>,
+    /// Client's mise selector, applied only if the supervisor enables mise.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mise_env: Option<String>,
     /// Optional stable slug alias for this daemon.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub slug: Option<String>,
@@ -498,6 +501,7 @@ impl Daemon {
             mise: self.mise,
             deferred_template_context: self.deferred_template_context.clone(),
             mise_bin: self.mise_bin.clone(),
+            mise_env: None, // Supervisor retries already have the resolved env.
             slug: self.slug.clone(),
             proxy: self.proxy,
             user: self.user.clone(),

@@ -260,7 +260,8 @@ pub(crate) fn companion_command(
     };
     let (program, args) = launch_command(words, Some(&mise.bin));
     let mut command = tokio::process::Command::new(program);
-    command.args(args);
+    // Discard the supervisor's selector before applying the daemon's env.
+    command.args(args).env_remove("MISE_ENV");
     #[cfg(unix)]
     if mise.identity != RunIdentity::Inherit {
         apply_identity_env(&mut command, &mise.identity);
@@ -1026,11 +1027,21 @@ impl Supervisor {
     /// each process it spawns while that process waits on its ready check.
     async fn run_inner(
         &self,
-        opts: RunOptions,
+        mut opts: RunOptions,
         approved_at: Option<u64>,
         restart_mark: &mut Option<u64>,
         start_result: Option<&super::StartResult>,
     ) -> Result<IpcResponse> {
+        // Ad-hoc runs inherit the supervisor's mise setting. Resolve it before
+        // applying the client selector, keeping explicit daemon env first.
+        if opts.mise.unwrap_or(settings().general.mise)
+            && let Some(selector) = opts.mise_env.take()
+        {
+            opts.env
+                .get_or_insert_with(Default::default)
+                .entry("MISE_ENV".to_owned())
+                .or_insert(selector);
+        }
         let id = &opts.id;
         let cmd = opts.cmd.clone();
 
@@ -1999,6 +2010,9 @@ impl Supervisor {
         // Before the runtime env, so a daemon's own `env` entries win.
         #[cfg(unix)]
         apply_identity_env(&mut cmd, &run_identity);
+        if mise_wrap.is_some() {
+            cmd.env_remove("MISE_ENV");
+        }
         apply_runtime_env(
             &mut cmd,
             id,

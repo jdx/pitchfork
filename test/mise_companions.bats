@@ -48,3 +48,72 @@ EOF
   pitchfork stop api
   wait_for_file "$TEST_TEMP_DIR/on_stop"
 }
+
+@test "mise uses each start client's MISE_ENV unless the daemon sets it" {
+  skip_on_windows "the stand-in for mise is a shell script"
+  create_fake_mise
+  create_pitchfork_toml <<'EOF'
+[settings.general]
+mise = true
+
+[daemons.api]
+run = 'echo "${MISE_ENV-unset}:$CLIENT_ONLY" > api.out; echo ready; sleep 60'
+ready_output = "ready"
+
+[daemons.web]
+run = 'echo "${MISE_ENV-unset}" > web.out; echo ready; sleep 60'
+ready_output = "ready"
+
+[daemons.worker]
+run = 'echo "${MISE_ENV-unset}" > worker.out; echo ready; sleep 60'
+ready_output = "ready"
+
+[daemons.pinned]
+env = { MISE_ENV = "fixed" }
+run = 'echo "${MISE_ENV-unset}" > pinned.out; echo ready; sleep 60'
+ready_output = "ready"
+EOF
+
+  MISE_ENV=stale pitchfork supervisor start --force
+  MISE_ENV=agent CLIENT_ONLY=dummy pitchfork start api pinned
+  MISE_ENV=staging pitchfork start web
+  unset MISE_ENV
+  pitchfork start worker
+
+  assert_equal "$(cat api.out)" "agent:"
+  assert_equal "$(cat web.out)" staging
+  assert_equal "$(cat worker.out)" unset
+  assert_equal "$(cat pinned.out)" fixed
+}
+
+@test "mise uses the current selector for ad-hoc runs and restarts" {
+  skip_on_windows "the stand-in for mise is a shell script"
+  create_fake_mise
+  PITCHFORK_MISE=true MISE_ENV=stale pitchfork supervisor start --force
+  MISE_ENV=agent pitchfork run adhoc --output ready -- sh -c 'echo "${MISE_ENV-unset}" > adhoc.out; echo ready; sleep 60'
+  assert_equal "$(cat adhoc.out)" agent
+  MISE_ENV=staging pitchfork restart adhoc
+  assert_equal "$(cat adhoc.out)" staging
+  unset MISE_ENV
+  pitchfork restart adhoc
+  assert_equal "$(cat adhoc.out)" unset
+}
+
+@test "mise keeps the supervisor selector for boot starts" {
+  skip_on_windows "the stand-in for mise is a shell script"
+  create_fake_mise
+  create_pitchfork_toml <<'EOF'
+[daemons.boot]
+mise = true
+boot_start = true
+run = 'echo "$MISE_ENV" > boot.out; sleep 60'
+EOF
+
+  pitchfork supervisor stop
+  MISE_ENV=service pitchfork supervisor run --boot >boot.log 2>&1 3>&- 4>&- &
+  local sup_pid=$!
+  wait_for_file boot.out 10
+  assert_equal "$(cat boot.out)" service
+  pitchfork supervisor stop
+  wait "$sup_pid" || true
+}
