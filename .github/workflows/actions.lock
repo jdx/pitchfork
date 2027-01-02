@@ -3,7 +3,6 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/aube-lock.yml': []
     '.github/workflows/ci-impl.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -13,6 +12,9 @@ workflows:
         - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
     '.github/workflows/ci.yml': []
     '.github/workflows/comment-release-fixes.yml': []
+    '.github/workflows/dependency-updates.yml':
+        - 'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f'
+        - 'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e'
     '.github/workflows/docs.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d'
@@ -20,7 +22,6 @@ workflows:
         - 'actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf'
         - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
     '.github/workflows/link-discussions.yml': []
-    '.github/workflows/mise-lock.yml': []
     '.github/workflows/notify-docs-failure.yml': []
     '.github/workflows/perf-pr-closed.yml': []
     '.github/workflows/perf-pr-preflight.yml': []
@@ -53,6 +54,7 @@ workflows:
     '.github/workflows/start-release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917'
+    '.github/workflows/upgrade-fixup.yml': []
 dependencies:
     'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8':
         ref: 'v4.2.2'
@@ -76,6 +78,11 @@ dependencies:
         commit: 'sha1-45bfe0192ca1faeb007ade9deae92b16b8254a0d'
         owner_id: 44036562
         repo_id: 513659658
+    'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e':
+        ref: 'v3.5.0'
+        commit: 'sha1-acaece7d8da19e4b5d04e168913c70a76932682e'
+        owner_id: 44036562
+        repo_id: 642580244
     'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346':
         ref: 'v5.0.1'
         commit: 'sha1-368f82528645a54fb793d4d04e342629a3f51346'
@@ -119,11 +126,24 @@ dependencies:
         commit: 'sha1-409a78585f16b1cb5a75497118d8054c35839b01'
         owner_id: 216188
         repo_id: 738284564
+    'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f':
+        ref: 'v5.9.1'
+        commit: 'sha1-bc30249b41c81d3b2b854c6d75811b645312ae9f'
+        owner_id: 216188
+        repo_id: 738284564
+        uses:
+            - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+            - 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e'
     'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed':
         ref: 'v1.10.2'
         commit: 'sha1-fa2438baea736deb5fc7c78eb80d1d1625f34bed'
         owner_id: 216188
         repo_id: 1345301886
+    'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e':
+        ref: 'v0.1.1'
+        commit: 'sha1-ff3c001d449283c2187fe657694486b99e0c840e'
+        owner_id: 216188
+        repo_id: 1518667104
     'jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e':
         ref: 'v1.13.0'
         commit: 'sha1-a7e9e3f5f813570fac1f36705974c97199b21c0e'

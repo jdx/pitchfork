@@ -112,7 +112,7 @@ jobs:
       # a binary built on another runner class as a jdx-perf-v1 measurement.
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.0
+          min_version: 2026.12.23
           cache: false
         env:
           MISE_LOCKED: "1"
